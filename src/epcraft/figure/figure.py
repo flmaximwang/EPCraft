@@ -599,7 +599,7 @@ def plan_sync(document, model, report, layout=None, measure_fn=None, tol=0.01, p
 
     ops 只含必要的改动；在一份已经同步过的文档上再跑一次 → 空列表（幂等）。
     """
-    ops = []
+    ops = workbench.legacy_window_ops(document)      # 旧 window 层（两条横线）先退休，别让它混进比较
     L = {l["name"]: l for l in document["layers"]}
     wb = wb_frame(document)
     gel_img = vc_file.gel_node(document)
@@ -797,6 +797,15 @@ def apply_ops_json(top, ops):
                                     color=op.get("color", 0))
             nxt[0] = shim["next"]
             L[op["name"]] = lay
+        elif o == "retire":
+            # 旧 window 层：删光内容、改名、隐藏（与 sync_exec 的 retire 一一对应）
+            lay = next(l for l in d["layers"] if l["id"] == op["id"])
+            kids = vc_file.lay_children(lay)
+            keep = set(op.get("kids") or [n["id"] for n in kids])
+            kids[:] = [n for n in kids if n["id"] not in keep]
+            if op.get("name"):
+                lay["name"] = op["name"]
+            lay["visible"] = False
         elif o == "delete":
             lay, grp = parent[op["id"]]
             kids = grp["kind"]["children"] if grp else vc_file.lay_children(lay)

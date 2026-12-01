@@ -241,6 +241,13 @@ def _clear_workbench(builder, document):
             kids[:] = [n for n in kids if (n.get("name") or "").startswith("gel seg ")]
         else:
             kids.clear()
+    # 旧版文档的 window 层（两条橙色横线）：新模型没有全局积分窗了，重建 Workbench 时一起退休，
+    # 否则重裁之后那两条旧横线还留在画布上（用户看到「原来的上下水平线还在」就是这个）。
+    legacy = vc_file.layer_by_name(document, wb.LEGACY_WINDOW)
+    if legacy is not None:
+        vc_file.lay_children(legacy).clear()
+        legacy["name"] = wb.RETIRED_WINDOW
+        legacy["visible"] = False
 
 
 def _write_shell(builder, model, gel_key, w_px, h_px):

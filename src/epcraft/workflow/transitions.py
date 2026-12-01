@@ -185,6 +185,8 @@ def _stage_filter(ops, document, stage):
                 keep.append(op)
         elif kind == "set_text" and where.get(op.get("id")) in layers:
             keep.append(op)
+        elif kind == "retire":
+            keep.append(op)                  # 旧 window 层的退休与画板无关：两个阶段都落地
         # layer / relink / backfill 不属于单个画板：丢掉
     return keep
 

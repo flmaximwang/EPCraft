@@ -564,7 +564,9 @@ def _lane_separators(lanes):
 
 def plan_import(document, model, data):
     """(ops, 新 ep-meta, 摘要行, 警告行)。纯函数；planning 完之后才允许碰文档。"""
-    ops, lines, warns = [], [], []
+    ops, lines, warns = list(workbench.legacy_window_ops(document)), [], []
+    if ops:
+        lines.append("旧版本的 window 图层（两条橙色横线）已退休：一道的起止边现在就是它两条分隔线的首 / 末锚点")
     # 分隔线相交 = 没法画成泳道：导出的数据先自检一次，错误的话在产生任何 op 之前就抛（什么都不改）
     seps = _lane_separators(data["lanes"])
     crossings = workbench._separator_crossings(seps)

@@ -475,6 +475,23 @@ def band_spec(band, lane, gx, gy, layer="marker bands", height_cm=None):
             "a": [x0, y], "b": [x1, y], "rgb": list(RGB["band"]), "width": LINE_W}
 
 
+LEGACY_WINDOW = "window"                 # 旧版（ep-ggg 之前）的共用积分窗图层
+RETIRED_WINDOW = "window（旧，已废弃）"     # 改名后下次 sync 就找不到它，ops 自然为空
+
+
+def legacy_window_ops(document):
+    """旧文档的 `window` 层（两条橙色横线）→ 一条 retire 操作。
+
+    没有全局 window 之后，一道的起止边就是它两条分隔线的首 / 末锚点连起来的那一段
+    （`edge_specs`），旧横线只会误导。第一次 sync / import 把线删掉、图层改名并隐藏；
+    改名后 `legacy_window_ops` 再也找不到 `window`，所以这一步是幂等的。"""
+    lay = vc_file.layer_by_name(document, LEGACY_WINDOW)
+    if lay is None:
+        return []
+    return [{"op": "retire", "id": lay["id"], "name": RETIRED_WINDOW,
+             "kids": [n["id"] for n in vc_file.lay_children(lay)]}]
+
+
 def edge_specs(model, gx, gy, layer="analysis"):
     """每道顶 / 底起止边的浅色辅助线规格（pt）。
 

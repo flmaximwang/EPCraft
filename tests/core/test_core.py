@@ -1860,6 +1860,60 @@ def run():
     assert meta_new["peak_auto"] == pa5
     ok += 1
 
+    # 124b) 旧文档还留着 window 层（两条橙色横线）：第一次 sync 把它退休（删线 + 改名 + 隐藏），
+    #       之后再也找不到 `window`，所以再 sync 一次 0 个操作（幂等）。
+    def _add_legacy_window(doc):
+        """往文档里塞一个旧版的 window 层（两条橙色横线），返回 (图层, 两条线的 id)。"""
+        lay = copy.deepcopy(vc_file.layer_by_name(doc, "trimmed"))    # 借现成图层当壳，省得拼模板
+        lay["id"] = max([l["id"] for l in doc["layers"]] + [0]) + 1
+        lay["name"] = "window"
+        lay["visible"] = True
+        lay.pop("locked", None)
+        lay["kind"]["children"] = [
+            vc_file.line({"tpl": vc_file._template(vc_file.TEMPLATE), "next": 0, "top": {"document": doc}},
+                         nm, (0.0, 20.0 + 40.0 * i), (300.0, 20.0 + 40.0 * i), (1.0, 0.55, 0.0), 0.5)
+            for i, nm in enumerate(("top", "bottom"))]
+        for c, i in zip(lay["kind"]["children"], (1, 2)):
+            c["id"] = lay["id"] + i
+        doc["layers"].append(lay)
+        return lay, [c["id"] for c in lay["kind"]["children"]]
+
+    d_win = json.loads(json.dumps(d5))
+    wl, win_ids = _add_legacy_window(d_win)
+    m_win, _n = workbench.from_document(d_win)
+    raw_win = {}
+    rep_win = profiles.analyze(m_win, png5, [None] * 15, raw=raw_win)
+    m_win["meta"].update(_gs.meta_state(m_win, raw_win))
+    top_win = {"format": "vectorcraft", "version": 4, "document": d_win, "images": top5["images"]}
+    ops_win, _meta_win = figure.plan_sync(d_win, m_win, rep_win)
+    ret = [op for op in ops_win if op["op"] == "retire"]
+    assert len(ret) == 1, [op["op"] for op in ops_win][:5]
+    assert ret[0]["id"] == wl["id"] and ret[0]["kids"] == win_ids, ret[0]
+    assert ret[0]["name"] == workbench.RETIRED_WINDOW, ret[0]
+    figure.apply_ops_json(top_win, ops_win)
+    L_win = {l["name"]: l for l in d_win["layers"]}
+    assert "window" not in L_win and workbench.RETIRED_WINDOW in L_win, sorted(L_win)
+    assert vc_file.lay_children(L_win[workbench.RETIRED_WINDOW]) == [], "旧横线没删干净"
+    assert L_win[workbench.RETIRED_WINDOW].get("visible") is False, "退休的 window 层没藏起来"
+    m_win2, _n = workbench.from_document(d_win)
+    raw_win2 = {}
+    rep_win2 = profiles.analyze(m_win2, png5, [None] * 15, raw=raw_win2)
+    m_win2["meta"].update(_gs.meta_state(m_win2, raw_win2))
+    ops_win2, _meta_win2 = figure.plan_sync(d_win, m_win2, rep_win2)
+    assert [op for op in ops_win2 if op["op"] == "retire"] == [], "退休不是幂等的"
+
+    # 重建 Workbench（crop-to-workbench 的 _clear_workbench）也要把旧 window 层退休，
+    # 否则重裁之后那两条旧横线还留在画布上。
+    from epcraft.workflow import workbench as _wfwb
+    d_re = json.loads(json.dumps(d5))
+    _add_legacy_window(d_re)
+    _wfwb._clear_workbench({"top": {"document": d_re}}, d_re)
+    L_re = {l["name"]: l for l in d_re["layers"]}
+    assert "window" not in L_re and workbench.RETIRED_WINDOW in L_re, sorted(L_re)
+    assert vc_file.lay_children(L_re[workbench.RETIRED_WINDOW]) == [], "重建 Workbench 时旧横线没清掉"
+    assert L_re[workbench.RETIRED_WINDOW].get("visible") is False
+    ok += 1
+
     # 125–129) 样品带 override（ep-xfu.4，spec §4.6 / §7.5）：analyze 认 {道: {suppress, add}}，
     #      suppress 只去掉 MIN_SEP_CM 以内的检测器带、add 在画出的 y 上按 call_bands 的同一口径量
     #      （manual=True、显著度 ≤ 0 记 0、MW 按 y 换算、参与 strongest 与排序）；无 override 时报告与

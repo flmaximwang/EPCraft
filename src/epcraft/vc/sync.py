@@ -45,7 +45,7 @@ from . import file as vc_file
 
 
 LABEL = "epcraft sync"
-OP_KINDS = ("relink", "artboard", "layer", "delete", "create", "move", "rename", "set_text", "stroke", "reshape",
+OP_KINDS = ("relink", "artboard", "layer", "retire", "delete", "create", "move", "rename", "set_text", "stroke", "reshape",
             "backfill")
 CROP_RGB, CROP_W = (0.0, 0.75, 0.25), 0.75           # 裁切框：绿、0.75 pt、无填充（与 render 写的一致）
 
@@ -120,6 +120,14 @@ def _apply_one(client, op, layers, document, cur, created):
         x, y, w, h = op["rect"]
         ex("artboard.setProps", {"index": op["index"], "x": x, "y": y, "width": w, "height": h,
                                  "moveArt": False})
+    elif o == "retire":
+        # 旧 window 层：删掉里面的横线，图层改名 + 隐藏（改名后 plan_sync 不再发这条 op）
+        for kid in op.get("kids") or []:
+            ex("edit.clear", {"ids": [kid]})
+        props = {"id": op["id"], "visible": False}
+        if op.get("name"):
+            props["name"] = op["name"]
+        ex("layer.setProps", props)
     elif o == "delete":
         ex("edit.clear", {"ids": [op["id"]]})
     elif o == "move":
