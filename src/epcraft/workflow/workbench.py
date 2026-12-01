@@ -1072,15 +1072,18 @@ def cmd_lanes_to_transform(args):
         commit(ctx, ops, path, "epcraft lanes-to-transform")
         print("[i] 03 - Transformation：%d×%d px（%.2f×%.2f cm，参考跨度 %.2f–%.2f cm，%d 道变形）"
               % (out_w, out_h, w_out, h_out, y_top, y_bot, len(warped)))
-        if draft is not None:
-            # 标签是注释层：转 guide 单独成组，失败不回滚已经写好的 03 几何。
-            labels = lane_targets.label_ops(document, render_model, rows=rows)
-            if labels:
-                commit(ctx, labels, path, "epcraft lane labels")
-            lane_targets.install_targets(ctx["client"], path)
-            lane_targets.install_labels(ctx["client"], path)
     else:
         print("[i] 03 - Transformation 已经是最新的（0 个改动）")
+    if draft is not None:
+        # 标签与 guide 化必须与「本次有没有几何改动」无关：老工程第一次启用目标行映射时，
+        # 几何可能已经是最新的（0 个改动），但目标线/标签还没转成 guide。
+        # 标签是注释层：转 guide 单独成组，失败不回滚已经写好的 03 几何。
+        fresh = vc_file.read(path)[0]["document"]
+        labels = lane_targets.label_ops(fresh, render_model, rows=rows)
+        if labels:
+            commit(ctx, labels, path, "epcraft lane labels")
+        lane_targets.install_targets(ctx["client"], path)
+        lane_targets.install_labels(ctx["client"], path)
     print("下一步：`epcraft transform marker-band-detect %s`" % path)
     return 0
 

@@ -280,6 +280,19 @@ def ensure_layers(builder: Dict[str, Any]) -> Tuple[Dict[str, Any], Dict[str, An
     return out[0], out[1]
 
 
+def layer_op(document: Dict[str, Any], name: str) -> List[Dict[str, Any]]:
+    """图层不存在时补一个 ``layer`` op（属性与 :func:`ensure_layers` 一致）。
+
+    live sync（``sync_exec.apply_ops_live``）里 ``create`` 的目标图层必须已存在，
+    老工程第一次写目标线/标签时就是靠这一条先把层建出来。
+    """
+    if vc_file.layer_by_name(document, name) is not None:
+        return []
+    locked = name == LABEL_LAYER
+    return [{"op": "layer", "name": name, "top": True, "visible": True, "locked": locked,
+             "printable": False, "color": 5 if locked else 4}]
+
+
 def target_line_points(model: Dict[str, Any], gx: float, gy: float, row_cm: float) -> List[List[float]]:
     w = float(model["gel"]["width_cm"]) * vc_file.PT_PER_CM
     y = gy + vc_file.PT_PER_CM * float(row_cm)
@@ -337,14 +350,15 @@ def standardize_ops(document: Dict[str, Any], model: Dict[str, Any], draft: Targ
     if not draft.anchor_count:
         return []
     gx, gy = draft.origin_pt
-    ops: List[Dict[str, Any]] = []
+    ops: List[Dict[str, Any]] = layer_op(document, TARGET_LAYER)
     for j, row in enumerate(draft.rows_cm, 1):
         pts = target_line_points(model, gx, gy, row)
         node = draft.paths[j - 1]
         name = "%s%d" % (TARGET_PREFIX, j)
         if node is None:
-            ops.append({"op": "create", "spec": {"kind": "polyline", "layer": TARGET_LAYER, "name": name,
-                                                  "points": pts, "rgb": TARGET_RGB, "width": TARGET_WIDTH}})
+            ops.append({"op": "create", "layer": TARGET_LAYER,
+                        "spec": {"kind": "polyline", "layer": TARGET_LAYER, "name": name,
+                                 "points": pts, "rgb": TARGET_RGB, "width": TARGET_WIDTH}})
             continue
         try:
             _line_y(node)
@@ -353,8 +367,9 @@ def standardize_ops(document: Dict[str, Any], model: Dict[str, Any], draft: Targ
             ok_shape = False
         if not ok_shape:
             ops.append({"op": "delete", "id": node["id"]})
-            ops.append({"op": "create", "spec": {"kind": "polyline", "layer": TARGET_LAYER, "name": name,
-                                                  "points": pts, "rgb": TARGET_RGB, "width": TARGET_WIDTH}})
+            ops.append({"op": "create", "layer": TARGET_LAYER,
+                        "spec": {"kind": "polyline", "layer": TARGET_LAYER, "name": name,
+                                 "points": pts, "rgb": TARGET_RGB, "width": TARGET_WIDTH}})
             continue
         if _same_points(vc_file.path_points(node), pts):
             continue
@@ -411,7 +426,7 @@ def label_ops(document: Dict[str, Any], model: Dict[str, Any], *,
         j = _ordinal(node.get("name"), LABEL_PREFIX)
         if j is not None:
             existing[j] = node
-    ops: List[Dict[str, Any]] = []
+    ops: List[Dict[str, Any]] = layer_op(document, LABEL_LAYER)
     for j, row in enumerate(rows, 1):
         name = "%s%d" % (LABEL_PREFIX, j)
         want = label_text(j, row)
@@ -433,7 +448,8 @@ def label_ops(document: Dict[str, Any], model: Dict[str, Any], *,
                 nm = old.get("name") or ""
                 if nm == prefix or nm.startswith(prefix + "."):
                     ops.append({"op": "delete", "id": old["id"]})
-        ops.append({"op": "create", "spec": {"kind": "text", "layer": LABEL_LAYER, "name": name,
+        ops.append({"op": "create", "layer": LABEL_LAYER,
+                    "spec": {"kind": "text", "layer": LABEL_LAYER, "name": name,
                                               "text": want, "size": LABEL_SIZE, "x": gx + 1.0,
                                               "y": gy + vc_file.PT_PER_CM * float(row) - 2.0,
                                               "justify": "Left", "rgb": LABEL_RGB}})
@@ -502,8 +518,11 @@ def _selected_ids(client: vc_control.Client) -> List[str]:
     if ids:
         return ids
     ui = client.call("ui.inspect") or {}
-    active = ui.get("activeDocument") or ui.get("document") or {}
-    return _selection_ids(active.get("selection") or ui.get("selection"))
+    if not isinstance(ui, dict):
+        return []
+    active = ui.get("activeDocument") or ui.get("document")
+    picked = active.get("selection") if isinstance(active, dict) else None
+    return _selection_ids(picked or ui.get("selection"))
 
 
 def _current_layer(client: vc_control.Client) -> Optional[str]:
