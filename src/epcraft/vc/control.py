@@ -1,14 +1,14 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""VectorCraft 控制口客户端（0.14，`--control <port>`）。纯 stdlib。
+"""VectorCraft 控制口客户端（`--control <port>`）。纯 stdlib。
 
-协议：TCP 上一行一个 JSON 请求 `{"id","method","params"}`，回一行 `{"ok","result"|"error"}`；
-每次调用开一条新连接（V0 实测走通的用法）。命令都走 `engine.execute {command, params}`。
+协议：TCP 上一行一个 JSON 请求 `{"id","method","params"}`，回一行 `{"ok","result"|"error"}`。
+0.25 每个连接先发 `auth`。文档编辑走 `engine.execute`，桌面文件操作走 `app.*`。
 实测依据与坑见 references/vectorcraft.md §2–§3：
 - 没带 `--control` 的实例连不上 → 只能让用户存盘、退出，再由本模块带端口重启。
 - 打开文件可能弹对话框（缺链接等），不关掉后续调用全卡 → open() 后先 clear_dialogs()。
-- document.save 返回时文件可能还没写完 → 轮询到「比请求新且能解析」。
-- document.export {artboard, ppi} 只出一个画板、app 自己写 pHYs → 这里只核对，不后处理。
+- 保存返回时文件可能还没写完 → 轮询到「比请求新且能解析」。
+- 导出 {artboard, ppi} 只出一个画板，app 自己写 pHYs。
 - command.batch 全有或全无；undo_group() 把多步并成一个撤销步，出错 cancel 回滚。
 """
 import contextlib
@@ -16,18 +16,59 @@ import itertools
 import json
 import os
 import plistlib
+import secrets
 import socket
 import struct
 import subprocess
+import tempfile
 import time
+from pathlib import Path
 
 from . import file as vc_file
 
 
 DEFAULT_PORT = 7797
 APP = os.environ.get("VECTORCRAFT_APP", "/Applications/VectorCraft.app")
-SUPPORTED = "0.14."
+SUPPORTED = ("0.14.", "0.25.")
 _ids = itertools.count(1)
+
+
+def _token_cache(port):
+    return Path.home() / "Library" / "Caches" / "EPCraft" / f"control-{port}.token"
+
+
+def _configured_token(port):
+    token = os.environ.get("VECTORCRAFT_CONTROL_TOKEN")
+    if token:
+        return token.strip()
+    explicit = os.environ.get("VECTORCRAFT_CONTROL_TOKEN_FILE")
+    config = os.environ.get("VECTORCRAFT_CONFIG_DIR")
+    native = Path(config) if config else Path.home() / "Library" / "Application Support" / "VectorCraft"
+    paths = [Path(explicit)] if explicit else [_token_cache(port), native / f"control-{port}.token"]
+    for path in paths:
+        try:
+            token = path.read_text(encoding="utf-8").strip()
+        except (OSError, ValueError):
+            continue
+        if token:
+            return token
+    return None
+
+
+def _launch_token(port):
+    """Persist the token for subsequent EPCraft invocations. File creation defaults to mode 0600."""
+    path = _token_cache(port)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    token = secrets.token_hex(32)
+    with tempfile.NamedTemporaryFile(mode="w", dir=path.parent, delete=False, encoding="utf-8") as out:
+        out.write(token + "\n")
+        temp_path = out.name
+    try:
+        os.replace(temp_path, path)
+    finally:
+        if os.path.exists(temp_path):
+            os.unlink(temp_path)
+    return token
 
 
 class VCError(RuntimeError):
@@ -88,9 +129,15 @@ def connect(port=DEFAULT_PORT, path=None, launch=True, wait=30.0, app=APP,
                       % (port, app_exe(app), port))
     exe = app_exe(app)
     if not os.path.isfile(exe):
-        raise VCError("找不到 VectorCraft（%s）。装好 VectorCraft 0.14 后再跑；`python3 -m epcraft doctor` 可自检。" % app)
+        raise VCError("找不到 VectorCraft（%s）。安装后运行 `epcraft doctor` 检查环境。" % app)
     cmd = [exe, "--control", str(port)] + ([os.path.abspath(path)] if path else [])
-    _popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
+    launch_options = {}
+    version = app_version(app)
+    if version and not version.startswith("0.14."):
+        token = os.environ.get("VECTORCRAFT_CONTROL_TOKEN") or os.environ.get("VECTORCRAFT_CONTROL_TOKEN_FILE")
+        if not token:
+            launch_options["env"] = dict(os.environ, VECTORCRAFT_CONTROL_TOKEN=_launch_token(port))
+    _popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True, **launch_options)
     t_end = time.time() + wait
     while time.time() < t_end:
         if listening(port):
@@ -104,33 +151,56 @@ def connect(port=DEFAULT_PORT, path=None, launch=True, wait=30.0, app=APP,
 class Client:
     def __init__(self, port=DEFAULT_PORT, host="127.0.0.1", timeout=120.0):
         self.port, self.host, self.timeout = port, host, timeout
+        self._auth_required = None
 
-    def call(self, method, params=None):
-        """一次请求一行回包；ok=false → VCError。"""
+    @staticmethod
+    def _exchange(stream, method, params):
         req = {"id": next(_ids), "method": method, "params": params or {}}
-        try:
-            with socket.create_connection((self.host, self.port), timeout=self.timeout) as s:
-                s.sendall((json.dumps(req, ensure_ascii=False) + "\n").encode("utf-8"))
-                buf = b""
-                while not buf.endswith(b"\n"):
-                    chunk = s.recv(1 << 20)
-                    if not chunk:
-                        break
-                    buf += chunk
-        except socket.timeout:
-            raise VCError("VectorCraft 控制口 %.0f 秒没回 %s（可能有对话框挡着：看一眼 app 窗口）"
-                          % (self.timeout, method))
-        except OSError as e:
-            raise VCError("连不上 VectorCraft 控制口 %s:%d（%s）" % (self.host, self.port, e))
+        stream.write((json.dumps(req, ensure_ascii=False) + "\n").encode("utf-8"))
+        stream.flush()
+        buf = stream.readline()
         if not buf.strip():
             raise VCError("VectorCraft 控制口对 %s 回了空包（app 可能已退出）" % method)
         try:
-            resp = json.loads(buf.decode("utf-8"))
+            return json.loads(buf)
         except ValueError:
-            raise VCError("VectorCraft 控制口对 %s 回了非 JSON：%r" % (method, buf[:200]))
-        if not resp.get("ok"):
-            raise VCError("%s 失败：%s" % (method, resp.get("error")))
-        return resp.get("result")
+            raise VCError("VectorCraft 控制口对 %s 回了非 JSON" % method) from None
+
+    def _request(self, method, params, authenticate):
+        try:
+            with socket.create_connection((self.host, self.port), timeout=self.timeout) as sock:
+                with sock.makefile("rwb") as stream:
+                    if authenticate:
+                        token = _configured_token(self.port)
+                        if not token or not self._exchange(stream, "auth", {"token": token}).get("ok"):
+                            raise VCError("VectorCraft 控制口 %d 需要认证。请设置 VECTORCRAFT_CONTROL_TOKEN_FILE "
+                                          "或 VECTORCRAFT_CONTROL_TOKEN，或退出后用 epcraft launch 启动。" % self.port)
+                    return self._exchange(stream, method, params)
+        except socket.timeout:
+            raise VCError("VectorCraft 控制口 %.0f 秒没回 %s（可能有对话框挡着：看一眼 app 窗口）"
+                          % (self.timeout, method)) from None
+        except OSError as error:
+            raise VCError("连不上 VectorCraft 控制口 %s:%d（%s）" % (self.host, self.port, error)) from error
+
+    def call(self, method, params=None):
+        """当前版本每条连接先认证。旧版本直接接收命令。"""
+        reply = self._request(method, params, self._auth_required)
+        if not self._auth_required and reply.get("error") == "authentication required":
+            # The server rejected the first request before dispatch. It is safe to send it after auth.
+            self._auth_required = True
+            reply = self._request(method, params, True)
+        elif self._auth_required is None:
+            self._auth_required = False
+        if not reply.get("ok"):
+            raise VCError("%s 失败：%s" % (method, reply.get("error")))
+        return reply.get("result")
+
+    def _host_call(self, action, legacy_command, params):
+        if self._auth_required is None:
+            self.call("ui.inspect")
+        if self._auth_required:
+            return self.call("app." + action, params)
+        return self.execute(legacy_command, params)
 
     def execute(self, command, params=None):
         try:
@@ -163,7 +233,7 @@ class Client:
 
     def open(self, path):
         """打开文件并清对话框。返回 file.open 的结果（含 warnings）。"""
-        r = self.execute("file.open", {"path": os.path.abspath(path)}) or {}
+        r = self._host_call("open", "file.open", {"path": os.path.abspath(path)}) or {}
         self.clear_dialogs()
         return r
 
@@ -171,7 +241,7 @@ class Client:
         """存为 .vectorcraft，轮询到文件比请求新且能被 vc_file 解析。返回解析结果 (top, blobs)。"""
         path = os.path.abspath(path)
         before = _mtime_ns(path)
-        self.execute("document.save", {"path": path})
+        self._host_call("save", "document.save", {"path": path})
         return _poll(path, before, timeout, lambda data: vc_file.loads(data, path), "存盘")
 
     def export_png(self, path, artboard, dpi, background="white", timeout=60.0):
@@ -183,8 +253,8 @@ class Client:
             raise VCError("文档只有 %d 个画板，没有第 %d 个" % (len(abs_), artboard))
         ab = abs_[artboard]
         before = _mtime_ns(path)
-        self.execute("document.export", {"path": path, "format": "png", "artboard": artboard,
-                                         "ppi": dpi, "background": background})
+        self._host_call("export", "document.export",
+                        {"path": path, "format": "png", "artboard": artboard, "ppi": dpi, "background": background})
         w, h, got = _poll(path, before, timeout, png_info, "导出")
         if got is None or abs(got - dpi) > 0.5:
             raise VCError("导出的 PNG dpi 不对：要 %s，pHYs 是 %s（%s）" % (dpi, got, path))

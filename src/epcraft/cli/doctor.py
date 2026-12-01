@@ -31,20 +31,25 @@ def cmd_doctor(args):
         bad += 1
     ver = vc_control.app_version()
     if not ver:
-        print("VectorCraft: 缺 —— %s 不存在；fig.png 由 VectorCraft 导出，必须装 0.14.x" % vc_control.APP)
+        print("VectorCraft: 缺 —— %s 不存在；fig.png 由 VectorCraft 导出" % vc_control.APP)
         bad += 1
     else:
         print("VectorCraft: %s（%s）" % (vc_control.APP, ver))
         if not vc_control.version_ok(ver):
-            print("         !! 本 skill 按 VectorCraft %sx 实测（references/vectorcraft.md），"
-                  "其它版本先按其 §6 复核" % vc_control.SUPPORTED)
+            print("         !! 本 skill 按 VectorCraft %s 实测（references/vectorcraft.md），"
+                  "其它版本先按其 §6 复核" % "、".join(prefix + "x" for prefix in vc_control.SUPPORTED))
         port = vc_control.DEFAULT_PORT
         if vc_control.listening(port):
-            print("         控制口 %d：在听" % port)
+            try:
+                vc_control.Client(port, timeout=2).call("ui.inspect")
+            except vc_control.VCError as error:
+                print("         控制口 %d：%s" % (port, error))
+            else:
+                print("         控制口 %d：在听，连接正常" % port)
         elif vc_control.app_running():
-            print("         控制口 %d：没人听，但 VectorCraft 在跑（没带 --control）—— render/sync 前请存盘退出" % port)
+            print("         控制口 %d：没人听，但 VectorCraft 在跑（没带 --control）。请存盘退出，再运行 epcraft launch" % port)
         else:
-            print("         控制口 %d：没人听（render 会自己带 --control 启动）" % port)
+            print("         控制口 %d：没人听（用 epcraft launch 启动）" % port)
     from .. import package_root
     skill = str(package_root())
     for rel in ("data/markers.json", "data/gel_size.json"):

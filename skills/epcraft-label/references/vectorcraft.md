@@ -1,6 +1,8 @@
-# VectorCraft 0.14.0: file format and control port (V0 measurements)
+# VectorCraft: format v4 and desktop control
 
-Measured on 2026-10-22 against `/Applications/VectorCraft.app` 0.14.0 (macOS, `--control 7797`). Everything here was run, not read from docs. The skill targets 0.14.x only. On another version, re-run the checks in §6 before trusting this page.
+The original measurements below used VectorCraft 0.14.0 on macOS. The full EPCraft canvas pipeline was also verified on 0.25.1 on 2026-12-01, including opening EPCraft's v4 documents, native saves, live edits and PNG export.
+
+VectorCraft 0.25.1 requires an `auth` request with `params.token` as the first line of each control connection. `epcraft launch` supplies and stores a token locally for later EPCraft commands. For an independently launched instance, set `VECTORCRAFT_CONTROL_TOKEN_FILE` or `VECTORCRAFT_CONTROL_TOKEN` to the credential used at startup. After authentication, EPCraft uses `app.open`, `app.save` and `app.export` for desktop file operations and `engine.execute` for document edits. The unauthenticated 0.14 protocol below remains supported.
 
 ## 1. File format (`.vectorcraft`, format version 4)
 
