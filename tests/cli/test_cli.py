@@ -14,6 +14,7 @@ import os
 import subprocess
 import sys
 import tempfile
+import types
 from pathlib import Path
 
 
@@ -122,6 +123,7 @@ def test_parser_hierarchy():
     a = ap.parse_args(["pipeline", "x.jpg"])
     assert (a.entry, a.mode, a.out, a.image, a.dpi) == ("init-canvas", "label", None, None, None)
     assert a.trim_lanes is None and a.reset_peaks is None
+    assert a.top_margin is None and a.bottom_margin is None
     a = ap.parse_args(["canvas", "init-canvas", "f.vectorcraft"])
     assert a.doc == "f.vectorcraft" and a.dpi == 300
     a = ap.parse_args(["canvas", "crop-to-lanes", "f.vectorcraft"])
@@ -134,8 +136,10 @@ def test_parser_hierarchy():
     assert a.shift_labels == 0 and a.lanes is None
     a = ap.parse_args(["transform", "marker-band-detect", "f.vectorcraft"])
     assert a.lane is None and a.markers is None and a.preset is None
+    # 检峰边距：缺省 None（= 沿用 ep-meta / 常量，解析成 None 才能区分「显式给 0」）
+    assert a.top_margin is None and a.bottom_margin is None
     a = ap.parse_args(["transform", "sample-band-detect", "f.vectorcraft"])
-    assert a.reset_peaks is None
+    assert a.reset_peaks is None and a.top_margin is None and a.bottom_margin is None
     a = ap.parse_args(["export", "f.vectorcraft"])
     assert a.canvas_name == "figure" and a.format == "png" and a.dpi is None
     assert a.background == "white" and a.out is None and a.port == vc_control.DEFAULT_PORT
@@ -595,12 +599,78 @@ def test_public_entry():
         assert name in help_text, (name, help_text)
 
 
+# ---------------------------------------------------------------- 检峰边距（spec peak-detection-margins）
+
+def test_peak_margin_flags_and_config():
+    """--top-margin / --bottom-margin：只挂在两个检带命令与 pipeline 上，解析成 float、缺省 None；
+    config.peak_margins 的优先级（命令行 > ep-meta > 模块常量）与合法性（有限、非负，0 合法）。"""
+    from epcraft.gel import profiles
+    from epcraft.workflow import config as wconfig
+
+    ap = gel_photo.build_parser(canvas=True)
+    for argv in (["pipeline", "x.jpg"],
+                 ["transform", "marker-band-detect", "f.vectorcraft"],
+                 ["transform", "sample-band-detect", "f.vectorcraft"],
+                 ["canvas", "transform-to-figure", "f.vectorcraft"],
+                 ["canvas", "transform-to-profile", "f.vectorcraft"]):
+        ns = ap.parse_args(list(argv))
+        assert ns.top_margin is None and ns.bottom_margin is None, argv
+        ns = ap.parse_args(list(argv) + ["--top-margin", "0.2", "--bottom-margin", "0.08"])
+        assert (ns.top_margin, ns.bottom_margin) == (0.2, 0.08), argv
+        # 0 必须解析成 0.0（而不是被当成缺省）
+        ns = ap.parse_args(list(argv) + ["--top-margin", "0", "--bottom-margin", "0"])
+        assert (ns.top_margin, ns.bottom_margin) == (0.0, 0.0), argv
+
+    empty = types.SimpleNamespace()
+    dbg = (profiles.PEAK_TOP_MARGIN_CM, profiles.PEAK_BOTTOM_MARGIN_CM)
+    assert wconfig.peak_margins(None, {}) == dbg
+    assert wconfig.peak_margins(empty, {}) == dbg
+    saved = {"peak_margins": {"top_cm": 0.2, "bottom_cm": 0.07}}
+    assert wconfig.peak_margins(empty, saved) == (0.2, 0.07)
+    # 显式旗标优先；只给一侧时另一侧仍读 ep-meta
+    assert wconfig.peak_margins(types.SimpleNamespace(top_margin=0.3), saved) == (0.3, 0.07)
+    assert wconfig.peak_margins(types.SimpleNamespace(bottom_margin=0.01), saved) == (0.2, 0.01)
+    # 只有一侧的 ep-meta → 另一侧回退常量
+    assert wconfig.peak_margins(None, {"peak_margins": {"top_cm": 0.11}}) == (
+        0.11, profiles.PEAK_BOTTOM_MARGIN_CM)
+    # 显式 0 覆盖 ep-meta（不是「假值」）
+    assert wconfig.peak_margins(types.SimpleNamespace(top_margin=0.0), saved) == (0.0, 0.07)
+
+    assert wconfig.peak_margins_explicit(types.SimpleNamespace()) is False
+    assert wconfig.peak_margins_explicit(types.SimpleNamespace(top_margin=0.0)) is True
+    assert wconfig.peak_margins_explicit(types.SimpleNamespace(bottom_margin=0.0)) is True
+    # 原样存 float、不四舍五入：贴底带（如 10 kD 距底 0.085 cm）上 4 位小数足以改变「在不在窗口里」
+    assert wconfig.peak_margins_record(0.123456, 0.0) == {"top_cm": 0.123456, "bottom_cm": 0.0}
+    assert wconfig.peak_margins_record(0.0854321, 0.06) == {"top_cm": 0.0854321, "bottom_cm": 0.06}
+
+    for bad in (-0.1, -1e-9, float("nan"), float("inf"), float("-inf")):
+        for where, call in (
+                ("flag", lambda: wconfig.check_peak_margin(bad, "--top-margin")),
+                ("meta", lambda: wconfig.peak_margins(
+                    None, {"peak_margins": {"top_cm": bad, "bottom_cm": 0.05}}))):
+            try:
+                call()
+            except ValueError:
+                pass
+            else:
+                raise AssertionError("%s 的边距 %r 没被拒绝" % (where, bad))
+    # 非数字 / 字符串也拒绝
+    for bad in ("x", None, object()):
+        try:
+            wconfig.check_peak_margin(bad, "--bottom-margin")
+        except ValueError:
+            pass
+        else:
+            raise AssertionError("边距 %r 没被拒绝" % (bad,))
+
+
 # ---------------------------------------------------------------- 入口
 
 def run():
     tests = [test_parser_hierarchy, test_removed_commands, test_removed_flag_notices,
              test_export_import_dispatch, test_error_boundary, test_launch,
-             test_densitometry_cli, test_densitometry_curve_cli, test_public_entry]
+             test_densitometry_cli, test_densitometry_curve_cli,
+             test_peak_margin_flags_and_config, test_public_entry]
     for t in tests:
         t()
     print("test_cli %d/%d 通过" % (len(tests), len(tests)))

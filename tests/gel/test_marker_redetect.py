@@ -475,6 +475,15 @@ class _FakeVC:
         return {"id": lay["id"]}
 
     def _c_layer_move(self, p):
+        if p["place"] == "below":
+            target = self._find(p["target"])
+            kids = next(vc_file.lay_children(lay) for lay in self.doc["top"]["document"]["layers"]
+                        if target in vc_file.lay_children(lay))
+            for nid in p["ids"]:
+                node = self._find(nid)
+                self._c_edit_clear({"ids": [nid]})
+                kids.insert(kids.index(target), node)
+            return None
         target = self._lay(p["target"])
         for nid in p["ids"]:
             node = self._find(nid)
@@ -529,11 +538,16 @@ class _FakeVC:
         copy = vc_file.image(self.doc, src.get("name", ""), src["kind"]["key"],
                              src["kind"]["width"], src["kind"]["height"], xf[4], xf[5], xf[0])
         copy["kind"]["xf"] = list(xf)
-        return {"ids": [self._emit(copy)["id"]]}
+        lay = next(lay for lay, node in vc_file.walk(self.doc["top"]["document"]) if node is src)
+        vc_file.lay_children(lay).append(copy)
+        return {"ids": [copy["id"]]}
 
     def _c_object_clippingMask_make(self, p):
         """`object.clippingMask.make`：矩形路径 + 图片 → 一个 clip 组（Figure 的胶段就是这个）。"""
-        mask, content = [self._find(i) for i in p["ids"]]
+        content, mask = [n for _lay, n in vc_file.walk(self.doc["top"]["document"])
+                         if n["id"] in p["ids"]]
+        if mask["kind"]["type"] != "path":
+            raise _Err("the top object must be a path, compound path or text object to use as a clipping mask")
         group = vc_file.clip_quad(self.doc, "", vc_file.rect_corners(mask), content)
         self._c_edit_clear(p)
         return self._emit(group)
@@ -1124,6 +1138,195 @@ def test_first_detection_tries_configured_candidates(work):
     _check(_readback(d3)[1].get("marker_lanes") == [3], "点名后候选串应收成 [3]")
 
 
+# ---------------------------------------------------------------- 检峰边距（spec peak-detection-margins）
+
+def test_plan_forwards_peak_margins(work):
+    """marker_redetect.plan / _lane_scores 把边距**原样**透传给 profiles.pick_marker；
+    不给 = None（由 profiles 用 .15/.05，而不是在这里先填默认值）。"""
+    from epcraft.gel import marker_redetect
+    d = os.path.join(work, "plan-margins.vectorcraft")
+    build_doc(d)
+    model, _meta = _readback(d)
+    png = gel_png(MARK_PASS)
+    seen = []
+    real = profiles.pick_marker
+
+    def spy(*a, **kw):
+        seen.append((kw.get("top_margin_cm"), kw.get("bottom_margin_cm")))
+        return real(*a, **kw)
+
+    profiles.pick_marker = spy
+    try:
+        marker_redetect.plan(model, png, lane=1, top_margin_cm=0.2, bottom_margin_cm=0.08)
+    finally:
+        profiles.pick_marker = real
+    _check(seen == [(0.2, 0.08)], "plan 没把显式边距透传给 pick_marker：%r" % (seen,))
+
+    seen[:] = []
+    profiles.pick_marker = spy
+    try:
+        marker_redetect.plan(model, png, lane=1)
+    finally:
+        profiles.pick_marker = real
+    _check(seen == [(None, None)], "plan 缺省应传 None（默认常量在 profiles 里）：%r" % (seen,))
+
+
+def test_margin_flags_persist_and_reuse(work):
+    """两个检带命令显式给边距 → 写 ep-meta.peak_margins（四位小数、两侧都记）并打印；
+    transform-to-profile 与 export 重算报告都复用这组值。"""
+    d = os.path.join(work, "margins.vectorcraft")
+    build_doc(d)
+    fake = _FakeVC(d)
+    rc, out, err = _marker(d, fake, "--top-margin", "0.2", "--bottom-margin", "0.08")
+    _check(rc == 0, "marker 阶段（带边距）返回 %r（stderr=%r）" % (rc, err[:400]))
+    meta = _readback(d)[1]
+    _check(meta.get("peak_margins") == {"top_cm": 0.2, "bottom_cm": 0.08},
+           "ep-meta.peak_margins 没记下显式边距：%r" % (meta.get("peak_margins"),))
+    _check("[i] 检峰边距：顶 0.20 cm，底 0.08 cm" in out,
+           "非默认边距没打印：%r" % out[:600])
+
+    # sample-band-detect 同样持久化；只给一侧时另一侧解析成默认值并一起记下
+    d2 = os.path.join(work, "margins-sample.vectorcraft")
+    build_doc(d2)
+    rc2, _out2, err2 = _sample(d2, _FakeVC(d2), "--bottom-margin", "0.1")
+    _check(rc2 == 0, "sample 阶段（带边距）返回 %r（stderr=%r）" % (rc2, err2[:400]))
+    _check(_readback(d2)[1].get("peak_margins") == {"top_cm": 0.15, "bottom_cm": 0.1},
+           "sample 阶段记的边距不对：%r" % (_readback(d2)[1].get("peak_margins"),))
+
+    # 没显式给 → 不写 ep-meta（默认值不落盘，以后改常量仍能生效）
+    d3 = os.path.join(work, "margins-default.vectorcraft")
+    build_doc(d3)
+    _marker(d3, _FakeVC(d3))
+    _check("peak_margins" not in _readback(d3)[1],
+           "没给边距却写了 ep-meta.peak_margins：%r" % (_readback(d3)[1].get("peak_margins"),))
+
+    # transform-to-profile：从 ep-meta 读回这组值
+    seen = []
+    real = profiles.analyze
+
+    def spy(*a, **kw):
+        seen.append((kw.get("top_margin_cm"), kw.get("bottom_margin_cm")))
+        return real(*a, **kw)
+
+    profiles.analyze = spy
+    try:
+        rc4, _out4, err4 = _to_profile(d, _FakeVC(d))
+    finally:
+        profiles.analyze = real
+    _check(rc4 == 0, "transform-to-profile 失败（rc=%r, stderr=%r）" % (rc4, err4[:500]))
+    _check(seen == [(0.2, 0.08)], "transform-to-profile 没复用 ep-meta.peak_margins：%r" % (seen,))
+
+    # export：重算报告（fig.mw.json）必须与 profile 同一口径
+    seen[:] = []
+    profiles.analyze = spy
+    try:
+        rc5, _out5, err5 = _export_figure(d, _FakeVC(d))
+    finally:
+        profiles.analyze = real
+    _check(rc5 == 0, "export figure 失败（rc=%r, stderr=%r）" % (rc5, err5[:500]))
+    _check(seen == [(0.2, 0.08)], "export 重算报告没复用 ep-meta.peak_margins：%r" % (seen,))
+
+
+def test_margin_values_stay_exact(work):
+    """ep-meta 存原始 float、重跑原样交回 analyze：0.0854321 不能被四舍五入成 0.0854
+    （贴底带上 4 位小数足以改变「这一条带在不在窗口里」）。"""
+    d = os.path.join(work, "exact-margins.vectorcraft")
+    build_doc(d)
+    rc, _out, err = _marker(d, _FakeVC(d), "--top-margin", "0.123456")
+    _check(rc == 0, "marker（非整边距）返回 %r（stderr=%r）" % (rc, err[:400]))
+    rc, _out, err = _run(["canvas", "transform-to-figure", d, "--bottom-margin", "0.0854321"],
+                         _FakeVC(d))
+    _check(rc == 0, "transform-to-figure 失败（rc=%r, stderr=%r）" % (rc, err[:400]))
+    meta = _readback(d)[1]
+    _check(meta.get("peak_margins") == {"top_cm": 0.123456, "bottom_cm": 0.0854321},
+           "ep-meta 把边距舍入了：%r" % (meta.get("peak_margins"),))
+
+    seen = []
+    real = profiles.analyze
+
+    def spy(*a, **kw):
+        seen.append((kw.get("top_margin_cm"), kw.get("bottom_margin_cm")))
+        return real(*a, **kw)
+
+    profiles.analyze = spy
+    try:
+        rc2, _out2, err2 = _to_profile(d, _FakeVC(d))
+    finally:
+        profiles.analyze = real
+    _check(rc2 == 0, "transform-to-profile 失败（rc=%r, stderr=%r）" % (rc2, err2[:500]))
+    _check(seen == [(0.123456, 0.0854321)],
+           "复用 ep-meta 时被舍入 / 换了值：%r" % (seen,))
+
+
+def test_margin_flags_pipeline_forward(work):
+    """pipeline 把 --top/--bottom-margin 一路带到各阶段（含 transform-to-profile 与 export）：
+    从 marker 入口起步会写 ep-meta；从 transform-to-profile 入口起步只用 args 直传、不写盘。"""
+    seen = []
+    real = profiles.analyze
+
+    def spy(*a, **kw):
+        seen.append((kw.get("top_margin_cm"), kw.get("bottom_margin_cm")))
+        return real(*a, **kw)
+
+    d = os.path.join(work, "pipeline-margins.vectorcraft")
+    build_doc(d)
+    profiles.analyze = spy
+    try:
+        rc, out, err = _run(["pipeline", d, "--entry", "marker-band-detect", "--port", "1",
+                             "--top-margin", "0.22", "--bottom-margin", "0.06"], _FakeVC(d))
+    finally:
+        profiles.analyze = real
+    _check(rc == 0, "pipeline（marker 入口 + 边距）返回 %r（stderr=%r）" % (rc, err[:600]))
+    _check(_readback(d)[1].get("peak_margins") == {"top_cm": 0.22, "bottom_cm": 0.06},
+           "pipeline 的显式边距没落到 ep-meta：%r" % (_readback(d)[1].get("peak_margins"),))
+    _check(len(seen) >= 2 and all(s == (0.22, 0.06) for s in seen),
+           "pipeline 没把边距带到每个重算阶段：%r" % (seen,))
+
+    d2 = os.path.join(work, "pipeline-profile-margins.vectorcraft")
+    build_doc(d2)
+    seen[:] = []
+    profiles.analyze = spy
+    try:
+        rc2, _out2, err2 = _run(["pipeline", d2, "--entry", "transform-to-profile", "--port", "1",
+                                 "--top-margin", "0.31", "--bottom-margin", "0.02"], _FakeVC(d2))
+    finally:
+        profiles.analyze = real
+    _check(rc2 == 0, "pipeline（profile 入口 + 边距）返回 %r（stderr=%r）" % (rc2, err2[:600]))
+    _check(len(seen) >= 2 and all(s == (0.31, 0.02) for s in seen),
+           "pipeline 直传边距没到 transform-to-profile / export：%r" % (seen,))
+    _check("peak_margins" not in _readback(d2)[1],
+           "pipeline 直传不该写 ep-meta.peak_margins：%r" % (_readback(d2)[1].get("peak_margins"),))
+
+
+def test_margin_flags_reject_invalid(work):
+    """负数 / NaN / inf 被边界层拒绝（退出 2、说清哪一侧），不碰文档。"""
+    d = os.path.join(work, "bad-margins.vectorcraft")
+    build_doc(d)
+    snap = open(d, "rb").read()
+    # 负的科学计数法必须写成 `--flag=-1e-9`：分开写会被 argparse 当成新的选项（"expected one argument"），
+    # 根本到不了边界层；这里要验的是边距校验本身，所以两种入口各覆盖一次。
+    cases = ((["--top-margin", "-0.1"], "不能为负"),
+             (["--bottom-margin", "nan"], "有限"),
+             (["--top-margin", "inf"], "有限"),
+             (["--bottom-margin=-1e-9"], "不能为负"))
+    for flags, needle in cases:
+        rc, out, err = _marker(d, _FakeVC(d), *flags)
+        _check(rc == 2, "%r 没被拒（rc=%r, out=%r, err=%r）" % (flags, rc, out[:300], err[:300]))
+        _check(needle in (out + err), "%r 的报错没写清原因：%r" % (flags, (out + err)[:400]))
+        _check(open(d, "rb").read() == snap, "%r 被拒却改了文档" % (flags,))
+
+
+def test_margin_flags_zero(work):
+    """0 是合法值：显式传 0 要落进 ep-meta（不是被当成缺省），并打印 0.00。"""
+    d = os.path.join(work, "zero-margins.vectorcraft")
+    build_doc(d)
+    rc, out, err = _marker(d, _FakeVC(d), "--top-margin", "0", "--bottom-margin", "0")
+    _check(rc == 0, "边距 0 被拒（rc=%r, stderr=%r）" % (rc, err[:400]))
+    _check(_readback(d)[1].get("peak_margins") == {"top_cm": 0.0, "bottom_cm": 0.0},
+           "边距 0 没写进 ep-meta：%r" % (_readback(d)[1].get("peak_margins"),))
+    _check("顶 0.00 cm" in out and "底 0.00 cm" in out, "没打印 0.00 边距：%r" % out[:500])
+
+
 TESTS = [("parser_and_removed_flat_cli", test_parser_and_removed_flat_cli),
          ("marker_redetect_and_isolation", test_marker_redetect_and_isolation),
          ("low_confidence_downstream", test_low_confidence_downstream),
@@ -1132,7 +1335,13 @@ TESTS = [("parser_and_removed_flat_cli", test_parser_and_removed_flat_cli),
          ("sample_reset_clears_overrides", test_sample_reset_clears_overrides),
          ("crop_to_lanes_rebuild_noop", test_crop_to_lanes_rebuild_noop),
          ("lane_label_isolation", test_lane_label_isolation),
-         ("first_detection_tries_configured_candidates", test_first_detection_tries_configured_candidates)]
+         ("first_detection_tries_configured_candidates", test_first_detection_tries_configured_candidates),
+         ("plan_forwards_peak_margins", test_plan_forwards_peak_margins),
+         ("margin_flags_persist_and_reuse", test_margin_flags_persist_and_reuse),
+         ("margin_values_stay_exact", test_margin_values_stay_exact),
+         ("margin_flags_pipeline_forward", test_margin_flags_pipeline_forward),
+         ("margin_flags_reject_invalid", test_margin_flags_reject_invalid),
+         ("margin_flags_zero", test_margin_flags_zero)]
 
 
 def run(verbose=True):

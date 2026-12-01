@@ -2542,6 +2542,13 @@ def run():
             assert all("25" not in n["name"] for n in band_labels), band_labels
     ok += 1
 
+    # 检峰边距（spec peak-detection-margins）：默认 / 贴边 / 校验 / 吃光窗口 / IMG_1586 / 超大有限值
+    for _fn in (test_peak_margins_bottom_and_top_bands, test_peak_margins_validation,
+                test_peak_margins_cropped_away_window, test_peak_margins_img1586_unchanged,
+                test_peak_margins_huge_finite, test_peak_margin_keywords_are_optional):
+        _fn()
+        ok += 1
+
     print("test_core %d/%d 通过" % (ok, ok))
     return 0
 
@@ -2912,3 +2919,130 @@ def _synth_wells(path, first_cm, pitch_cm, n=15, ladder_rows_cm=()):
     # 加一层固定种子的纹理：纯色合成图的噪声为 0，会让 top-hat 在带间鼓出的假峰也过门槛（真胶不会这样）
     _run([MAGICK, "-size", "860x625", "xc:gray(200)"] + draw
          + ["-seed", "7", "-attenuate", "0.25", "+noise", "Gaussian", "-depth", "8", path])
+
+
+# ---------------------------------------------------------------- 检峰边距（spec peak-detection-margins）
+
+def _margin_profile(height_cm=6.0, px_per_cm=100.0, bands=(), bg=235.0):
+    """合成一维灰度剖面：带 = 矩形芯（half）+ 线性软边（soft），与 `gel_png` 的合成口径同形。
+
+    列恒定、背景纯色 → 局部极小就是带的中心，可直接对「带在不在」下断言，不依赖 ImageMagick。
+    """
+    n = int(round(height_cm * px_per_cm))
+    out = []
+    for i in range(n):
+        y = (i + 0.5) / px_per_cm
+        value = bg
+        for y0, depth, half, soft in bands:
+            d = abs(y - y0)
+            if d <= half:
+                f = 1.0
+            elif d < half + soft:
+                f = 1.0 - (d - half) / soft
+            else:
+                continue
+            value = min(value, bg - depth * f)
+        out.append(value)
+    return out
+
+
+def _peak_near(gs, y_cm, px_per_cm=100.0, **kwargs):
+    """这条剖面里有没有落在 y_cm ± 0.02 cm 的局部极小。"""
+    dark, raw = profiles._peaks(gs, px_per_cm, **kwargs)
+    assert len(dark) == len(gs)
+    return any(abs((i + 0.5) / px_per_cm - y_cm) <= 0.02 for i, _prom in raw)
+
+
+def test_peak_margins_bottom_and_top_bands():
+    """默认 0.15 / 0.05：贴底的 0.08 cm 带留得住，旧 0.30 cm 会截掉；0 合法且能取到更贴边的带。"""
+    gs = _margin_profile(bands=[(1.0, 60, .03, .02), (2.0, 60, .03, .02),
+                                (3.0, 60, .03, .02), (5.92, 55, .03, .02)])
+    assert _peak_near(gs, 5.92), "默认底边距 0.05 没取到贴底的带"
+    assert not _peak_near(gs, 5.92, bottom_margin_cm=0.30), "底边距 0.30 仍取到了贴底的带"
+    assert _peak_near(gs, 5.92, bottom_margin_cm=0.0), "底边距 0 不合法或被当成缺省"
+
+    top = _margin_profile(bands=[(0.03, 60, .03, .02), (3.0, 60, .03, .02)])
+    assert not _peak_near(top, 0.03), "默认顶边距 0.15 没让开加样孔底缘"
+    assert _peak_near(top, 0.03, top_margin_cm=0.0), "顶边距 0 不合法或被当成缺省"
+
+    # 缺省 = 模块常量 = 显式传常量：同一条剖面逐值一致（默认值没有走另一条代码路径）
+    assert profiles._peaks(gs, 100.0) == profiles._peaks(
+        gs, 100.0, top_margin_cm=profiles.PEAK_TOP_MARGIN_CM,
+        bottom_margin_cm=profiles.PEAK_BOTTOM_MARGIN_CM)
+    assert profiles.PEAK_TOP_MARGIN_CM == 0.15 and profiles.PEAK_BOTTOM_MARGIN_CM == 0.05
+
+
+def test_peak_margins_validation():
+    """负数 / NaN / ±inf 一律 ValueError（两侧都校验）；0 合法。"""
+    gs = _margin_profile(bands=[(1.0, 60, .03, .02)])
+    for bad in (-0.1, -1e-9, float("nan"), float("inf"), float("-inf")):
+        for kw in ("top_margin_cm", "bottom_margin_cm"):
+            try:
+                profiles._peaks(gs, 100.0, **{kw: bad})
+            except ValueError:
+                pass
+            else:
+                raise AssertionError("%s=%r 没有被拒绝" % (kw, bad))
+    profiles._peaks(gs, 100.0, top_margin_cm=0.0, bottom_margin_cm=0.0)   # 0 不抛
+
+
+def test_peak_margins_cropped_away_window():
+    """边距吃光整条剖面 → 空结果、不崩溃：_peaks / call_bands / pick_marker / snap_lines。"""
+    gs = _margin_profile(bands=[(3.0, 60, .03, .02)])
+    ys = [(i + 0.5) / 100.0 for i in range(len(gs))]
+    dark, raw = profiles._peaks(gs, 100.0, top_margin_cm=100.0, bottom_margin_cm=100.0)
+    assert len(dark) == len(gs) and raw == []
+    called, noise = profiles.call_bands(ys, gs, gs, 100.0,
+                                        top_margin_cm=100.0, bottom_margin_cm=100.0)
+    assert called == [] and noise >= 0.0
+    rows, info = profiles.pick_marker(ys, gs, 100.0, 3,
+                                      top_margin_cm=100.0, bottom_margin_cm=100.0)
+    assert rows == [] and info["ok"] is False and "局部极小" in info["reason"], info
+    bands, notes = profiles.snap_lines([{"mw": 100.0, "y_cm": 3.0}], ys, gs, 100.0,
+                                       top_margin_cm=100.0, bottom_margin_cm=100.0)
+    assert len(bands) == 1 and bands[0]["snapped"] is False and notes
+    assert bands[0]["y_cm"] == 3.0 and bands[0]["line_y_cm"] == 3.0
+
+
+def test_peak_margins_img1586_unchanged():
+    """IMG_1586 第 3 道：显式传默认常量与缺省完全一致（默认 .15/.05 不改变既有基线）。"""
+    path = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
+                        "fixtures", "marker-lane-img1586.json")
+    with open(path) as f:
+        fx = json.load(f)
+    n = len(fx["gray"])
+    ys = [fx["y0_cm"] + i * (fx["y1_cm"] - fx["y0_cm"]) / (n - 1) for i in range(n)]
+    base_rows, base_info = profiles.pick_marker(ys, fx["gray"], fx["px_per_cm"], 11)
+    rows, info = profiles.pick_marker(
+        ys, fx["gray"], fx["px_per_cm"], 11,
+        top_margin_cm=profiles.PEAK_TOP_MARGIN_CM,
+        bottom_margin_cm=profiles.PEAK_BOTTOM_MARGIN_CM)
+    assert base_info["ok"] and len(base_rows) == 11, base_info
+    assert rows == base_rows and info == base_info
+    assert all(abs(r["y_cm"] - y) <= 0.03
+               for r, y in zip(rows, fx["calibration_cm"])), rows
+
+
+def test_peak_margins_huge_finite():
+    """1e308 cm 是合法有限值，但乘 px_per_cm 会溢出成 inf：必须安全返回空峰列，不抛 OverflowError。"""
+    gs = _margin_profile(bands=[(3.0, 60, .03, .02)])
+    ys = [(i + 0.5) / 100.0 for i in range(len(gs))]
+    for kwargs in ({"top_margin_cm": 1e308}, {"bottom_margin_cm": 1e308},
+                   {"top_margin_cm": 1e308, "bottom_margin_cm": 1e308}):
+        dark, raw = profiles._peaks(gs, 100.0, **kwargs)
+        assert len(dark) == len(gs) and raw == [], kwargs
+        called, noise = profiles.call_bands(ys, gs, gs, 100.0, **kwargs)
+        assert called == [] and noise >= 0.0, kwargs
+        rows, info = profiles.pick_marker(ys, gs, 100.0, 1, **kwargs)
+        assert rows == [] and info["ok"] is False, (kwargs, info)
+
+
+def test_peak_margin_keywords_are_optional():
+    """公开入口都收 top_margin_cm / bottom_margin_cm，缺省 None（交给模块常量 / ep-meta）。"""
+    import inspect
+    for fn in (profiles._peaks, profiles.pick_marker, profiles.snap_lines,
+               profiles.call_bands, profiles.analyze):
+        params = inspect.signature(fn).parameters
+        for name in ("top_margin_cm", "bottom_margin_cm"):
+            assert name in params, "%s 缺 %s" % (fn.__name__, name)
+            assert params[name].default is None, (fn.__name__, name, params[name].default)

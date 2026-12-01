@@ -158,7 +158,7 @@ class _FakeApp:
             return {"id": self.next}
         if cmd == "layer.move":
             for i in p["ids"]:
-                self.obj[i] = p["target"]
+                self.obj[i] = self.obj[p["target"]] if p["place"] == "below" else p["target"]
             return {"ids": p["ids"]}
         if cmd in ("edit.clear",):
             for i in p["ids"]:
@@ -319,6 +319,8 @@ def run():
                                     {"x": 100.0, "y": 477.0}], "closed": True}, rect
         mk = next(p for cm, p in g if cm == "object.clippingMask.make")
         assert mk["ids"][1] == img_id and len(mk["ids"]) == 2, mk
+        move = ("layer.move", {"ids": [img_id], "target": mk["ids"][0], "place": "below"})
+        assert move in g and g.index(move) < g.index(("object.clippingMask.make", mk)), g
         gid = s["created_ids"][0]
         assert ("object.setProps", {"id": gid, "name": "gel seg 2"}) in g and fa.obj[gid] == 1
         assert g[0] == ("layer.setProps", {"id": 1, "locked": False}) and \

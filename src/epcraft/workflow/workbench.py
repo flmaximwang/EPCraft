@@ -832,6 +832,15 @@ def cmd_lanes_to_transform(args):
 
 # ================================================================ marker-band-detect
 
+def _peak_margins(args, meta):
+    """→ (top_cm, bottom_cm, 是否显式给过)；显式给过才把合并后的值写回 ep-meta。"""
+    top_cm, bottom_cm = wconfig.peak_margins(args, meta)
+    if (abs(top_cm - profiles.PEAK_TOP_MARGIN_CM) > 1e-9
+            or abs(bottom_cm - profiles.PEAK_BOTTOM_MARGIN_CM) > 1e-9):
+        print("[i] 检峰边距：顶 %.2f cm，底 %.2f cm" % (top_cm, bottom_cm))
+    return top_cm, bottom_cm, wconfig.peak_margins_explicit(args)
+
+
 def _marker_model(model, labels):
     """显式 --markers / --preset：把 ep-meta.marker_labels 换成新配置展开的 MW 槽。
 
@@ -853,6 +862,7 @@ def cmd_marker_band_detect(args):
         raise RuntimeError("03 - Transformation 缺 transformed gel —— 先跑 `epcraft canvas lanes-to-transform %s`" % path)
     _tgel, t_png = wdoc.transformed_gel_png(ctx["document"], ctx["blobs"])
     n = len(model["lanes"])
+    top_cm, bottom_cm, margins_explicit = _peak_margins(args, meta)
     cfg = wconfig.marker_config(args, meta)
     from ..config import load_markers
     _mcfg, labels, mk_note = load_markers(cfg["path"], cfg["preset"])
@@ -864,13 +874,16 @@ def cmd_marker_band_detect(args):
     if explicit:
         model = _marker_model(model, labels)
     rk = marker_redetect.plan(model, ctx["png"], lane=getattr(args, "lane", None),
-                              document=ctx["document"], transformed_png=t_png)
+                              document=ctx["document"], transformed_png=t_png,
+                              top_margin_cm=top_cm, bottom_margin_cm=bottom_cm)
     for line in marker_redetect.format_plan(rk):
         print(line)
     for note in list(mnotes) + list(rk.get("notes") or []):
         print("[i] %s" % note)
     patch = {"marker_lane": rk["lane"], "marker_confidence": rk["confidence"],
              "marker_config": dict(cfg), "marker_lanes": list(cand)}
+    if margins_explicit:
+        patch["peak_margins"] = wconfig.peak_margins_record(top_cm, bottom_cm)
     if explicit:
         patch["marker_labels"] = list(model["meta"]["marker_labels"])
     ops = list(rk.get("ops") or [])
@@ -893,6 +906,7 @@ def cmd_sample_band_detect(args):
         raise RuntimeError("03 - Transformation 缺 transformed gel —— 先跑 `epcraft canvas lanes-to-transform %s`" % path)
     _tgel, t_png = wdoc.transformed_gel_png(ctx["document"], ctx["blobs"])
     n = len(model["lanes"])
+    top_cm, bottom_cm, margins_explicit = _peak_margins(args, meta)
     reset_lanes, reset_all, warns = gel_session.peak_reset_lanes(model, getattr(args, "reset_peaks", None))
     for w in warns:
         print("[!] %s" % w)
@@ -903,10 +917,13 @@ def cmd_sample_band_detect(args):
     raw = {}
     report = gel_session.mark_low_confidence(
         model, profiles.analyze(model, ctx["png"], [None] * n, overrides=overrides or None,
-                                raw=raw, transformed_png=t_png))
+                                raw=raw, transformed_png=t_png,
+                                top_margin_cm=top_cm, bottom_margin_cm=bottom_cm))
     bands_patch = gel_session.meta_state(model, raw)
     if overrides:
         bands_patch["peak_overrides"] = overrides
+    if margins_explicit:
+        bands_patch["peak_margins"] = wconfig.peak_margins_record(top_cm, bottom_cm)
 
     tx, ty = vc_file.transformed_origin(ctx["document"])
     x_ints = warp.lane_x_intervals(model["lanes"])

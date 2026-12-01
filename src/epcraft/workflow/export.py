@@ -37,6 +37,7 @@ from ..figure import workbench_io
 from ..vc import control as vc_control
 from ..vc import file as vc_file
 from ..vc import sync as sync_exec
+from . import config as wconfig
 from . import document as wdoc
 
 
@@ -85,17 +86,24 @@ def _write_json(path, data):
     return path
 
 
-def _report(document, blobs):
-    """按当前活文档重算分析 → 报告 v2 dict（**不改文档**）。"""
+def _report(document, blobs, args=None):
+    """按当前活文档重算分析 → 报告 v2 dict（**不改文档**）。
+
+    检峰边距与 transform-to-profile 同一口径（`config.peak_margins`）：pipeline 一路带下来的
+    显式 `--top/--bottom-margin` 优先，其次 ep-meta.peak_margins，最后默认值 —— 否则导出时重算
+    会把 `transform-to-profile` 刚写好的报告按默认边距改写（spec peak-detection-margins §4.2）。
+    """
     model, _notes = wdoc.model_from(document)
     _gel, png = wdoc.gel_png(document, blobs)
     if vc_file.transformed_gel_node(document) is None:
         raise RuntimeError("03 - Transformation 缺 transformed gel —— 先跑 `epcraft canvas lanes-to-transform`")
     _tgel, t_png = wdoc.transformed_gel_png(document, blobs)
+    top_cm, bottom_cm = wconfig.peak_margins(args, model["meta"])
     report = gel_session.mark_low_confidence(
         model, profiles.analyze(model, png, [None] * len(model["lanes"]),
                                 overrides=model["meta"].get("peak_overrides"),
-                                transformed_png=t_png))
+                                transformed_png=t_png,
+                                top_margin_cm=top_cm, bottom_margin_cm=bottom_cm))
     names = model["meta"].get("lane_names") or []
     return dict(report, lanes=[dict(ln, label=names[ln["lane"] - 1] if ln["lane"] - 1 < len(names) else None)
                                for ln in report["lanes"]])
@@ -258,7 +266,7 @@ def cmd_export(args):
     # 先把所有输出路径与报告一次校验完（任何一处不合法都不开始导图）。
     wdoc.check_outputs([t for _n, t in targets] + ([report_path] if report_path else []), inputs)
     # 报告也要在写任何 PNG 之前算好：缺 Workbench / 胶面图时直接失败，不留半套输出。
-    report = _report(document, blobs) if report_path else None
+    report = _report(document, blobs, args) if report_path else None
     indexes = [(name, target, _board_index(client, CANVAS_BOARD[name])) for name, target in targets]
     changed = 0
     for name, target, idx in indexes:

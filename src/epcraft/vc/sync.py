@@ -302,12 +302,17 @@ def _create(client, sp, document):
         corners = sp.get("quad") or [(x, y), (x + w, y), (x + w, y + h), (x, y + h)]
         rect = ex("path.create", {"anchors": [{"x": px, "y": py} for px, py in corners],
                                   "closed": True})["id"]
+        # VC 的复制件留在源图层。移到蒙版正下方，同时确定目标图层和堆叠顺序。
+        ex("layer.move", {"ids": [img], "target": rect, "place": "below"})
         return ex("object.clippingMask.make", {"ids": [rect, img]})["id"]
     raise vc_control.VCError("未知规格 kind=%r（%r）" % (k, sp.get("name")))
 
 
 def _source_image(document, key):
-    """文档里已有的、用同一个 images key 的图（优先 gel 层里叫 gel 的那张 Workbench 胶面图）。"""
+    """优先复制源胶面，避免选中同 key 的 Figure 剪切组子图。"""
+    transformed = vc_file.transformed_gel_node(document)
+    if transformed is not None and transformed["kind"].get("key") == key:
+        return transformed
     best = None
     for lay, n in vc_file.walk(document):
         if n["kind"].get("type") == "image" and n["kind"].get("key") == key:

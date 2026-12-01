@@ -90,7 +90,7 @@ def _patch_export(meta, builder, client, document=None):
         _patched(wdoc, "load_meta", lambda obj: meta),
         _patched(wdoc, "live_document",
                  lambda port, path, open_if_missing=True: (client, document or client.document, {})),
-        _patched(wexport, "_report", lambda document, blobs: {"lanes": [], "notes": []}),
+        _patched(wexport, "_report", lambda document, blobs, args=None: {"lanes": [], "notes": []}),
         _patched(mw, "write_v2", lambda report, path: open(path, "w", encoding="utf-8").write("{}")),
     ]
 
@@ -112,7 +112,7 @@ def test_export_all_dpi_rules():
                 _patched(wdoc, "load_meta", lambda obj: meta), \
                 _patched(wdoc, "live_document",
                          lambda port, path, open_if_missing=True: (client, client.document, {})), \
-                _patched(wexport, "_report", lambda document, blobs: {"lanes": [], "notes": []}), \
+                _patched(wexport, "_report", lambda document, blobs, args=None: {"lanes": [], "notes": []}), \
                 _patched(mw, "write_v2",
                          lambda report, path: open(path, "w", encoding="utf-8").write("{}")):
             assert wexport.cmd_export(_export(doc, canvas_name="all")) == 0
@@ -384,13 +384,52 @@ def test_export_cli_error_boundary():
         assert "\n" not in err.rstrip("\n"), err
 
 
+def test_export_report_reuses_saved_peak_margins():
+    """导出重算报告与 transform-to-profile 同口径（spec peak-detection-margins §4.2）：
+    命令行显式边距 > ep-meta.peak_margins > 模块常量 —— 否则导出会按默认边距把报告改回去。"""
+    from epcraft.gel import profiles
+
+    model = {"lanes": [{"lane": 1}],
+             "meta": {"peak_margins": {"top_cm": 0.2, "bottom_cm": 0.07}}}
+    seen = []
+
+    def fake_analyze(mdl, png, names, **kwargs):
+        seen.append((kwargs.get("top_margin_cm"), kwargs.get("bottom_margin_cm")))
+        return {"lanes": []}
+
+    def report(args=None):
+        patches = [
+            _patched(wexport.wdoc, "model_from", lambda document: (model, [])),
+            _patched(wexport.wdoc, "gel_png", lambda document, blobs: (None, b"gel")),
+            _patched(wexport.vc_file, "transformed_gel_node", lambda document: {"id": 1}),
+            _patched(wexport.wdoc, "transformed_gel_png",
+                     lambda document, blobs: (None, b"transformed")),
+            _patched(wexport.profiles, "analyze", fake_analyze),
+        ]
+        return _run_patched(patches, lambda: wexport._report({"doc": 1}, {}, args))
+
+    got = report()
+    assert seen == [(0.2, 0.07)], seen
+    assert got["lanes"] == []
+    # pipeline 从 transform-to-profile 起步：显式边距经 args 直传，导出必须用同一组
+    report(types.SimpleNamespace(top_margin=0.3, bottom_margin=None))
+    assert seen[-1] == (0.3, 0.07), seen
+    report(types.SimpleNamespace(top_margin=None, bottom_margin=0.0))
+    assert seen[-1] == (0.2, 0.0), seen
+    # 没有 ep-meta 记录 → 模块默认（.15/.05）
+    model["meta"] = {}
+    report()
+    assert seen[-1] == (profiles.PEAK_TOP_MARGIN_CM, profiles.PEAK_BOTTOM_MARGIN_CM), seen
+
+
 def run():
     tests = [test_export_all_dpi_rules, test_export_all_explicit_dpi_wins,
              test_export_reordered_artboards_use_names, test_export_preflight_is_all_or_nothing,
              test_export_hardlink_alias_refused, test_crop_json_snapshot_uses_live_frame,
              test_crop_json_refuses_bad_live_frame, test_import_crop_validates_then_commits,
              test_import_crop_rejects_before_commit,
-             test_import_lanes_single_undo_no_downstream, test_export_cli_error_boundary]
+             test_import_lanes_single_undo_no_downstream, test_export_cli_error_boundary,
+             test_export_report_reuses_saved_peak_margins]
     for test in tests:
         test()
     print("test_workflow %d/%d passed" % (len(tests), len(tests)))

@@ -1,5 +1,4 @@
 """Exercise the canvas pipeline through the public CLI with a file-backed VectorCraft double."""
-import base64
 import contextlib
 import io
 import json
@@ -9,41 +8,10 @@ from pathlib import Path
 from unittest.mock import patch
 
 from epcraft.cli.gel_photo import main
-from epcraft.vc import control, file, sync
-from epcraft.workflow import document
+from epcraft.vc import control, file
+from epcraft.workflow import document, pipeline
 from epcraft.workflow.pipeline import STAGES
 from ..gel.test_marker_redetect import DPI, H_CM, LANES, MARK_PASS, PAD_CM, PPC, W_CM, _FakeVC, _marker_cfg, gel_png
-
-
-class _CanvasTab(_FakeVC):
-    """控制口双：补上五画板阶段真正会发的 `file.place` 与两种 `object.transform`。"""
-
-    def _c_file_place(self, params):
-        """`file.place` → 内嵌图片 + 一个 image 对象（按原像素大小落 (x, y)，随后的 object.transform 再到位）。"""
-        data = base64.b64decode(params["dataBase64"])
-        key, w, h = file.add_image(self.doc, data)
-        x, y = (float(v) for v in (params["rect"][:2]))
-        node = file.image(self.doc, params.get("name", ""), key, w, h, x, y, 1.0)
-        return {"ids": [self._emit(node)["id"]]}
-
-    def _c_object_transform(self, params):
-        """`object.transform`：copy=true 复制一份（同步预览图那种），省略 / false 就地左乘矩阵（in-place）。"""
-        assert len(params["ids"]) == 1
-        node = self._find(params["ids"][0])
-        xf = sync._compose(params["matrix"], node["kind"]["xf"])
-        if not params.get("copy"):
-            node["kind"]["xf"] = list(xf)
-            return {"ids": [node["id"]]}
-        copy = file.image(self.doc, node.get("name", ""), node["kind"]["key"],
-                          node["kind"]["width"], node["kind"]["height"], xf[4], xf[5], xf[0])
-        copy["kind"]["xf"] = list(xf)
-        return {"ids": [self._emit(copy)["id"]]}
-
-    def _c_object_clippingMask_make(self, params):
-        mask, content = [self._find(node_id) for node_id in params["ids"]]
-        group = file.clip_quad(self.doc, "", file.rect_corners(mask), content)
-        self._c_edit_clear(params)
-        return self._emit(group)
 
 
 class _Tabs:
@@ -57,7 +25,7 @@ class _Tabs:
                                for tab in self.tabs]}
 
     def open(self, path):
-        tab = _CanvasTab(path)
+        tab = _FakeVC(path)
         tab.dirty = False
         self.tabs.append(tab)
         self.active = len(self.tabs) - 1
@@ -175,6 +143,28 @@ def test_full_pipeline_repeat_and_resume():
             assert _run(*trimmed).count("0 个改动") == len(STAGES) - STAGES.index("lane-label")
 
 
+def test_margin_preflight_fails_before_connecting():
+    """显式边距在连接 VectorCraft / 任何 stage 写入之前校验：非法值 exit 2，文档字节与连接口都不动。"""
+    with tempfile.TemporaryDirectory() as directory:
+        doc = Path(directory) / "fig.vectorcraft"
+        _run("canvas", "init-canvas", doc)
+        before = doc.read_bytes()
+        connected = []
+
+        def never(*args, **kwargs):
+            connected.append(args)
+            raise AssertionError("margin preflight 之后才允许连接 VectorCraft")
+
+        with patch.object(pipeline.wdoc, "connect_existing", side_effect=never):
+            for flag, needle in (("--top-margin=-1", "不能为负"),
+                                 ("--bottom-margin=nan", "有限数字"),
+                                 ("--top-margin=inf", "有限数字")):
+                status, output, errors = _cli(
+                    "pipeline", doc, "--entry", "transform-to-profile", flag)
+                assert status == 2 and needle in errors, (flag, status, output, errors)
+        assert connected == [] and doc.read_bytes() == before
+
+
 def test_config_memory_flows_between_stages():
     """`ep-meta` 记忆（spec §5.4）：显式旗标写回，后续阶段省略就沿用；缺一个两边都没给的值时，
     报错要指名本该写它的那个阶段。"""
@@ -235,6 +225,7 @@ def test_config_memory_flows_between_stages():
 
 def run():
     cases = (test_offline_pipeline_and_init, test_full_pipeline_repeat_and_resume,
+             test_margin_preflight_fails_before_connecting,
              test_config_memory_flows_between_stages)
     for case in cases:
         case()

@@ -20,16 +20,20 @@
      marker_config     crop-to-lanes                           marker-band-detect
      marker_lanes      crop-to-lanes / lane-label              marker-band-detect / crop-to-lanes
      lane_names        crop-to-lanes / lane-label              lane-label / 两个 transition
+     peak_margins      marker-band-detect / sample-band-detect transform-to-profile / export
+                                                              （显式 --top/--bottom-margin 才写）
 
 「两者都没有」的错必须指名**是哪个阶段本该写它**（spec §5.4）：
 `ep-meta 里没有 marker_config —— 先跑 canvas crop-to-lanes --markers <json>`。
 """
 import argparse
+import math
 import os
 
 from ..config import load_cfg, load_markers
 from ..config import as_entry
 from ..figure import figure
+from ..gel import profiles
 from ..gel import session as gel_session
 from ..gel.lanes import parse_keep
 from ..gel import crop as crop_geom
@@ -38,7 +42,7 @@ from ..gel import crop as crop_geom
 CONFIG_KEYS = (
     "photo", "photo_sha1", "photo_size", "gel_preset", "gel", "preset", "dpi",
     "crop", "profiles_layout", "label_angle", "lane_angles", "trim_lanes",
-    "marker_config", "marker_lanes", "lane_names",
+    "marker_config", "marker_lanes", "lane_names", "peak_margins",
 )
 
 DETECT_FLAGS = ("gel_size", "gel_cm", "gel_lanes", "trim_top_cm", "trim_bottom_cm",
@@ -61,6 +65,61 @@ def remember(meta, patch):
         if value is not None:
             meta[key] = value
     return meta
+
+
+# ---------------------------------------------------------------- 检峰边距（spec peak-detection-margins §4.2）
+
+def check_peak_margin(value, flag):
+    """检峰边距的合法性：有限、>= 0（0 合法）；否则 ValueError。返回 float。"""
+    try:
+        cm = float(value)
+    except (TypeError, ValueError):
+        raise ValueError("%s 要是数字（收到 %r）" % (flag, value))
+    if not math.isfinite(cm):
+        raise ValueError("%s 要是有限数字（收到 %r）" % (flag, value))
+    if cm < 0:
+        raise ValueError("%s 不能为负（收到 %r）" % (flag, value))
+    return cm
+
+
+def peak_margins(args, meta):
+    """检峰边距 → (top_cm, bottom_cm)。
+
+    解析顺序（spec §4.2）：命令行 --top-margin / --bottom-margin（非 None）优先；其次
+    ep-meta.peak_margins 的 top_cm / bottom_cm；最后回退 profiles.PEAK_TOP_MARGIN_CM /
+    PEAK_BOTTOM_MARGIN_CM。`args` 可以是 None（没有命令行上下文时只读 ep-meta）。
+    任一侧非有限或 < 0 抛 ValueError。
+    """
+    saved = meta.get("peak_margins")
+    saved = saved if isinstance(saved, dict) else {}
+    top = getattr(args, "top_margin", None)
+    bottom = getattr(args, "bottom_margin", None)
+    if top is None:
+        top = saved.get("top_cm")
+    if bottom is None:
+        bottom = saved.get("bottom_cm")
+    if top is None:
+        top = profiles.PEAK_TOP_MARGIN_CM
+    if bottom is None:
+        bottom = profiles.PEAK_BOTTOM_MARGIN_CM
+    return (check_peak_margin(top, "--top-margin"),
+            check_peak_margin(bottom, "--bottom-margin"))
+
+
+def peak_margins_explicit(args):
+    """命令行是否显式给了任一侧边距（决定要不要写回 ep-meta.peak_margins）。"""
+    return (getattr(args, "top_margin", None) is not None
+            or getattr(args, "bottom_margin", None) is not None)
+
+
+def peak_margins_record(top_cm, bottom_cm):
+    """写进 ep-meta.peak_margins 的形状：两侧都记（未显式给的一侧已解析成 meta/默认值）。
+
+    存原始 float，**不四舍五入**：后续 standalone 重跑（两个检带命令、transform-to-profile、
+    export）都按 ep-meta 里这组值解析，必须与这次调用传给 `profiles.analyze` 的完全一致；
+    四位小数在贴底带（如 10 kD 距底 0.085 cm）上足以改变「这一条带在不在窗口里」。
+    """
+    return {"top_cm": float(top_cm), "bottom_cm": float(bottom_cm)}
 
 
 # ---------------------------------------------------------------- 检测参数与预设

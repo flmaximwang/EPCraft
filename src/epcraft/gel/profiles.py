@@ -30,6 +30,8 @@ BASE_HALF_CM = 0.30      # top-hat 基线半窗（stage 3：20 分析 px ≈ 0.3
 SMOOTH_CM = 0.03         # 轻平滑半窗（stage 3：3 行 ≈ 0.03 cm；再重会抹平 2–3 px 高的窄带）
 MIN_SEP_CM = 0.05        # 两峰最小间隔（并带 21/20 kD 的两条约隔 0.12 cm）
 FLANK_CM = 0.15          # 局部显著度的两侧比较范围（= 基线半窗的一半；IMG_1496 实测比整窗少叫背景纹理）
+PEAK_TOP_MARGIN_CM = 0.15   # 检峰时距剖面顶端的禁区（避开加样孔底边缘；原 0.5 * BASE_HALF_CM）
+PEAK_BOTTOM_MARGIN_CM = 0.05  # 检峰时距剖面底端的禁区（原 0.30 cm 会把贴底的 10 kD 等低分子量条带截掉）
 K_NOISE = 4.0            # 显著度 ≥ K_NOISE × 噪声（只用于样品道；marker 道见 pick_marker）
 GAP_RATIO = 2.0          # marker 道：第 N 名显著度 ≥ GAP_RATIO × 第 N+1 名（断崖闸门）。实测真梯子：IMG_1586
                          # 修好裁切框后 2.7×（旧裁剪 7.3×）、合成 IMG_1496 3.8×；非梯子道 ≤ 1.7× —— 取中间偏下
@@ -224,13 +226,42 @@ def noise_of(sm):
     return sigma
 
 
-def _peaks(gs, px_per_cm):
+def _peak_margins(top_margin_cm=None, bottom_margin_cm=None):
+    """检峰边距 → (top_cm, bottom_cm)；None 取模块常量，负数 / NaN / inf 抛 ValueError。
+
+    边距是「剖面两端各让开多少 cm 不取峰」：顶端避开加样孔底边缘，底端别把贴底的低分子量带截掉。
+    允许 0.0（像素换算时仍至少留 1 行，保证 dark[i-1] / dark[i+1] 邻域有效）。
+    """
+    top = PEAK_TOP_MARGIN_CM if top_margin_cm is None else float(top_margin_cm)
+    bottom = PEAK_BOTTOM_MARGIN_CM if bottom_margin_cm is None else float(bottom_margin_cm)
+    for name, value in (("top_margin_cm", top), ("bottom_margin_cm", bottom)):
+        if not math.isfinite(value) or value < 0.0:
+            raise ValueError("%s 必须是有限的非负数（cm）：%r" % (name, value))
+    return top, bottom
+
+
+def _margin_px(margin_cm, px_per_cm, n):
+    """边距的像素宽度，封顶为剖面长度 n（>= 全高的边距等价于吃光剖面）。
+
+    1e308 cm 这类合法有限值乘 px_per_cm 会溢出成 inf，round(inf) 会抛 OverflowError；
+    封顶后统一走 `(dark, [])` 分支，行为与「边距比剖面还长」一致。
+    """
+    scaled = margin_cm * px_per_cm
+    if not math.isfinite(scaled) or scaled >= n:
+        return n
+    return max(1, int(round(scaled)))
+
+
+def _peaks(gs, px_per_cm, top_margin_cm=None, bottom_margin_cm=None):
     """平滑原始灰度的全部局部极小（**不带门槛**）→ (dark, [(i, prominence)])，按 i 升序。
 
     call_bands 与 pick_marker 共用：样品道按噪声门槛筛，marker 道不筛、按显著度取前 N 名（ep-9ji）。
-    平滑、FLANK、端点留白（两端各让开 top-hat 基线窗）都在这里，两边口径一致。
+    平滑、FLANK、端点留白都在这里，两边口径一致。端点留白由 PEAK_TOP_MARGIN_CM /
+    PEAK_BOTTOM_MARGIN_CM 决定，也可显式传（None = 取常量）；边距吃光剖面时返回 (dark, [])。
+    合法但大到像素换算溢出的边距（如 1e308 cm）按全高处理，不抛 OverflowError。
     """
     n = len(gs)
+    top_cm, bottom_cm = _peak_margins(top_margin_cm, bottom_margin_cm)
     if n < 5:
         return [], []
     sm_w = max(1, int(round(SMOOTH_CM * px_per_cm)))
@@ -239,11 +270,13 @@ def _peaks(gs, px_per_cm):
         pre.append(pre[-1] - v)
     dark = [(pre[min(n, i + sm_w + 1)] - pre[max(0, i - sm_w)]) / (min(n, i + sm_w + 1) - max(0, i - sm_w))
             for i in range(n)]                                  # 平滑后的 −灰度：越暗越大
-    win = max(3, int(round(BASE_HALF_CM * px_per_cm)))
     fw = max(2, int(round(FLANK_CM * px_per_cm)))
-    a_margin, b_margin = max(2, int(0.5 * win)), win
+    a_margin = _margin_px(top_cm, px_per_cm, n)
+    b_margin = _margin_px(bottom_cm, px_per_cm, n)
+    if a_margin + b_margin >= n - 1:                            # 边距吃光剖面：没峰，也不崩溃
+        return dark, []
     raw = []
-    for i in range(max(1, a_margin), min(n - 1, n - b_margin)):
+    for i in range(a_margin, min(n - 1, n - b_margin)):
         if not (dark[i] >= dark[i - 1] and dark[i] >= dark[i + 1] and (dark[i] > dark[i - 1] or dark[i] > dark[i + 1])):
             continue
         raw.append((i, _prominence(dark, i, fw)))
@@ -307,7 +340,8 @@ def _override_ys(values):
         return []
 
 
-def pick_marker(ys, gs, px_per_cm, need, gap_ratio=GAP_RATIO, min_prom=MARKER_MIN_PROM):
+def pick_marker(ys, gs, px_per_cm, need, gap_ratio=GAP_RATIO, min_prom=MARKER_MIN_PROM,
+                top_margin_cm=None, bottom_margin_cm=None):
     """marker 道 → (按 y 升序的 need 条带, info)。**不用噪声门槛**（spec ep-9ji D1/D2）。
 
     梯子道的带数由标签决定（need = 标签 rows 之和），所以不从「噪声 × k」反推「有几条」：
@@ -325,7 +359,7 @@ def pick_marker(ys, gs, px_per_cm, need, gap_ratio=GAP_RATIO, min_prom=MARKER_MI
     那条道并整体标低置信，从不抛错、也不凑数。
     info 另带 ratio / nth / next（断崖两端的显著度），供终端打印与 ep-meta 的 marker_confidence。
     """
-    dark, raw = _peaks(gs, px_per_cm)
+    dark, raw = _peaks(gs, px_per_cm, top_margin_cm=top_margin_cm, bottom_margin_cm=bottom_margin_cm)
     need = int(need)
     ranked = sorted(_merge_peaks(raw, px_per_cm), key=lambda p: -p[1]) if raw else []
     info = {"ok": False, "reason": "", "n_cands": len(ranked), "need": need,
@@ -354,7 +388,7 @@ def pick_marker(ys, gs, px_per_cm, need, gap_ratio=GAP_RATIO, min_prom=MARKER_MI
     return rows, info
 
 
-def snap_lines(lines, ys, gs, px_per_cm, snap_cm=SNAP_CM):
+def snap_lines(lines, ys, gs, px_per_cm, snap_cm=SNAP_CM, top_margin_cm=None, bottom_margin_cm=None):
     """marker 道的 band 线 → 带有量测值的带（吸附到 ±snap_cm 内最近的局部极小）。
 
     marker 道的带是**用户（或 render）放好的线**，不再在这个剖面上叫峰（spec ep-9ji D4）：
@@ -364,14 +398,16 @@ def snap_lines(lines, ys, gs, px_per_cm, snap_cm=SNAP_CM):
     **线本身不动**（标定仍用线的 y）—— 否则 render 后第一次 sync 就会生成移动操作。
     返回 (带列表 y 升序, 提示语列表)。
     """
-    dark, raw = _peaks(gs, px_per_cm)
+    dark, raw = _peaks(gs, px_per_cm, top_margin_cm=top_margin_cm, bottom_margin_cm=bottom_margin_cm)
     merged = _merge_peaks(raw, px_per_cm)
     fw = max(2, int(round(FLANK_CM * px_per_cm)))
     n = len(ys)
     out, used, notes = [], set(), []
     for ln in sorted(lines, key=lambda b: b["y_cm"]):
         y0, mw = float(ln["y_cm"]), float(ln["mw"])
-        i_line = min(n - 1, max(0, int(round(y0 * px_per_cm - 0.5)))) if n else 0
+        # 剖面是 [顶边, 底边] 的切片，ys 的下标不是绝对像素行（ys[0] 未必是 0.5/ppc）：
+        # 按 y 找最近的一行，口径与 measure_band 相同。
+        i_line = min(range(n), key=lambda k: abs(ys[k] - y0)) if n else 0
         best = None
         for i, prom in merged:
             d = abs(ys[i] - y0)
@@ -386,7 +422,7 @@ def snap_lines(lines, ys, gs, px_per_cm, snap_cm=SNAP_CM):
                 notes.append("marker 带 %g kD 与相邻的线抢同一个局部极小，按线的位置量" % mw)
             else:
                 notes.append("marker 带 %g kD 在 ±%.2f cm 内没有局部极小，按线的位置量" % (mw, snap_cm))
-            row = _band_row(ys, dark, px_per_cm, i_line, _prominence(dark, i_line, fw)) if n else \
+            row = _band_row(ys, dark, px_per_cm, i_line, _prominence(dark, i_line, fw)) if dark else \
                 {"y_cm": round(y0, 4), "prominence": 0.0, "width_cm": 0.0}
             y, snapped = round(y0, 4), False
         out.append({"y_cm": y, "prominence": row["prominence"], "width_cm": row["width_cm"],
@@ -394,7 +430,7 @@ def snap_lines(lines, ys, gs, px_per_cm, snap_cm=SNAP_CM):
     return out, notes
 
 
-def call_bands(ys, gs, sm, px_per_cm, k=K_NOISE):
+def call_bands(ys, gs, sm, px_per_cm, k=K_NOISE, top_margin_cm=None, bottom_margin_cm=None):
     """条带 → ([{y_cm, prominence, snr, width_cm}], noise)。
 
     gs = 原始平均灰度剖面，sm = 平滑后的 ink（只用来量噪声，见 noise_of）。
@@ -410,7 +446,7 @@ def call_bands(ys, gs, sm, px_per_cm, k=K_NOISE):
     noise = noise_of(sm)
     if n < 5:
         return [], noise
-    dark, raw = _peaks(gs, px_per_cm)
+    dark, raw = _peaks(gs, px_per_cm, top_margin_cm=top_margin_cm, bottom_margin_cm=bottom_margin_cm)
     thr = k * noise
     out = []
     for i, prom in _merge_peaks([p for p in raw if p[1] >= thr], px_per_cm):
@@ -447,7 +483,8 @@ def transformed_lane_profile(transformed_png, model, lane, decoded=None):
     return ys, gs, ppc_y, y_top, y_bot, ncols
 
 
-def analyze(model, png, lane_names, overrides=None, raw=None, transformed_png=None):
+def analyze(model, png, lane_names, overrides=None, raw=None, transformed_png=None,
+            top_margin_cm=None, bottom_margin_cm=None):
     """每条泳道的剖面、叫出的带、marker 标定与分子量 → 报告 dict（v2，cm）。
 
     当传入 `transformed_png`（03 - Transformation 上的 `transformed gel`）时，每条泳道沿
@@ -457,6 +494,10 @@ def analyze(model, png, lane_names, overrides=None, raw=None, transformed_png=No
     **marker 道不叫峰**（spec ep-9ji D4）：它的带 = `band <MW>` 线，吸附到 ±SNAP_CM 内最近的局部极小补
     prominence / width_cm（y_cm = 极小位置、line_y_cm = 线、snapped 标记贴没贴上），MW 就是线自己的标签值。
     样品道照旧按噪声门槛叫（band_source = "called"）；marker 道不收样品带 override（§4.3：画在那里的刻度忽略）。
+
+    检峰边距 `top_margin_cm` / `bottom_margin_cm` 显式透传给 snap_lines 与 call_bands；None = 取
+    PEAK_TOP_MARGIN_CM / PEAK_BOTTOM_MARGIN_CM。**这里不读 ep-meta.peak_margins**：解析优先级
+    由 workflow.config.peak_margins 决定，调用方把实际要用的值传进来（spec §4.2）。
     """
     H = float(model["gel"]["height_cm"])
     if transformed_png is not None:
@@ -513,11 +554,13 @@ def analyze(model, png, lane_names, overrides=None, raw=None, transformed_png=No
         base, ink, sm = ink_trace(gs, ppc_prof)
         marker = i == model["marker_lane"]
         if marker:            # 带由 band 线给（吸附最近的极小补量测），不在 marker 道上叫峰（spec ep-9ji D4）
-            bands, mnotes = snap_lines(model["bands"], ys, gs, ppc_prof)
+            bands, mnotes = snap_lines(model["bands"], ys, gs, ppc_prof,
+                                       top_margin_cm=top_margin_cm, bottom_margin_cm=bottom_margin_cm)
             noise = noise_of(sm)                   # 照旧算、照旧写；它不参与 marker 道的任何判定
             notes.extend(mnotes)
         else:
-            called, noise = call_bands(ys, gs, sm, ppc_prof)
+            called, noise = call_bands(ys, gs, sm, ppc_prof,
+                                       top_margin_cm=top_margin_cm, bottom_margin_cm=bottom_margin_cm)
             if raw is not None:
                 raw[i] = [b["y_cm"] for b in called]          # 抑制之前：peak_auto 的差分基准
             ov = ovs.get(i, ovs.get(str(i)))

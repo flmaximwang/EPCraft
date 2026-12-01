@@ -93,7 +93,8 @@ def profile(model, png, lane, transformed_png=None):
     return ys, gs, (w, h, ppc), NOTE_WINDOW % (top, bottom)
 
 
-def _lane_scores(model, png, lane, need, transformed_png=None):
+def _lane_scores(model, png, lane, need, transformed_png=None,
+                 top_margin_cm=None, bottom_margin_cm=None):
     """一条候选道上重叫一次峰 → {lane, rows, info, ratio, picked, note}。
 
     排序口径（候选道多于一条时用，见 _rank）：断崖比值降序 → 落线条数降序 → 道号升序。
@@ -101,7 +102,8 @@ def _lane_scores(model, png, lane, need, transformed_png=None):
     不会因为 ratio = None 被排到最前。
     """
     ys, gs, (w, h, ppc), note = profile(model, png, lane, transformed_png=transformed_png)
-    rows, info = profiles.pick_marker(ys, gs, ppc, need)
+    rows, info = profiles.pick_marker(ys, gs, ppc, need,
+                                      top_margin_cm=top_margin_cm, bottom_margin_cm=bottom_margin_cm)
     return {"lane": int(lane), "rows": [r["y_cm"] for r in rows], "info": info,
             "ratio": info.get("ratio"), "picked": len(rows), "note": note}
 
@@ -132,21 +134,25 @@ def candidates(model, lane):
     return out
 
 
-def plan(model, png, lane=None, document=None, transformed_png=None):
+def plan(model, png, lane=None, document=None, transformed_png=None,
+         top_margin_cm=None, bottom_margin_cm=None):
     """重检计划（不碰文档；给了 document 才顺手算出 band 线操作）：{lane, source, bands, old, ops, ...}。
 
     model           = Lanes / Workbench 模型；
     png             = 02 - Lanes 胶面图；
     transformed_png = 03 - Transformation `transformed gel`（有则从拉直图检出并落到 03 - Transformation）；
     lane            = --lane N；None = 候选道见 candidates()；
-    document        = vc_file 的 top；None = 不算 ops。
+    document        = vc_file 的 top；None = 不算 ops；
+    top/bottom_margin_cm = 检峰边距（None = profiles 的默认常量）。ep-meta.peak_margins 的解析
+                     优先级由调用方（workflow.config.peak_margins）负责，这里只收已解析的值。
     """
     want, source = lane_of(model, lane)
     mws = marker_mws(model)
     if not mws:
         raise RuntimeError("ep-meta 里没有 marker 标签的 MW 槽（marker_labels 空、也没有 band 线）—— 重新 render")
     need = len(mws)
-    scores = _lane_scores_many(model, png, lane, need, transformed_png=transformed_png)
+    scores = _lane_scores_many(model, png, lane, need, transformed_png=transformed_png,
+                               top_margin_cm=top_margin_cm, bottom_margin_cm=bottom_margin_cm)
     best, (bands, notes, conf), rejected = _select(scores, mws)
     old = [{"mw": float(b["mw"]), "y_cm": float(b["y_cm"])} for b in model["bands"]]
     ops = None
@@ -164,9 +170,12 @@ def plan(model, png, lane=None, document=None, transformed_png=None):
             "window_note": best["note"]}
 
 
-def _lane_scores_many(model, png, lane, need, transformed_png=None):
-    """候选道逐条重叫峰（候选顺序 = candidates()）。"""
-    return [_lane_scores(model, png, n, need, transformed_png=transformed_png) for n in candidates(model, lane)]
+def _lane_scores_many(model, png, lane, need, transformed_png=None,
+                      top_margin_cm=None, bottom_margin_cm=None):
+    """候选道逐条重叫峰（候选顺序 = candidates()）。检峰边距显式透传给 pick_marker。"""
+    return [_lane_scores(model, png, n, need, transformed_png=transformed_png,
+                         top_margin_cm=top_margin_cm, bottom_margin_cm=bottom_margin_cm)
+            for n in candidates(model, lane)]
 
 
 def _select(scores, mws):

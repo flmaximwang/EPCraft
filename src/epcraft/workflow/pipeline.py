@@ -67,7 +67,9 @@ def _export_stage(args):
     ns = argparse.Namespace(doc=args.doc, canvas_name="figure", format="png",
                             out=getattr(args, "out_png", None), dpi=getattr(args, "dpi", None),
                             background=getattr(args, "background", None) or "white",
-                            port=getattr(args, "port", vc_control.DEFAULT_PORT))
+                            port=getattr(args, "port", vc_control.DEFAULT_PORT),
+                            top_margin=getattr(args, "top_margin", None),
+                            bottom_margin=getattr(args, "bottom_margin", None))
     return wexport.cmd_export(ns)
 
 
@@ -106,7 +108,7 @@ def _stage_args(base, stage, doc, image=None):
     for key in ("gel_size", "gel_cm", "gel_lanes", "trim_top_cm", "trim_bottom_cm", "angle",
                 "no_rotate", "longest", "cue", "ink_thr", "rect", "markers", "preset", "lanes",
                 "trim_lanes", "profiles", "label_angle", "marker_label_angle", "lane",
-                "reset_peaks", "background"):
+                "reset_peaks", "background", "top_margin", "bottom_margin"):
         if not hasattr(ns, key):
             setattr(ns, key, None)
     if stage == "export":
@@ -129,6 +131,13 @@ def cmd_pipeline(args):
         raise RuntimeError("--entry 只认 %s（收到 %r）" % (STAGE_HELP, entry))
     if mode != "label":
         raise RuntimeError("--mode 现在只支持 label（收到 %r）" % (mode,))
+
+    # 显式边距在连接 / 写盘之前先校验：`--entry=transform-to-profile` 这类中途直达若等到
+    # marker 阶段才在 analyze 里失败，文档已经被前面的阶段改掉一半。只校验显式值 —— 未给的
+    # 一侧留给运行期的 meta/常量解析（那里没有用户输入可查）。
+    for flag in ("top_margin", "bottom_margin"):
+        if getattr(args, flag, None) is not None:
+            wconfig.check_peak_margin(getattr(args, flag), "--" + flag.replace("_", "-"))
 
     client = wdoc.connect_existing(port)
     photo, doc = _doc_path(entry, args.target, getattr(args, "out", None))

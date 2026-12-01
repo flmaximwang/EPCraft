@@ -32,7 +32,7 @@ render 在梯子道的剖面上取显著度**前 N 名**的局部极小（梯子
 | 键 | 含义 |
 |---|---|
 | `labels` | **从左到右**，每条泳道一项：**字符串**，或 `{"text", "angle"}`（名字成为 Figure 上 `label lane n` 的初始文字；`angle` 只改这一条的角度）。`""` = 空白泳道：不画标签、MW 终端表不列。没列到的泳道（`labels` 比泳道少）也当 `""` |
-| `marker_lanes` | **候选梯子泳道**（1 起，按优先顺序，如 `[1, 2, 3]`）。第一次 `workbench marker-band-detect`（Workbench 上还没有 band 线时）依次试：第一条的剖面过了置信闸门就赢（闸门不过，例如胶边损坏、道里只有纹理，就换下一条）；全不过则取断崖比值最好的那条道，照常出结果、整体标低置信（§10a）。候选串记进 `ep-meta.marker_lanes`；检出过之后的重检只认 `ep-meta.marker_lane`，不再猜道（换道用 `--lane N`）。**标定只用那一条**（不是多管加权） |
+| `marker_lanes` | **候选梯子泳道**（1 起，按优先顺序，如 `[1, 2, 3]`）。第一次 `transform marker-band-detect`（Workbench 上还没有 band 线时）依次试：第一条的剖面过了置信闸门就赢（闸门不过，例如胶边损坏、道里只有纹理，就换下一条）；全不过则取断崖比值最好的那条道，照常出结果、整体标低置信（§10a）。候选串记进 `ep-meta.marker_lanes`；检出过之后的重检只认 `ep-meta.marker_lane`，不再猜道（换道用 `--lane N`）。**标定只用那一条**（不是多管加权） |
 
 ## 2. 胶体预设与成品尺寸
 
@@ -240,7 +240,7 @@ marker 标签表、**上一次的泳道中心**（给标签匹配用）、上一
    - **局部显著度** = 比两侧 **0.15 cm** 内各自最浅点中**较深**的那个还深多少。
    - 门槛 = **4 × 该道背景噪声**；噪声 = 平滑 ink 的 MAD × 1.4826，**迭代剔除**偏离中位数 3σ 的行（条带本身和它两旁的负瓣）最多 5 轮，下限 0.15 灰度级。
    - **没有绝对墨量下限**（老 `min_loose_ink=6` 会把只深 3–4 级的淡道整条丢掉）。
-   - 两峰最小间隔 0.05 cm（并带 21/20 kD 约隔 0.12 cm）；剖面两端各留一段不取峰（基线在端点被截断）。
+   - 两峰最小间隔 0.05 cm（并带 21/20 kD 约隔 0.12 cm）；剖面两端各留一段不取峰（基线在端点被截断）：默认**顶 0.15 cm、底 0.05 cm**（`PEAK_TOP_MARGIN_CM` / `PEAK_BOTTOM_MARGIN_CM`）。两个检带命令与 `pipeline` 用 `--top-margin CM` / `--bottom-margin CM` 改（有限且 ≥ 0；`0` = 一路搜到边，但两端各至少留 1 px）；像素换算后若两端禁区吃光整条剖面，返回空峰列而不报错。底边距从旧的 0.30 cm 收紧到 0.05 cm，就是为贴底的 10 kD 等低分子量带。
    - 每条带报 `y_cm`、`prominence`、`snr`、`width_cm`（半高宽）、`strongest`（该道显著度最大的那条）。
    - **以上是样品道**。marker 道不走这个门槛，见下面的「marker 道」一条。
    - 为什么不在 `ink` 上叫：滑动均值基线在浓带处下陷，浓带两旁成负瓣、两条浓带之间的平背景反成「鼓包」（合成 4 带梯子在 ink 上叫出 7 条，在原始灰度上正好 4 条）；
@@ -351,8 +351,8 @@ epcraft pipeline fig.vectorcraft --entry=export               # 只重导 PNG
 epcraft canvas crop-to-lanes fig.vectorcraft [--dpi 300] [--port 7797]
 epcraft lanes lane-label fig.vectorcraft [--lanes lanes.json] [--trim-lanes 1,14-15] [--label-angle 0] [--port 7797]
 epcraft canvas lanes-to-transform fig.vectorcraft [--port 7797]
-epcraft transform marker-band-detect fig.vectorcraft [--markers src/epcraft/data/markers.json --preset 3] [--lane N] [--port 7797]
-epcraft transform sample-band-detect fig.vectorcraft [--reset-peaks [N ...]] [--port 7797]
+epcraft transform marker-band-detect fig.vectorcraft [--markers src/epcraft/data/markers.json --preset 3] [--lane N] [--top-margin CM] [--bottom-margin CM] [--port 7797]
+epcraft transform sample-band-detect fig.vectorcraft [--reset-peaks [N ...]] [--top-margin CM] [--bottom-margin CM] [--port 7797]
 ```
 
 看门狗规则（`pipeline` 与单阶段命令一样）：每个阶段只写自己那一组对象，别的层一律不动；已经是最新时是 0 个改动（`[i]` 一行，算成功）。`--dpi` 只在 `ep-meta` 没记 dpi 时用。
@@ -373,17 +373,17 @@ epcraft transform sample-band-detect fig.vectorcraft [--reset-peaks [N ...]] [--
    `裁切框：转 +0.40°，移 +0.05/−0.10 cm，宽 ×1.020（重新裁了胶面图）`（cm = 旧比例下的胶面 cm；框没动就没有这行），
    以及 `已更新：artboard 1, delete …, create …, move …`；有 `?` 泳道时打 `[?] 泳道 [n] 还没有名字`。
 
-**`workbench marker-band-detect`：把整把梯子重叫一遍。** band 线是 `crop-to-workbench` 时落下的，后面的阶段只在 ±0.06 cm 内吸附（§7），所以用户挪了 Crop 框或
-改了泳道几何之后，整排线的 y 都会偏、越界的根本吸不上。`workbench marker-band-detect DOC [--lane N]` 不等这一点：按**当前**胶面图和**当前**泳道几何
+**`transform marker-band-detect`：把整把梯子重叫一遍。** band 线是 `crop-to-workbench` 时落下的，后面的阶段只在 ±0.06 cm 内吸附（§7），所以用户挪了 Crop 框或
+改了泳道几何之后，整排线的 y 都会偏、越界的根本吸不上。`transform marker-band-detect DOC [--lane N]` 不等这一点：按**当前**胶面图和**当前**泳道几何
 （`profiles.sample_lane`，斜泳道按行取 L(y)…R(y)）在 marker 道重跑 `pick_marker`，取显著度前 N 名（N = `ep-meta.marker_labels`
 展开出的 MW 槽数），然后直接重建 `band <MW>` 线（名字照旧按标签序列挂，语义同 §5「出生即 MW」）。打印每条的旧/新 y 对照和闸门诊断
 （`picked N/M`、断崖比值、第 N 名显著度），`ep-meta.marker_confidence` 按这次重检重写；不过闸门照现有语义标低置信（§7、§11），
-**不拒绝执行**。`--lane N` 用第 N 条道重检，并把它写成新的 `ep-meta.marker_lane`；不给就用当前 `ep-meta.marker_lane`
+**不拒绝执行**。`--top-margin CM` / `--bottom-margin CM` 改的是检峰剖面两端的禁区（默认顶 0.15 / 底 0.05 cm）：最低一条梯子带若贴着胶面下缘、被 0.05 cm 底边距切掉（`picked < need`），先用 `--bottom-margin 0.02`（或 `0`）重检；显式给过的值随本次重检记进 `ep-meta.peak_margins`（`{"top_cm": …, "bottom_cm": …}`，原样存 float、不四舍五入；贴底带如 10 kD 距底 0.085 cm，4 位小数就足以改变它在不在窗口里），后面的 `transform-to-profile`、`export` 重算 `fig.mw.json` 沿用同一组；没给就不改写这个键（只读已存值，没有才用默认常量；本次重检对 band 线 / 置信度的改动照常）。`--lane N` 用第 N 条道重检，并把它写成新的 `ep-meta.marker_lane`；不给就用当前 `ep-meta.marker_lane`
 （候选只有这一条；万一将来有多条候选，全不过闸门时按断崖比值挑一条、仍标低置信）。band 线的 delete/create/reshape 落在**一个**撤销组里，
-⌘Z 一次全撤；随后用 `--entry=workbench-to-figure` 刷新标签、Profiles、`fig.png`、`fig.mw.json`。重检结果与现有线一致 → 0 个改动
+⌘Z 一次全撤；随后用 `--entry=transform-to-figure` 刷新标签、Profiles、`fig.png`、`fig.mw.json`。重检结果与现有线一致 → 0 个改动
 （只重写 `marker_confidence`）。
 
-**`workbench sample-band-detect`：样品刻度重叫。** `--reset-peaks` 清掉命名泳道的样品带 override（不给道号 = 全部），按纯自动重叫、重写 `peak_auto` / `peak_overrides`；它不动 `lanes` 和 `marker bands`，也不动 ladder。之后同样用 `--entry=workbench-to-figure` 刷新派生画板。
+**`transform sample-band-detect`：样品刻度重叫。** `--reset-peaks` 清掉命名泳道的样品带 override（不给道号 = 全部），按纯自动重叫、重写 `peak_auto` / `peak_overrides`；它不动 `lanes` 和 `marker bands`，也不动 ladder。之后同样用 `--entry=transform-to-figure` 刷新派生画板。
 
 ### 9b. 会变什么、永远不变什么
 
@@ -541,7 +541,7 @@ epcraft import fig.vectorcraft --canvas lanes --input lanes.json [--port 7797]
 
 ## 10a. marker 检出：按序直挂 + 置信标记（取代旧的补位流程）
 
-第一次 `workbench marker-band-detect`（Workbench 上还没有 band 线）的 marker 道检出**从不拒绝**：按候选道
+第一次 `transform marker-band-detect`（Workbench 上还没有 band 线）的 marker 道检出**从不拒绝**：按候选道
 （`lanes.json` 的 `marker_lanes` + marker 配置的 `marker_lane`，记在 `ep-meta.marker_lanes`）逐条试，第一条过闸门的赢；
 全不过 → 取断崖比值最好的那条道，
 **照样出文档、照样出 band 线与 MW**，只是整体标成 **低置信**。检出与标定是一步：第 k 条检出带（y 升序）

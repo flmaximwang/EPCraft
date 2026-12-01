@@ -64,6 +64,14 @@ def _doc_stage(stages, name, help_text, func, dpi=True):
     return p
 
 
+def _peak_margins(p):
+    """检带、Figure、Profiles 与 pipeline 共用的检峰边距。"""
+    p.add_argument("--top-margin", type=float, default=None, metavar="CM",
+                   help="检峰时距泳道顶端的排除距离（cm；默认 0.15，缺省沿用 ep-meta.peak_margins）")
+    p.add_argument("--bottom-margin", type=float, default=None, metavar="CM",
+                   help="检峰时距泳道底端的排除距离（cm；默认 0.05，缺省沿用 ep-meta.peak_margins）")
+
+
 # ---------------------------------------------------------------- 注册
 
 def add_commands(sub, probe=None):
@@ -99,6 +107,7 @@ def add_commands(sub, probe=None):
     pn.add_argument("--reset-peaks", nargs="*", type=int, default=None, metavar="N",
                     help="sample-band-detect：清掉这些道的样品带 override（给空 = 全部）")
     pn.add_argument("--background", default="white", help="PNG 导出背景（默认 white）")
+    _peak_margins(pn)
     _port(pn)
     pn.set_defaults(func=stages.cmd_pipeline)
 
@@ -130,10 +139,10 @@ def add_commands(sub, probe=None):
     p.add_argument("--marker-label-angle", type=float, default=None, help="marker 标签角度（度）")
     _doc_stage(cvs, "lanes-to-transform", "对 02 - Lanes 分段单应拉直并生成 03 - Transformation",
                stages.cmd_lanes_to_transform, dpi=False)
-    _doc_stage(cvs, "transform-to-profile", "从 03 - Transformation 重建 05 - Profiles",
-               stages.cmd_transform_to_profile)
-    _doc_stage(cvs, "transform-to-figure", "从 03 - Transformation 重建 04 - Figure（简单矩形剪切）",
-               stages.cmd_transform_to_figure)
+    _peak_margins(_doc_stage(cvs, "transform-to-profile", "从 03 - Transformation 重建 05 - Profiles",
+                             stages.cmd_transform_to_profile))
+    _peak_margins(_doc_stage(cvs, "transform-to-figure", "从 03 - Transformation 重建 04 - Figure（简单矩形剪切）",
+                             stages.cmd_transform_to_figure))
 
     cr = sub.add_parser("crop", help="Crop 画板自身的操作")
     crs = cr.add_subparsers(dest="action", required=True)
@@ -178,12 +187,14 @@ def add_commands(sub, probe=None):
     p.add_argument("--markers", help="marker 配置或预设库 JSON")
     p.add_argument("--preset", help="预设编号或关键字")
     p.add_argument("--lane", type=int, metavar="N", help="用第 N 条泳道当 marker 道")
+    _peak_margins(p)
     _port(p)
     p.set_defaults(func=stages.cmd_marker_band_detect)
     p = trs.add_parser("sample-band-detect", help="在拉直图上重叫样品带（只动 sample bands）")
     p.add_argument("doc", help="fig.vectorcraft")
     p.add_argument("--reset-peaks", nargs="*", type=int, default=None, metavar="N",
                    help="清掉这些道的样品带 override（给空 = 全部）")
+    _peak_margins(p)
     _port(p)
     p.set_defaults(func=stages.cmd_sample_band_detect)
 

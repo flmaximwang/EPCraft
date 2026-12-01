@@ -22,6 +22,7 @@ from ..gel.mw import write_v2
 from ..vc import file as vc_file
 from ..vc import sync as sync_exec
 from ..vc import control as vc_control
+from . import config as wconfig
 from . import document as wdoc
 
 
@@ -59,18 +60,24 @@ def _stub_report(model):
             "calibration": {"points": [], "marker_lane": model["marker_lane"]}}
 
 
-def _common(port, path):
-    """读活文档并在 03 - Transformation 上做剖面分析 → (client, document, model, report, layout, png)。"""
+def _common(port, path, args=None):
+    """读活文档并在 03 - Transformation 上做剖面分析 → (client, document, model, report, layout, png)。
+
+    检峰边距走 `config.peak_margins`：pipeline 显式传的 --top/--bottom-margin 优先，其次
+    ep-meta.peak_margins，最后默认值 —— 让 transform-to-profile 与导出报告口径一致。
+    """
     client, document, blobs, model, png, layout = _load(port, path)
     if vc_file.transformed_gel_node(document) is None:
         raise RuntimeError("03 - Transformation 缺 transformed gel —— 先跑 `epcraft canvas lanes-to-transform %s`" % path)
     _tgel, t_png = wdoc.transformed_gel_png(document, blobs)
     meta = model["meta"]
+    top_cm, bottom_cm = wconfig.peak_margins(args, meta)
     raw = {}
     report = gel_session.mark_low_confidence(
         model, profiles.analyze(model, png, [None] * len(model["lanes"]),
                                 overrides=meta.get("peak_overrides"), raw=raw,
-                                transformed_png=t_png))
+                                transformed_png=t_png,
+                                top_margin_cm=top_cm, bottom_margin_cm=bottom_cm))
     meta.update(gel_session.meta_state(model, raw))
     names = meta.get("lane_names") or []
     report = dict(report, lanes=[dict(ln, label=names[ln["lane"] - 1] if ln["lane"] - 1 < len(names) else None)
@@ -114,11 +121,9 @@ def _stale_gel_segs(document):
             out.append((n["id"], n.get("name")))
             continue
         ik = img["kind"]
+        # Figure 有自己的目标比例，由 plan_sync 与 Figure 规格比较。
         same = (ik.get("key") == k.get("key") and ik.get("width") == k.get("width")
-                and ik.get("height") == k.get("height")
-                and abs(float(ik["xf"][0]) - float(k["xf"][0])) <= 1e-6 * max(1.0, abs(float(k["xf"][0])))
-                and all(abs(a - b) <= 1e-6 * max(1.0, abs(b))
-                         for a, b in zip(ik["xf"][1:4], k["xf"][1:4])))
+                and ik.get("height") == k.get("height"))
         if not same:
             out.append((n["id"], n.get("name")))
     return out
@@ -199,7 +204,7 @@ def _apply(client, document, ops, path, label, title):
     return True
 
 
-def _run_figure(path, port):
+def _run_figure(path, port, args):
     """Figure 阶段：从 03 - Transformation 重画 Figure 的胶段 / 标签，不跑剖面分析、不写报告。"""
     client, document, _blobs, model, png, layout = _load(port, path)
     if vc_file.transformed_gel_node(document) is None:
@@ -207,6 +212,12 @@ def _run_figure(path, port):
     report = _stub_report(model)
     ops, _meta = _plan(document, model, report, layout, rebuild_stale_gel=True, png=png)
     ops = _stage_filter(ops, document, "figure")
+    if wconfig.peak_margins_explicit(args):
+        top_cm, bottom_cm = wconfig.peak_margins(args, model["meta"])
+        patch = {"peak_margins": wconfig.peak_margins_record(top_cm, bottom_cm)}
+        meta_op = wdoc.meta_op(document, patch)
+        if meta_op is not None:
+            ops.append(meta_op)
     _apply(client, document, ops, path, "epcraft figure", "Figure")
     kept = [i for i, ln in enumerate(model["lanes"], 1) if not ln["trimmed"]]
     if any(right - left > 1 for left, right in zip(kept, kept[1:])):
@@ -215,8 +226,8 @@ def _run_figure(path, port):
     return 0
 
 
-def _run(path, port, stage, title):
-    client, document, model, report, layout, png = _common(port, path)
+def _run(path, port, stage, title, args=None):
+    client, document, model, report, layout, png = _common(port, path, args)
     report_path = os.path.splitext(path)[0] + ".mw.json"
     wdoc.check_outputs([report_path], [path, model["meta"].get("photo")])
     ops, _meta = _plan(document, model, report, layout, rebuild_stale_gel=False, png=png)
@@ -229,12 +240,17 @@ def _run(path, port, stage, title):
 
 
 def cmd_transform_to_profile(args):
-    """`epcraft canvas transform-to-profile DOC`：从 03 - Transformation 重建 05 - Profiles（+ 报告）。"""
+    """`epcraft canvas transform-to-profile DOC`：从 03 - Transformation 重建 05 - Profiles（+ 报告）。
+
+    显式边距用于本次分析；pipeline 同时把它们传给随后的 export。
+    要保存边距，可在检带阶段或 transform-to-figure 设置。
+    """
     path = wdoc.require_path(args.doc, "transform-to-profile")
-    return _run(path, int(getattr(args, "port", vc_control.DEFAULT_PORT)), "profile", "Profiles")
+    return _run(path, int(getattr(args, "port", vc_control.DEFAULT_PORT)), "profile", "Profiles",
+                args)
 
 
 def cmd_transform_to_figure(args):
     """`epcraft canvas transform-to-figure DOC`：从 03 - Transformation 重建 04 - Figure（简单矩形剪切）。"""
     path = wdoc.require_path(args.doc, "transform-to-figure")
-    return _run_figure(path, int(getattr(args, "port", vc_control.DEFAULT_PORT)))
+    return _run_figure(path, int(getattr(args, "port", vc_control.DEFAULT_PORT)), args)
