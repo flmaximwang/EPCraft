@@ -289,6 +289,319 @@ def _ref_sym_mass(lane, nu=120, nt=800):
     return total / warp.lane_width_cm(lane)
 
 
+# ---------------------------------------------------------------- 目标行拉直（nonuniform）的测试辅助
+
+TARGETS3 = [0.15, 2.35, 5.24]          # 非等距目标行（cm）：第 1 片被压、第 2 片被拉
+
+
+def _tr_seps(k, nlanes=3, amp=0.06, lane_w=1.0, x0=1.0, ys=None, phase=0.9):
+    """合成 n+1 条分隔线：x 按道等距 + 轻微蛇形，锚点 y 逐行相同（K 个）。"""
+    if ys is None:
+        ys = [0.55 + (4.30 - 0.55) * j / float(k - 1) for j in range(k)]
+    seps = []
+    for i in range(nlanes + 1):
+        bx = x0 + i * lane_w
+        pts = []
+        for j in range(k):
+            x = bx + (amp * math.sin(phase * i + 0.7 * j) if 0 < i < nlanes else 0.0)
+            pts.append([x, ys[j]])
+        seps.append(pts)
+    return seps
+
+
+def _tr_lanes(seps):
+    """分隔线 → 泳道（相邻道共用分隔线）。"""
+    return [{"left_points": seps[i], "right_points": seps[i + 1], "trimmed": False}
+            for i in range(len(seps) - 1)]
+
+
+def _tr_model(seps, targets, gel_w=6.0, gel_h=5.0, mapping=None):
+    """最小 model（figure.trans_meta / gel_plan 只读这些字段）。"""
+    return {"gel": {"width_cm": gel_w, "height_cm": gel_h},
+            "lanes": _tr_lanes(seps),
+            "meta": {"lane_mapping": mapping} if mapping is not None else {}}
+
+
+def _shared_pairs(plan):
+    """→ [(key, [cell…])]：同一把共享边被两片引用（片数 ≥ 2 的键）。"""
+    out = {}
+    for cell in plan["cells"]:
+        for e, _b in cell["edges"]:
+            out.setdefault(e.key, []).append(cell)
+    return [(k, v) for k, v in out.items() if len(v) >= 2]
+
+
+def _band_gray(theta_y, sigma, amp=120.0, ppc=PPC, w=W, h=H):
+    """水平高斯带（只有 y 方向变化）的灰度胶面：200 − ink(y)。"""
+    g = bytearray(w * h)
+    for py in range(h):
+        y = (py + 0.5) / ppc
+        v = 200.0 - amp * math.exp(-((y - theta_y) ** 2) / (2.0 * sigma * sigma))
+        v = 0 if v < 0.0 else (255 if v > 255.0 else int(round(v)))
+        row = py * w
+        for px in range(w):
+            g[row + px] = v
+    return g
+
+
+def _target_rows_tests():
+    ok = 0
+
+    # 16) 目标行计划的基本几何：K=3 非等距目标行、3 道；四角精确落到源四边形角点（位相同）、
+    #     每片的 y 区间就是 [y_j, y_{j+1})、锚点按**序号**配对（左右源 y 可以不同）、
+    #     输出高与 lane_mapping.check_output_grid 的判定一致、道列边界含头不含尾。
+    from epcraft.gel import lane_mapping as lm
+    seps = _tr_seps(3)
+    plan = warp.target_rows_plan(seps, TARGETS3, PPC, gel_width_cm=GEL_W_CM)
+    out_h, ppc_y = lm.check_output_grid(TARGETS3, PPC)
+    assert plan["out_h_px"] == out_h and abs(plan["ppc_y"] - ppc_y) <= 1e-15
+    assert plan["y_top"] == TARGETS3[0] and plan["y_bot"] == TARGETS3[-1]
+    assert plan["h_out_cm"] == TARGETS3[-1]
+    assert plan["out_w_px"] == int(round(plan["w_out_cm"] * PPC))
+    assert abs(plan["ppc_x"] - plan["out_w_px"] / plan["w_out_cm"]) <= 1e-15
+    assert plan["cap"] is True                       # 0.15 cm 的帽区
+    assert len(plan["cells"]) == 3 * 3               # 3 道 ×（帽区 + 2 片）
+    for lane in plan["lanes"]:
+        assert lane["px0"] < lane["px1"] and lane["px1"] <= plan["out_w_px"]
+        for cell in lane["cells"]:
+            q00, q10, q11, q01 = cell["quad"]
+            assert warp.plan_point(cell, 0.0, 0.0) == q00
+            assert warp.plan_point(cell, 1.0, 0.0) == q10
+            assert warp.plan_point(cell, 1.0, 1.0) == q11
+            assert warp.plan_point(cell, 0.0, 1.0) == q01
+            assert q00[1] <= q01[1]                  # 源 y 向下增大（不许翻）
+        # 片在目标 y 上连续铺满 [0, y_bot]，每片就是一行一段
+        assert lane["cells"][0]["y0"] == 0.0
+        assert lane["cells"][-1]["y1"] == TARGETS3[-1]
+        for a, b in zip(lane["cells"], lane["cells"][1:]):
+            assert a["y1"] == b["y0"]
+    for i in range(3):
+        left = seps[i]
+        right = seps[i + 1]
+        for k in range(1, 3):
+            cell = [c for c in plan["lanes"][i]["cells"]
+                    if c["kind"] == "body" and c["slice"] == k][0]
+            # 按序号配对：第 k 片的下边 = 两侧第 k−1 个锚点，上边 = 两侧第 k 个锚点
+            assert warp.plan_point(cell, 0.0, 0.0) == (left[k - 1][0], left[k - 1][1])
+            assert warp.plan_point(cell, 1.0, 0.0) == (right[k - 1][0], right[k - 1][1])
+            assert warp.plan_point(cell, 0.0, 1.0) == (left[k][0], left[k][1])
+            assert cell["y0"] == TARGETS3[k - 1] and cell["y1"] == TARGETS3[k]
+    ok += 1
+
+    # 17) 共享边逐点**位相同**（不是「接近」）：同一条目标边被两片引用时，两片给出的点完全相等；
+    #     离边 ε 的片内点与边点的差是 O(ε)（连续，不留缝）；底片在 v = 1 落到底行。
+    live = 0
+    slots = ((0.0, 0.0), (0.0, 1.0), (0.0, 0.0), (1.0, 0.0))   # 边序号 → (u, v) 的走向
+    for key, cells in _shared_pairs(plan):
+        for s in (0.0, 0.125, 0.5, 0.75, 1.0):
+            pts = []
+            for cell in cells:
+                idx = [i for i, (e, _b) in enumerate(cell["edges"]) if e.key == key][0]
+                du, dv = slots[idx]
+                uv = (s, dv) if idx < 2 else (du, s)
+                pts.append(warp.plan_point(cell, uv[0], uv[1]))
+            assert pts[0] == pts[1], (key, pts)
+        if any(e.live for e, _b in cells[0]["edges"] if e.key == key):
+            live += 1
+    assert live >= 3, live                            # 这条几何确实触发了活校正边
+    cell = plan["lanes"][0]["cells"][-1]              # body 最后一片
+    for u in (0.1, 0.5, 0.9):
+        pe = warp.plan_point(cell, u, 1.0)
+        pin = warp.plan_point(cell, u, 1.0 - 1e-9)
+        assert abs(pin[0] - pe[0]) + abs(pin[1] - pe[1]) < 1e-5
+    assert warp.plan_point(cell, 0.5, 1.0)[1] is not None
+    ok += 1
+
+    # 18) 帽区与 Y_top = 0：帽区存在时 [0, y_top) 是独立一片、上边源 y 精确为 0（首段外推 + clamp）；
+    #     第一个目标高度 = 0 时没有帽区，第一片的 v = 0 就是图顶（第一个源锚点贴图顶）。
+    cap_cells = [c for c in plan["cells"] if c["kind"] == "cap"]
+    assert len(cap_cells) == 3
+    for cell in cap_cells:
+        assert cell["y0"] == 0.0 and cell["y1"] == TARGETS3[0]
+        assert warp.plan_point(cell, 0.0, 0.0)[1] == 0.0
+        assert warp.plan_point(cell, 1.0, 0.0)[1] == 0.0
+        # 源 x 在 [0, gel_width] 内（外推点被 clamp 到胶面里）
+        for u in (0.0, 1.0):
+            assert 0.0 <= warp.plan_point(cell, u, 0.0)[0] <= GEL_W_CM
+    flat = warp.target_rows_plan(seps, [0.0, 2.35, 5.24], PPC, gel_width_cm=GEL_W_CM)
+    assert flat["cap"] is False
+    assert all(c["kind"] != "cap" for c in flat["cells"])
+    assert warp.plan_rows(flat)[0] == 0
+    first = flat["lanes"][0]["cells"][0]
+    assert first["y0"] == 0.0
+    assert warp.plan_point(first, 0.5, 0.0)[1] == seps[0][0][1]     # 第一个源锚点贴图顶
+    ok += 1
+
+    # 19) 定向证书：15 道 / 16 条分隔线的真实感几何，K = 5 与 K = 6 都逐片证明正定向；
+    #     det_min 是**下界**（不超过任何采样值），不是随手给个大数；强行改一条边的 β
+    #     让映射折叠时，拒绝消息点名该片与共享边；深度不足时按 spec 拒绝（不猜）。
+    for k, targets in ((5, [0.15, 1.35, 2.70, 4.03, 5.2423]),
+                       (6, [0.15, 1.10, 2.19, 3.19, 4.20, 5.2423])):
+        s15 = _tr_seps(k, nlanes=15, amp=0.05, lane_w=0.80, x0=0.30,
+                       ys=[0.40 + 4.5 * j / float(k - 1) for j in range(k)])
+        p15 = warp.target_rows_plan(s15, targets, 300.0, gel_width_cm=12.0)
+        rep = warp.plan_certify(p15)
+        assert rep["ok"] is True, (k, rep)
+        assert rep["det_min"] > 0.0
+        assert len(rep["cells"]) == 15 * k
+        for cell in p15["cells"]:
+            sampled = [warp.plan_det(cell, (i + 0.5) / 7.0, (j + 0.5) / 7.0)
+                       for i in range(7) for j in range(7)]
+            r = [q for q in rep["cells"] if q["label"] == cell["label"]][0]
+            assert min(sampled) > 0.0, cell["label"]
+            # 证书下界必须**不超过**任何采样值（否则它就不是下界）；主体片还应贴得够近
+            assert r["det_min"] <= min(sampled) + 1e-12, (r["det_min"], min(sampled))
+            if cell["kind"] == "body":
+                assert r["det_min"] >= 0.05 * min(sampled), (r["det_min"], min(sampled))
+        # 单独一片细分到 min_depth = 4 时，下界收紧到真实最小值的 90% 以上
+        cell = p15["lanes"][3]["cells"][2]
+        tight = warp._certify_cell(cell, min_depth=4)
+        fine = min(warp.plan_det(cell, (i + 0.5) / 41.0, (j + 0.5) / 41.0)
+                   for i in range(41) for j in range(41))
+        assert tight["det_min"] >= 0.9 * fine, (tight["det_min"], fine)
+    #     强行让某条边使用一个离谱的公共参数化 → 校正项把映射拧过 0
+    bad = warp.target_rows_plan(_tr_seps(3), TARGETS3, PPC, gel_width_cm=GEL_W_CM)
+    victim = [c for c in bad["cells"] if c["kind"] == "cap"][0]
+    edge = victim["edges"][2][0]
+    edge.live = True
+    edge.beta_c = 200.0                                # 校正项的量级远超声明的片厚 → 必然拧坏
+    msg = _raises(lambda: warp.plan_certify(bad, raise_on_error=True), "定向")
+    assert victim["label"] in msg and edge.label in msg, msg
+    assert "折叠" in msg or "无法证明" in msg, msg
+    #     深度不足：真实感强弯曲几何在根区间的 det 区间跨 0，深度 0 时必须拒绝
+    harsh = _tr_seps(5, amp=0.55)
+    harsh_plan = warp.target_rows_plan(harsh, [0.15, 1.35, 2.70, 4.03, 5.2423], 120.0,
+                                       gel_width_cm=GEL_W_CM)
+    assert warp.plan_certify(harsh_plan)["ok"] is True
+    msg = _raises(lambda: warp.plan_certify(harsh_plan, max_depth=0, raise_on_error=True), "定向")
+    assert "无法证明" in msg, msg
+    ok += 1
+
+    # 20) 解析雅可比 = 数值差分（含活校正边，相对误差 < 1e-6）；「行剖面 × J」与源胶二维积分
+    #     守恒（< 0.5%）：这条几何的片边界参数化不一致（有活边），正好是 spec 要的那一档。
+    cell = [c for c in plan["cells"] if c["kind"] == "body" and c["slice"] == 2][0]
+    assert any(e.live for e, _b in cell["edges"])
+    for (u, v) in ((0.31, 0.42), (0.62, 0.18), (0.87, 0.73)):
+        hh = 1e-6
+        p_up, p_um = warp.plan_point(cell, u + hh, v), warp.plan_point(cell, u - hh, v)
+        p_vp, p_vm = warp.plan_point(cell, u, v + hh), warp.plan_point(cell, u, v - hh)
+        xu = (p_up[0] - p_um[0]) / (2 * hh)
+        yu = (p_up[1] - p_um[1]) / (2 * hh)
+        xv = (p_vp[0] - p_vm[0]) / (2 * hh)
+        yv = (p_vp[1] - p_vm[1]) / (2 * hh)
+        num = xu * yv - xv * yu
+        ana = warp.plan_det(cell, u, v)
+        assert abs(ana - num) <= 1e-6 * abs(num), (ana, num)
+    yc, sigma, amp = 2.05, 0.12, 120.0
+    gray = _band_gray(yc, sigma, amp)
+    out_w, out_h, rgba = warp.rectify_plan_rgb(_rgb_of(gray, W, H), W, H, PPC, plan)
+    ppc_x, ppc_y = plan["ppc_x"], plan["ppc_y"]
+    acc = 0.0
+    for lane in plan["lanes"]:
+        iy0, _ = warp.plan_rows(plan)
+        js = warp.plan_area_factors(plan, plan["lanes"].index(lane) + 1)
+        for iy in range(iy0, out_h):
+            ink_sum = 0.0
+            n = lane["px1"] - lane["px0"]
+            for ix in range(lane["px0"], lane["px1"]):
+                o = (iy * out_w + ix) * 4
+                ink_sum += 200.0 - rgba[o]
+            acc += (ink_sum / n) * js[iy - iy0] * (1.0 / ppc_y)
+    ref = amp * sigma * math.sqrt(2.0 * math.pi) * plan["w_out_cm"]
+    rel = abs(acc - ref) / ref
+    MASS_REPORT["target_rows"] = {"computed": acc, "reference": ref, "rel": rel}
+    assert rel < 0.005, MASS_REPORT["target_rows"]
+    ok += 1
+
+    # 21) 渲染：恒等灰度场 → 出图仍是同一个常数（接缝处没有白缝 / 没有透明像素 / 没有错位采样）；
+    #     已知源 y 的带落在目标行上（误差 ≤ 1 输出 px）；底行一直铺到图底。
+    flat_gray = bytearray([128] * (W * H))
+    out_w, out_h, rgba = warp.rectify_plan_rgb(_rgb_of(flat_gray, W, H), W, H, PPC, plan)
+    alphas = rgba[3::4]
+    assert min(alphas) == 255 and max(alphas) == 255
+    reds = rgba[0::4]
+    assert min(reds) >= 127 and max(reds) <= 129, (min(reds), max(reds))
+    # 源胶上画在第 2 个**源锚点行**（y = 2.45）的带，必须落到目标第 2 行（y = 2.35）上
+    band = _band_gray(seps[0][1][1], 0.10, 120.0)
+    out_w, out_h, rgba = warp.rectify_plan_rgb(_rgb_of(band, W, H), W, H, PPC, plan)
+    for lane in plan["lanes"]:
+        best, best_row = 1e9, 0
+        for iy in range(out_h):
+            v = 0.0
+            n = lane["px1"] - lane["px0"]
+            for ix in range(lane["px0"], lane["px1"]):
+                v += rgba[(iy * out_w + ix) * 4]
+            if v / n < best:
+                best, best_row = v / n, iy
+        err_cm = abs((best_row + 0.5) / plan["ppc_y"] - TARGETS3[1])
+        assert err_cm <= 1.0 / plan["ppc_y"] + 1e-9, (best_row, err_cm)
+    for ix in range(out_w):
+        assert rgba[((out_h - 1) * out_w + ix) * 4 + 3] == 255
+    ok += 1
+
+    # 22) 新模式接进 Figure：trans_meta 用目标行定上下界、全部道都算 warped；gel_plan 与
+    #     check_output_grid 同一张网格；出图横纵比例各算各的（image_scale_y），node 写进 xf[3]；
+    #     旧工程（没有 lane_mapping）仍走原口径 —— 字节路径不变。
+    from epcraft.figure import figure as fig
+    from epcraft.vc import file as vc_file
+    model = _tr_model(seps, TARGETS3, mapping={"mode": "target_rows", "anchor_count": 3,
+                                               "target_y_cm": TARGETS3})
+    y_top, y_bot, x_ints, w_out, h_out, warped = fig.trans_meta(model)
+    assert (y_top, y_bot, h_out) == (TARGETS3[0], TARGETS3[-1], TARGETS3[-1])
+    assert warped == [1, 2, 3] and abs(w_out - sum(b - a for a, b in x_ints)) <= 1e-12
+    gp = fig.gel_plan(model, PPC)
+    assert gp["out_h_px"] == lm.check_output_grid(TARGETS3, PPC)[0]
+    assert gp["ppc_y"] == gp["out_h_px"] / TARGETS3[-1]
+    s_t, s_t_y = fig.gel_image_scale({"out_size_cm": (gp["w_out_cm"], gp["h_out_cm"]),
+                                      "px": (gp["out_w_px"], gp["out_h_px"]),
+                                      "target_rows": True})
+    assert s_t_y is not None
+    assert abs(gp["out_h_px"] * s_t_y - gp["h_out_cm"] * fig.PT) <= 1e-9
+    assert abs(gp["out_w_px"] * s_t - gp["w_out_cm"] * fig.PT) <= 1e-9
+    assert fig.gel_image_scale({"out_size_cm": (3.0, 4.0), "px": (300, 400)})[1] is None
+    assert fig.gel_image_scale({"out_size_cm": (3.0, 4.0), "px": (300, 399),
+                                "target_rows": True})[1] is not None
+    png4 = warp.rgba_to_png(bytes([200] * (4 * 4 * 4)), 4, 4)
+    doc = vc_file.new_doc("t")
+    key, pw, ph = vc_file.add_image(doc, png4)
+    grp = fig.node(doc, {"kind": "clip", "name": "gel seg 1", "key": key, "px": (pw, ph),
+                         "rect": (0.0, 0.0, 40.0, 40.0), "image": (0.0, 0.0, 1.0),
+                         "image_scale_y": 1.25})
+    img = [c for c in grp["kind"]["children"] if c["kind"]["type"] == "image"][0]
+    assert img["kind"]["xf"][3] == 1.25 and img["kind"]["xf"][0] == 1.0
+    grp2 = fig.node(doc, {"kind": "clip", "name": "gel seg 2", "key": key, "px": (pw, ph),
+                          "rect": (0.0, 0.0, 40.0, 40.0), "image": (0.0, 0.0, 1.0)})
+    img2 = [c for c in grp2["kind"]["children"] if c["kind"]["type"] == "image"][0]
+    assert img2["kind"]["xf"][3] == 1.0                    # 旧规格：等比，不写第三个字段
+    #     旧工程：没有 lane_mapping → trans_meta 仍按源锚点中位数，warped 按 is_warped
+    legacy = _tr_model(seps, TARGETS3, mapping=None)
+    ly_top, ly_bot, _xi, _wo, _ho, lwarped = fig.trans_meta(legacy)
+    ls = warp.separators_of(legacy["lanes"])
+    assert (ly_top, ly_bot) == warp.global_span(ls)
+    assert lwarped == [i for i, ln in enumerate(legacy["lanes"], 1) if warp.is_warped(ln)]
+    assert fig.gel_plan(legacy, PPC) is None
+    #     旧字节路径：rectify_gel 对旧模型 == 直接调 rectify_gel_rgb（逐字节相同）
+    gw, gh = 60, 50
+    gray_small = bytearray([180] * (gw * gh))
+    small_png = warp.rgba_to_png(bytes(bytearray([180, 180, 180, 255]) * (gw * gh)), gw, gh)
+    legacy_model = {"gel": {"width_cm": gw / PPC, "height_cm": gh / PPC},
+                    "lanes": [{"left_points": [[0.2, 0.3], [0.2, 1.0]],
+                               "right_points": [[0.8, 0.3], [0.8, 1.0]], "trimmed": False}],
+                    "meta": {}}
+    png_a, size_a, key_a = fig.rectify_gel(small_png, legacy_model)
+    ww, hh, rgb_small = 0, 0, b""
+    import epcraft.gel.profiles as prof
+    ww, hh, rgb_small = prof.gel_rgb(small_png)
+    ow, oh, rgba_direct = warp.rectify_gel_rgb(rgb_small, ww, hh, ww / float(
+        legacy_model["gel"]["width_cm"]), legacy_model["lanes"], ww / float(
+        legacy_model["gel"]["width_cm"]), float(legacy_model["gel"]["height_cm"]))
+    assert size_a == (ow, oh) and png_a == warp.rgba_to_png(rgba_direct, ow, oh)
+    assert key_a == vc_file.blob_key(png_a)
+    ok += 1
+
+    return ok
+
+
 def run():
     ok = 0
 
@@ -730,6 +1043,8 @@ def run():
                 "right_points": c0_seps[2]}]
     _raises(lambda: warp.separators_of(bad_len), "一一对应")
     ok += 1
+
+    ok += _target_rows_tests()
 
     return ok
 

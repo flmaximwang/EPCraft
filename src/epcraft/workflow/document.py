@@ -323,9 +323,11 @@ def transformed_gel_png(document, blobs):
     return tgel, blobs[key]
 
 
-def model_from(document):
-    """文档 → (Workbench 模型, 提示行)。读不通抛 WorkbenchError（消息逐条写要改什么）。"""
-    return workbench.from_document(document)
+def model_from(document, check_mapping=True):
+    """文档 → (Workbench 模型, 提示行)。读不通抛 WorkbenchError（消息逐条写要改什么）。
+
+    `check_mapping=False` 只跳过 ep-meta.lane_mapping 的校验（迁移修复坏 mapping 时用）。"""
+    return workbench.from_document(document, check_mapping=check_mapping)
 
 
 # ---------------------------------------------------------------- Crop 框 ⇄ 原图 px

@@ -27,6 +27,7 @@ import copy
 import json
 
 from ..gel import crop as crop_geom
+from ..gel import lane_mapping
 from ..gel import profiles
 from ..gel import warp
 from ..vc import file as vc_file
@@ -70,14 +71,44 @@ def measure(text, size_pt):
 # ---------------------------------------------------------------- 目标
 
 def trans_meta(model):
-    """模型 → 03 - Transformation 几何元数据：(y_top, y_bot, x_intervals, w_out_cm, h_out_cm, warped_lanes)。"""
+    """模型 → 03 - Transformation 几何元数据：(y_top, y_bot, x_intervals, w_out_cm, h_out_cm, warped_lanes)。
+
+    新模式（ep-meta.lane_mapping 存在，spec `nonuniform-lane-rectification.md` §3）：目标帧的
+    y 上下界就是 K 个**物理**目标高度的首末值，不再由源锚点 y 的中位数推出；每条道纵向比例
+    都可能不是 1:1，所以每条道都要 2D 像素拉直（warped = 全部道）。旧工程（字段不存在）走原口径。
+    """
     lanes = model["lanes"]
     seps = warp.separators_of(lanes)
-    y_top, y_bot = warp.global_span(seps)
+    mapping = lane_mapping.mapping_of(model.get("meta") or {})
+    if mapping is not None:
+        rows = mapping["target_y_cm"]
+        y_top, y_bot = rows[0], rows[-1]
+        warped = list(range(1, len(lanes) + 1))
+    else:
+        y_top, y_bot = warp.global_span(seps)
+        warped = [i for i, ln in enumerate(lanes, 1) if warp.is_warped(ln)]
     x_ints = warp.lane_x_intervals(lanes)
     w_out = sum(xb - xa for xa, xb in x_ints)
-    warped = [i for i, ln in enumerate(lanes, 1) if warp.is_warped(ln)]
     return y_top, y_bot, x_ints, w_out, y_bot, warped
+
+
+def gel_plan(model, out_px_per_cm):
+    """模型 + 实际输出分辨率 → 目标行拉直计划（新模式）；旧工程 → None。
+
+    渲染（warp.rectify_plan_rgb）与剖面面积因子（warp.plan_area_factors）都必须用**同一张**
+    计划：输出栅格的 out_h 由 lane_mapping.check_output_grid 按标称分辨率定（spec §3.1），
+    计划里的 ppc_x / ppc_y 才是实际比例 —— 两个消费者各算一遍就会在 1 px 上错开。
+    """
+    meta = model.get("meta") or {}
+    if not lane_mapping.has_mapping(meta):
+        return None
+    mapping = lane_mapping.mapping_of(meta)
+    seps = warp.separators_of(model["lanes"])
+    ppc = float(out_px_per_cm)
+    out_h, _ppc_y = lane_mapping.check_output_grid(mapping["target_y_cm"], ppc)
+    return warp.target_rows_plan(seps, mapping["target_y_cm"], ppc,
+                                 out_height_px=out_h,
+                                 gel_width_cm=model["gel"]["width_cm"])
 
 
 def trans_frame(w_out_cm, h_out_cm, x0=0.0, y0=0.0):
@@ -91,12 +122,20 @@ def trans_frame(w_out_cm, h_out_cm, x0=0.0, y0=0.0):
 
 
 def rectify_gel(png, model, out_px_per_cm=None):
-    """02 - Lanes 原胶图 + 模型 → 整胶分段单应拉直后的确定性 PNG 字节、(w, h) 与 blob_key。"""
+    """02 - Lanes 原胶图 + 模型 → 整胶分段单应拉直后的确定性 PNG 字节、(w, h) 与 blob_key。
+
+    新模式走 warp.target_rows_plan / rectify_plan_rgb（目标行是物理高度，片按锚点序号配对）；
+    旧工程仍然走原来的 rectify_gel_rgb —— 那条路径逐字节不变（spec §1）。
+    """
     w, h, rgb = profiles.gel_rgb(png)
     ppc = w / float(model["gel"]["width_cm"])
     out_ppc = ppc if out_px_per_cm is None else float(out_px_per_cm)
-    out_w, out_h, rgba = warp.rectify_gel_rgb(
-        rgb, w, h, ppc, model["lanes"], out_ppc, float(model["gel"]["height_cm"]))
+    plan = gel_plan(model, out_ppc)
+    if plan is None:
+        out_w, out_h, rgba = warp.rectify_gel_rgb(
+            rgb, w, h, ppc, model["lanes"], out_ppc, float(model["gel"]["height_cm"]))
+    else:
+        out_w, out_h, rgba = warp.rectify_plan_rgb(rgb, w, h, ppc, plan)
     t_png = warp.rgba_to_png(rgba, out_w, out_h)
     return t_png, (out_w, out_h), vc_file.blob_key(t_png)
 
@@ -127,6 +166,8 @@ def _trans_from_doc(document, model):
         "gel_x": float(xf[4]),
         "gel_y": float(xf[5]),
         "artboard": ab,
+        # 目标行模式的宽高各自取整，贴图要分横纵两个比例；旧路径只用一个等比（字节不变）
+        "target_rows": _target_rows_mode(model),
     }
 
 
@@ -148,6 +189,27 @@ def _rectify_strip(png, model, lane_nos, out_px_per_cm):
             buf[dst:dst + pw * 4] = rgba[off:off + pw * 4]
         x0 += pw
     return warp.rgba_to_png(bytes(buf), out_w, out_h), out_w, out_h
+
+
+def _target_rows_mode(model):
+    """是否目标行模式（spec §1）：ep-meta.lane_mapping 存在且合法；旧工程 → False。"""
+    return lane_mapping.mapping_of(model.get("meta") or {}) is not None
+
+
+def gel_image_scale(trans):
+    """03 - Transformation 的贴图比例 → (s_t, s_t_y)；横纵比例相同时 s_t_y = None（旧行为）。
+
+    目标行模式的出图宽高**各自取整**：实际 ppc_x = out_w / W_out、ppc_y = out_h / H_out 可以差
+    不到 1 px。显示时若只用等比 s_t = W_out·PT / px_x，图高 px_y·s_t 与剪切框高 H_out·PT 会差
+    一个分数像素，底边漏一条白缝 —— 所以纵向单独给一个比例（旧规格不带这个字段，行为不变）。
+    """
+    W_out, H_out = trans["out_size_cm"]
+    px_x, px_y = int(trans["px"][0]), int(trans["px"][1])
+    s_t = W_out * PT / float(px_x)
+    if not trans.get("target_rows") or not px_y:
+        return s_t, None                  # 旧路径：等比，和原来逐字节一致
+    s_t_y = H_out * PT / float(px_y)
+    return s_t, (s_t_y if abs(s_t_y - s_t) > 1e-12 else None)
 
 
 def targets(model, report, gel_key, gel_px, wb, labels=None, layout=None, measure_fn=None,
@@ -306,15 +368,18 @@ def targets(model, report, gel_key, gel_px, wb, labels=None, layout=None, measur
 
     if trans is not None:
         W_out, H_out = trans["out_size_cm"]
-        s_t = W_out * PT / float(trans["px"][0])
+        s_t, s_t_y = gel_image_scale(trans)
         for k, sg in enumerate(segs, 1):
             x = gx + sg["dst_x0_cm"] * PT
             t0, t1 = sg["src_x0_cm"], sg["src_x1_cm"]
             wcm = t1 - t0
-            specs.append({"kind": "clip", "layer": "gel", "name": "gel seg %d" % k,
-                          "rect": (x, gy, wcm * PT, H_out * PT),
-                          "image": (x - t0 * PT, gy, s_t),
-                          "key": trans["key"], "px": tuple(trans["px"])})
+            sp = {"kind": "clip", "layer": "gel", "name": "gel seg %d" % k,
+                  "rect": (x, gy, wcm * PT, H_out * PT),
+                  "image": (x - t0 * PT, gy, s_t),
+                  "key": trans["key"], "px": tuple(trans["px"])}
+            if s_t_y is not None:
+                sp["image_scale_y"] = s_t_y
+            specs.append(sp)
     else:
         s = W * PT / float(gel_px[0])
         for k, sg in enumerate(segs, 1):
@@ -550,6 +615,10 @@ def node(doc, spec):
     if k == "clip":
         ix, iy, s = spec["image"]
         img = vc_file.image(doc, "gel", spec["key"], spec["px"][0], spec["px"][1], ix, iy, s)
+        sy = spec.get("image_scale_y")
+        if sy is not None:
+            # vc_file.image 只收等比缩放；目标行模式的纵向比例单独写进 xf[3]
+            img["kind"]["xf"][3] = float(sy)
         if spec.get("quad"):
             return vc_file.clip_quad(doc, spec["name"], spec["quad"], img)
         return vc_file.clip(doc, spec["name"], spec["rect"], img)
@@ -627,6 +696,7 @@ def build_document(model, report, png, title="fig", layout=None, crop=None):
         "gel_x": tr_fr["gel_x"],
         "gel_y": tr_fr["gel_y"],
         "artboard": tr_fr["artboard"],
+        "target_rows": _target_rows_mode(model),
     }
     model = copy.deepcopy(model)
     model["meta"]["transform"] = {
@@ -641,9 +711,12 @@ def build_document(model, report, png, title="fig", layout=None, crop=None):
     for nm in wlayout.BOARDS:
         vc_file.add_artboard(doc, nm, *tg["artboards"][nm])
     layers = workbench.make_layers(doc, skip=() if crop else ("photo", "crop"))
-    s_t = w_out * PT / float(tw2)
-    vc_file.lay_children(layers["transformed"]).append(
-        vc_file.image(doc, workbench.TRANSFORMED_NAME, t_key, tw2, th2, tr_fr["gel_x"], tr_fr["gel_y"], s_t))
+    s_t, s_t_y = gel_image_scale(trans)
+    t_img = vc_file.image(doc, workbench.TRANSFORMED_NAME, t_key, tw2, th2,
+                          tr_fr["gel_x"], tr_fr["gel_y"], s_t)
+    if s_t_y is not None:                                 # 目标行模式：横向 / 纵向各自的比例
+        t_img["kind"]["xf"][3] = s_t_y
+    vc_file.lay_children(layers["transformed"]).append(t_img)
     workbench.add_workbench(doc, layers, model, key, w, h,
                             x0=pre["Lanes"][0], y0=pre["Lanes"][1], tags=False,
                             transformed_origin=(tr_fr["gel_x"], tr_fr["gel_y"]),
@@ -840,9 +913,11 @@ def plan_sync(document, model, report, layout=None, measure_fn=None, tol=0.01, p
         is_clip = cur["kind"].get("type") == "group" and cur["kind"].get("clip")
         rect_node = next((c for c in cur["kind"].get("children") or [] if c["kind"].get("clipping")), None) if is_clip else None
         img_node = next((c for c in cur["kind"].get("children") or [] if c["kind"]["type"] == "image"), None) if is_clip else None
+        sy_want = sp.get("image_scale_y", sp["image"][2])
         if not is_clip or rect_node is None or img_node is None \
                 or img_node["kind"].get("key") != sp["key"] \
-                or abs(img_node["kind"]["xf"][0] - sp["image"][2]) > 1e-4:
+                or abs(img_node["kind"]["xf"][0] - sp["image"][2]) > 1e-4 \
+                or abs(img_node["kind"]["xf"][3] - sy_want) > 1e-4:
             ops.append({"op": "delete", "id": cur["id"]})
             ops.append({"op": "create", "layer": "gel", "spec": sp})
             continue

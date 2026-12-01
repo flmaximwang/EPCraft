@@ -296,7 +296,9 @@ def _create(client, sp, document):
     if k == "clip":
         src = _source_image(document, sp["key"])
         ix, iy, s = sp["image"]
-        m = _compose((s, 0.0, 0.0, s, ix, iy), _invert(src["kind"]["xf"]))
+        # 目标行模式纵横向出图比例可以差不到 1 px（image_scale_y）；旧规格没有它 → 与原来逐字节一致
+        sy = float(sp.get("image_scale_y") or s)
+        m = _compose((s, 0.0, 0.0, sy, ix, iy), _invert(src["kind"]["xf"]))
         img = ex("object.transform", {"ids": [src["id"]], "matrix": list(m), "copy": True})["ids"][0]
         x, y, w, h = sp["rect"]
         corners = sp.get("quad") or [(x, y), (x + w, y), (x + w, y + h), (x, y + h)]

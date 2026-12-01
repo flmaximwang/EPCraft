@@ -20,6 +20,7 @@ import math
 import os
 
 from ..gel import crop as crop_geom
+from ..gel import lane_mapping
 from ..gel import profiles
 from ..gel import session as gel_session
 from ..gel import warp
@@ -127,11 +128,13 @@ def _separator_ops(document, seps, gx, gy):
 
 # ---------------------------------------------------------------- 活文档：读 → 计划 → 落 → 存
 
-def live(path, port, what="这一步"):
-    """打开/激活该文档并读回（文档, 模型, 胶面图, client）。"""
+def live(path, port, what="这一步", check_mapping=True):
+    """打开/激活该文档并读回（文档, 模型, 胶面图, client）。
+
+    `check_mapping=False` 只跳过 ep-meta.lane_mapping 的校验（迁移修复坏 mapping 时用）。"""
     client, document, blobs = wdoc.live_document(port, path)
     gel, png = wdoc.gel_png(document, blobs)
-    model, notes = wdoc.model_from(document)
+    model, notes = wdoc.model_from(document, check_mapping=check_mapping)
     return {"client": client, "document": document, "model": model, "notes": notes,
             "gel": gel, "png": png, "blobs": blobs}
 
@@ -188,8 +191,12 @@ def _warning_lines(notes):
 
 # ---------------------------------------------------------------- canvas crop-to-workbench
 
-def _seed_geometry(png, preset, lane_count, pitch_cm, height_cm=None):
-    """胶面图 → (泳道几何, 种子信息)：加样孔定相位 / 等距梳子（wells.seed）。"""
+def _seed_geometry(png, preset, lane_count, pitch_cm, height_cm=None, anchor_count=None):
+    """胶面图 → (泳道几何, 种子信息)：加样孔定相位 / 等距梳子（wells.seed）。
+
+    `anchor_count` 给了：目标行映射模式，把每条分隔线沿源 y 等距重采样成 K 个源锚点
+    （首末锚点原样保留）。None = 旧模式，仍是 2 锚点直线。
+    """
     w, h, gray = profiles.gel_gray(png)
     ppc = w / float(preset["width_cm"])
     sd = well_grid.seed(gray, w, h, ppc, lane_count, float(pitch_cm))
@@ -198,6 +205,9 @@ def _seed_geometry(png, preset, lane_count, pitch_cm, height_cm=None):
     bottom = height_cm * (1.0 - wb.BOTTOM_GUARD)
     lanes = wb._cells(centres, float(preset["width_cm"]), (), sd["pitch_cm"] / 2.0, sd["pitch_cm"] / 2.0,
                       top, bottom)
+    if anchor_count is not None:
+        seps = lane_mapping.resample_separators(wb.lane_separators({"lanes": lanes}), anchor_count)
+        lanes = _lanes_from_seps(seps)
     return lanes, sd
 
 
@@ -303,6 +313,87 @@ def _seed_matches(seed, baked):
         return False
 
 
+def _mapping_from_seps(seps, anchor_count, width_cm, height_cm, px_per_cm):
+    """K 锚点分隔线 → 校验通过的新 lane_mapping（目标高度按源首 / 末 y 等距起种子）。"""
+    k = lane_mapping.check_anchor_count(anchor_count, "目标行锚点数")
+    try:
+        lane_mapping.check_anchor_capacity(seps, k, px_per_cm)
+        lane_mapping.check_source(seps, k, width_cm, height_cm)
+        rows = lane_mapping.seed_target_heights(seps, k)
+        mapping = lane_mapping.new_mapping(k, rows)
+        lane_mapping.check_output_grid(rows, px_per_cm)
+    except lane_mapping.LaneMappingError as e:
+        raise RuntimeError("目标行映射校验不过（什么都没动）：\n- %s" % e) from None
+    return mapping
+
+
+def _kept_mapping(mapping, seps, width_cm, height_cm, px_per_cm):
+    """非重建重裁：保留已保存的目标高度数组，只按新网格 / 新源点重新校验（不重新种子化）。
+
+    网格装不下就整组拒绝（spec §3.1：不许钳位 / 排序）—— 用户该调分辨率或显式重建。
+    """
+    k = mapping["anchor_count"]
+    try:
+        lane_mapping.check_anchor_capacity(seps, k, px_per_cm)
+        lane_mapping.check_source(seps, k, width_cm, height_cm)
+        lane_mapping.check_output_grid(mapping["target_y_cm"], px_per_cm)
+    except lane_mapping.LaneMappingError as e:
+        raise RuntimeError("已保存的目标高度换到新网格上不成立（什么都没动）：\n- %s\n"
+                           "提高 dpi / 改分辨率，或显式 --rebuild-lane-anchors 重新起种子" % e) from None
+    return dict(mapping)
+
+
+def _target_mapping(seps, anchor_count, width_cm, height_cm, px_per_cm):
+    """现行分隔线 → (K 锚点重采样后的分隔线, 校验通过的新 lane_mapping)。
+
+    目标高度按全体分隔线首 / 末锚点 y 的中位数等距起种子（spec §2「首次生成或显式重建」）。
+    任何一步不合格都整组拒绝（RuntimeError，什么都没写）。
+    """
+    k = lane_mapping.check_anchor_count(anchor_count, "目标行锚点数")
+    try:
+        lane_mapping.check_anchor_capacity(seps, k, px_per_cm)
+        new_seps = lane_mapping.resample_separators(seps, k)
+    except lane_mapping.LaneMappingError as e:
+        raise RuntimeError("旧分隔线的源锚点读不通（什么都没动）：\n- %s" % e) from None
+    return new_seps, _mapping_from_seps(new_seps, k, width_cm, height_cm, px_per_cm)
+
+
+def _migrate_lane_mapping(path, port, meta, patch, anchor_count):
+    """显式迁移 / 改 K：**就地**把已有分隔线重采样成 K 个源锚点，重建目标行数组。
+
+    只动 `lanes` 图层的分隔线与 ep-meta（配置 patch + lane_mapping）；胶面图、拉直图、检带结果、
+    版本字段一个都不碰，所以旧产物仍在（下游版本校验会提示过期，由 lanes-to-transform 重做）。
+    失败时什么都不写（校验先于落盘）。
+    """
+    patch = {key: value for key, value in patch.items()
+             if key not in ("crop", "dpi", "workbench_seed") or meta.get(key) == value}
+    client, document, _blobs = wdoc.live_document(port, path)
+    ctx = {"client": client, "document": document}
+    try:
+        geo = wb.exact_geometry(document)               # 未四舍五入的旧端点（legacy 也读真的）
+    except wb.WorkbenchError as e:
+        raise RuntimeError("旧分隔线读不出来（什么都没动）：\n- %s" % e) from None
+    seps = geo["separators"]
+    if len(seps) < 2:
+        raise RuntimeError("02 - Lanes 只有 %d 条分隔线 —— 至少要两条才能分片" % len(seps))
+    if geo["px_per_cm"] <= 0 or not geo["width_cm"]:
+        raise RuntimeError("胶面图的像素宽 / 物理宽读不出来 —— 让 VectorCraft 存盘后再跑")
+    k = lane_mapping.check_anchor_count(anchor_count, "目标行锚点数")
+    new_seps, mapping = _target_mapping(seps, k, geo["width_cm"], geo["height_cm"],
+                                        geo["px_per_cm"])
+    ops = _separator_ops(document, new_seps, *geo["origin"])
+    merged = dict(meta, **patch)
+    merged["lane_mapping"] = mapping
+    ops += _meta_ops(ctx, merged)
+    if not ops:
+        print("[i] 目标行映射已是最新（0 个改动）")
+        return 0
+    commit(ctx, ops, path, "epcraft lane-mapping")
+    print("[i] 目标行映射：K = %d，目标高度 %s cm（源锚点沿原线按 y 等距重采样）"
+          % (k, "、".join("%.4f" % v for v in mapping["target_y_cm"])))
+    return 0
+
+
 def cmd_crop_to_lanes(args):
     """`epcraft canvas crop-to-lanes DOC`：按 Crop 框裁胶 → 重播种 02 - Lanes 的几何层。
 
@@ -316,8 +407,44 @@ def cmd_crop_to_lanes(args):
     document = builder["top"]["document"]
     wdoc.require_init(builder)
     meta = wdoc.load_meta(document)
+    # 0) 目标行映射：旧工程（没有字段）= 旧路径；字段坏 → 只有显式重建才修（读源点先于信旧 K）
+    mapping0, mapping_err = None, None
+    if lane_mapping.has_mapping(meta):
+        try:
+            mapping0 = lane_mapping.mapping_of(meta)
+        except lane_mapping.LaneMappingError as e:
+            mapping_err = e
+    anchor_arg = getattr(args, "anchor_count", None)
+    if anchor_arg is not None:
+        anchor_arg = lane_mapping.check_anchor_count(anchor_arg, "--anchor-count")
+    rebuild = bool(getattr(args, "rebuild_lane_anchors", False))
+    had_lanes = bool(_line_nodes(document, "lanes")) or bool(meta.get("workbench_seed"))
+    if mapping_err is not None and not rebuild:
+        raise RuntimeError(
+            "ep-meta.lane_mapping 坏了，不能拿它继续（什么都没动）：\n- %s\n"
+            "要按现有分隔线重建映射，加 --rebuild-lane-anchors（可用 --anchor-count K 指定锚点数）"
+            % mapping_err)
+    if (mapping0 is not None and anchor_arg is not None
+            and anchor_arg != mapping0["anchor_count"] and not rebuild):
+        raise RuntimeError("要把锚点数从 %d 改成 %d，得同时给 --rebuild-lane-anchors"
+                           "（会沿原线按源 y 等距重采样）"
+                           % (mapping0["anchor_count"], anchor_arg))
+    if (mapping0 is None and mapping_err is None and anchor_arg is not None
+            and had_lanes and not rebuild):
+        raise RuntimeError("这个工程还是旧模式（没有 ep-meta.lane_mapping）—— 要迁移 / 加锚点，"
+                           "得显式给 --rebuild-lane-anchors")
+    if mapping_err is not None:
+        want_k = anchor_arg or lane_mapping.DEFAULT_ANCHOR_COUNT
+    elif mapping0 is not None:
+        want_k = mapping0["anchor_count"] if anchor_arg is None else anchor_arg
+    elif anchor_arg is not None:
+        want_k = anchor_arg
+    elif rebuild or not had_lanes:
+        want_k = lane_mapping.DEFAULT_ANCHOR_COUNT
+    else:
+        want_k = None
+    migrate = bool(want_k) and had_lanes and (mapping_err is not None or mapping0 is None or rebuild)
     dpi = _dpi(args, meta)
-    photo = wconfig.photo_of(meta)
     preset = wconfig.preset_of(args, meta)
     gel = meta.get("gel") or {}
     for key in ("width_cm", "height_cm", "lane_count", "lane_pitch_cm"):
@@ -327,6 +454,34 @@ def cmd_crop_to_lanes(args):
     lane_count = int(gel["lane_count"])
     pitch = float(gel["lane_pitch_cm"])
     face_aspect = height_cm / width_cm
+
+    # 2) 泳道配置记忆（重建、迁移与「只更新配置」三条路径共用；不读照片 / Crop 框）
+    lane_names, names_from_cfg = wconfig.lane_names(args, meta, lane_count)
+    angles = wconfig.lane_angles(args, meta, lane_count, names_from_config=names_from_cfg)
+    trim, trim_explicit = wconfig.trim_lanes(args, meta, lane_count)
+    mk = wconfig.marker_config(args, meta)
+    from ..config import load_markers
+    _mcfg, mk_labels, mk_note = load_markers(mk["path"], mk["preset"])
+    cand = wconfig.marker_lanes(args, meta, lane_count, lanes_path=getattr(args, "lanes", None), marker_cfg=mk)
+    label_angles = wconfig.label_angles(args, meta)
+    layout = wconfig.profiles_layout(args, meta)
+    patch = {"dpi": dpi,
+             "profiles_layout": layout, "label_angle": label_angles,
+             "lane_angles": angles,
+             "trim_lanes": trim, "lane_names": [_named(name) for name in lane_names],
+             "marker_config": dict(mk), "marker_lanes": list(cand)}
+    if (getattr(args, "label_angle", None) is None
+            and getattr(args, "marker_label_angle", None) is None and not meta.get("label_angle")):
+        patch.pop("label_angle")
+    if not names_from_cfg and not any(a is not None for a in angles):
+        patch.pop("lane_angles")
+
+    # 3) 显式迁移 / 改 K：只读现行分隔线，不重裁、不需要源照片或未变的 Crop 框
+    if migrate:
+        return _migrate_lane_mapping(path, port, meta, patch, want_k)
+
+    # 迁移之后才碰源照片：显式重建 / 改 K 只读现行分隔线，不要求照片文件还在
+    photo = wconfig.photo_of(meta)
     crop = meta.get("crop") or {}
     want_sha = meta.get("photo_sha1") or crop.get("photo_sha1")
     if want_sha and crop_geom.photo_sha1(photo) != want_sha:
@@ -341,28 +496,7 @@ def cmd_crop_to_lanes(args):
     size0 = (meta.get("crop") or {}).get("photo_size")
     if not size0 or len(size0) != 2:
         raise RuntimeError("ep-meta 的 crop 缺 photo_size —— 重跑 `epcraft canvas img-to-crop`")
-
-    # 2) 泳道种子 + 配置记忆（重建与「只更新配置」两条路径共用）
-    lane_names, names_from_cfg = wconfig.lane_names(args, meta, lane_count)
-    angles = wconfig.lane_angles(args, meta, lane_count, names_from_config=names_from_cfg)
-    trim, trim_explicit = wconfig.trim_lanes(args, meta, lane_count)
-    mk = wconfig.marker_config(args, meta)
-    from ..config import load_markers
-    _mcfg, mk_labels, mk_note = load_markers(mk["path"], mk["preset"])
-    cand = wconfig.marker_lanes(args, meta, lane_count, lanes_path=getattr(args, "lanes", None), marker_cfg=mk)
-    label_angles = wconfig.label_angles(args, meta)
-    layout = wconfig.profiles_layout(args, meta)
-    patch = {"dpi": dpi,
-             "profiles_layout": layout, "label_angle": label_angles,
-             "lane_angles": angles,
-             "trim_lanes": trim, "lane_names": [_named(name) for name in lane_names],
-             "marker_config": dict(mk), "marker_lanes": list(cand),
-             "crop": dict(crop, frame_px=[list(p) for p in frame])}
-    if (getattr(args, "label_angle", None) is None
-            and getattr(args, "marker_label_angle", None) is None and not meta.get("label_angle")):
-        patch.pop("label_angle")
-    if not names_from_cfg and not any(a is not None for a in angles):
-        patch.pop("lane_angles")
+    patch["crop"] = dict(crop, frame_px=[list(p) for p in frame])
     seed = _seed_state(photo, frame, dpi, gel, preset)
     seed_ok = _seed_matches(seed, meta.get("workbench_seed"))
     patch["workbench_seed"] = seed
@@ -395,13 +529,23 @@ def cmd_crop_to_lanes(args):
     height_cm = vc_file.png_size(png)[1] * width_cm / float(vc_file.png_size(png)[0])
     print("[i] 按 Crop 框重新裁切：转 %.3f°、%d×%d px（%d dpi）" % (ang, want_px[0], want_px[1], dpi))
     face = dict(preset, width_cm=width_cm)
-    lanes, sd = _seed_geometry(png, face, lane_count, pitch, height_cm)
+    lanes, sd = _seed_geometry(png, face, lane_count, pitch, height_cm, anchor_count=want_k)
     for i, ln in enumerate(lanes):
         ln["trimmed"] = (i + 1) in set(trim)
     # 重裁 / 换几何后旧的检测与拉直缓存全部失效
     for key in ("peak_auto", "peak_overrides", "bands", "marker_confidence", "transform"):
         meta.pop(key, None)
     meta.update(patch)
+    mapping = None
+    if want_k is not None:
+        seps_now = wb.lane_separators({"lanes": lanes})
+        if mapping0 is not None and not rebuild:
+            mapping = _kept_mapping(mapping0, seps_now, width_cm, height_cm,
+                                    want_px[0] / float(width_cm))
+        else:
+            mapping = _mapping_from_seps(seps_now, want_k, width_cm, height_cm,
+                                         want_px[0] / float(width_cm))
+        meta["lane_mapping"] = mapping
     model = _workbench_model(face, lanes, cand[0], mk_labels, meta, trim, lane_names, height_cm)
     model["meta"].update(patch)
 
@@ -416,6 +560,9 @@ def cmd_crop_to_lanes(args):
         lane_count, sd["pitch_cm"], sd["first_cm"], sd["depth"], ("；" + sd["note"]) if sd["note"] else ""))
     print("[i] marker 配置：%s；泳道 %s 候选；要 %d 条梯子"
           % (mk_note, cand, wb.rows_needed(mk_labels)))
+    if mapping is not None:
+        print("[i] 目标行映射：K = %d，目标高度 %s cm"
+              % (mapping["anchor_count"], "、".join("%.4f" % v for v in mapping["target_y_cm"])))
     print("02 - Lanes 已按 Crop 框重建：%d 条泳道，%d dpi；泳道号 / trim / 拉直 / 检带留给后续阶段"
           % (len(lanes), dpi))
     print("下一步：`epcraft lanes lane-label %s`" % path)
@@ -488,8 +635,12 @@ def _parse_line(value):
     raise RuntimeError("--line 要写 x 或 x_top,x_bottom（收到 %r）" % (rest,))
 
 
-def _validate_seps(seps, model):
-    """n+1 条分隔线折线：条数对、锚点都在胶面里、顶行与底行严格从左到右、两两不相交。"""
+def _validate_seps(seps, model, anchor_count=None):
+    """n+1 条分隔线折线：条数对、锚点都在胶面里、顶行与底行严格从左到右、两两不相交。
+
+    `anchor_count` 给了（目标行映射工程）就要求每条线**恰好** K 个锚点，并按同一套源几何规则
+    校验（y 严格递增、切片不退化、四边形不折叠）—— 手调 / 读回 / 导入都走这一处。
+    """
     W = float(model["gel"]["width_cm"])
     n = len(model["lanes"])
     if len(seps) != n + 1:
@@ -504,6 +655,16 @@ def _validate_seps(seps, model):
         xs = [sep[row][0] for sep in seps]
         if any(b <= a for a, b in zip(xs, xs[1:])):
             raise RuntimeError("分隔线在胶%s那一行没有严格从左到右排好 —— 检查顺序（第 1 条最左）" % where)
+    if anchor_count is not None:
+        k = lane_mapping.check_anchor_count(anchor_count, "目标行锚点数")
+        for i, sep in enumerate(seps, 1):
+            if len(sep) != k:
+                raise RuntimeError("第 %d 条分隔线有 %d 个锚点 —— 这个工程的目标行映射是 K = %d，"
+                                   "每条分隔线必须正好 %d 个" % (i, len(sep), k, k))
+        try:
+            lane_mapping.check_source(seps, k, W, float(model["gel"]["height_cm"]))
+        except lane_mapping.LaneMappingError as e:
+            raise RuntimeError(str(e)) from None
     crossings = wb._separator_crossings(seps)
     if crossings:
         raise RuntimeError("分隔线在胶面内相交（%s）—— 把它们摆直或删掉一条"
@@ -542,6 +703,19 @@ def _auto_edges(name, model, png, args, meta):
     return edges
 
 
+def _k_sep(sep, k, xt=None, xb=None):
+    """一条分隔线 → K 个锚点的**直线**：y 沿它自己的首 / 末锚点等分，x 在顶 / 底 x 间线性插值。
+
+    源锚点只在 y 方向参与“第 j 片”的配对（spec §1）；同一条线上的锚点等距排开，用户随后可以
+    单独拖动任何一个（拖动只改源取样，不改目标高度）。
+    """
+    xt = sep[0][0] if xt is None else xt
+    xb = sep[-1][0] if xb is None else xb
+    yt, yb = sep[0][1], sep[-1][1]
+    return [(xt + (xb - xt) * (j / float(k - 1)), yt + (yb - yt) * (j / float(k - 1)))
+            for j in range(k)]
+
+
 def cmd_lane_position(args):
     """`epcraft lanes lane-position DOC [--mode auto|manual]`：只重建 lanes 图层。
 
@@ -559,7 +733,11 @@ def cmd_lane_position(args):
     y0 = min(sep[0][1] for sep in seps)
     y1 = max(sep[-1][1] for sep in seps)
     mode = getattr(args, "mode", "auto")
-    straight = [[(sep[0][0], y0), (sep[-1][0], y1)] for sep in seps]
+    k = lane_mapping.mapping_of(meta)["anchor_count"] if lane_mapping.has_mapping(meta) else None
+    if k is not None:
+        straight = [_k_sep(sep, k) for sep in seps]
+    else:                                            # 旧工程：全局首 / 末行 + 2 锚点（逐字节不变）
+        straight = [[(sep[0][0], y0), (sep[-1][0], y1)] for sep in seps]
     if mode == "manual":
         want_straight = bool(getattr(args, "positions", None)) or bool(getattr(args, "line", None))
         if want_straight:
@@ -571,7 +749,10 @@ def cmd_lane_position(args):
                 if idx > n + 1:
                     raise RuntimeError("--line 的第 %d 条越界：本胶只有 1–%d 条分隔线" % (idx, n + 1))
                 edges[idx - 1] = xy
-            straight = [[(xt, y0), (xb, y1)] for xt, xb in edges]
+            if k is not None:
+                straight = [_k_sep(sep, k, xt, xb) for sep, (xt, xb) in zip(seps, edges)]
+            else:
+                straight = [[(xt, y0), (xb, y1)] for xt, xb in edges]
         seps = [list(sep) for sep in straight]
         for value in getattr(args, "move", None) or []:
             idx, dx = _parse_move(value)
@@ -582,8 +763,11 @@ def cmd_lane_position(args):
         if getattr(args, "positions", None) or getattr(args, "move", None) or getattr(args, "line", None):
             raise RuntimeError("--positions / --move / --line 只配 --mode manual（现在 mode=auto）")
         edges = _auto_edges(path, model, ctx["png"], args, meta)
-        seps = [[(xt, y0), (xb, y1)] for xt, xb in edges]
-    _validate_seps(seps, model)
+        if k is not None:
+            seps = [_k_sep(sep, k, xt, xb) for sep, (xt, xb) in zip(seps, edges)]
+        else:
+            seps = [[(xt, y0), (xb, y1)] for xt, xb in edges]
+    _validate_seps(seps, model, anchor_count=k)
     gx, gy = vc_file.doc_origin(ctx["document"])
     lanes = _lanes_from_seps(seps)
     ops = _separator_ops(ctx["document"], seps, gx, gy)

@@ -50,6 +50,7 @@ import sys
 
 from ..vc import doc_edit
 from . import figure
+from ..gel import lane_mapping
 from ..gel import session as gel_session
 from ..vc import file as vc_file
 from . import workbench
@@ -337,6 +338,23 @@ def validate_export(data, target_model):
         if lanes and all(ln["trimmed"] for ln in lanes):
             errs.append("所有泳道都在 trimmed 里 —— Figure 至少要留一条")
 
+    # 目标行映射模式：导入保持接收工程的 K，按该模式验证每条分隔线的锚点数（spec §5）
+    try:
+        kmap = lane_mapping.mapping_of((target_model or {}).get("meta") or {})
+    except lane_mapping.LaneMappingError as e:
+        kmap = None
+        errs.append(str(e))
+    if kmap is not None:
+        k = kmap["anchor_count"]
+        for i, ln in enumerate(lanes, 1):
+            for side, label, sep_no in (("left_points", "左", i), ("right_points", "右", i + 1)):
+                pts = ln[side]
+                if pts is not None and len(pts) != k:
+                    errs.append("泳道 %d 的%s边界（分隔线 %d）有 %d 个锚点 —— 接收工程是目标行"
+                                "映射模式（K = %d），每条分隔线必须正好 %d 个（自上而下编号 1…%d）；"
+                                "请先按 K = %d 重采样分隔线 %d 再导入"
+                                % (i, label, sep_no, len(pts), k, k, k, k, sep_no))
+
     # 相邻泳道共用同一条分隔线：泳道 i 的 right_points 必须逐点等于泳道 i+1 的 left_points
     for i in range(1, len(lanes)):
         prev, cur = lanes[i - 1]["right_points"], lanes[i]["left_points"]
@@ -363,6 +381,15 @@ def validate_export(data, target_model):
             else:
                 errs.append("第 %d 与第 %d 条分隔线在胶面内相交（y≈%.2f cm）—— 它们框住的泳道交错了"
                             % (a, b, y))
+        # 目标行映射模式：不只是锚点数——切片宽度与四边形的凸性 / 投影有效性也按导入的
+        # 精确浮点坐标现算（与 crop-to-lanes / lanes-to-transform 共用同一套校验）。
+        if kmap is not None:
+            k = kmap["anchor_count"]
+            if all(len(s_pts) == k for s_pts in seps):
+                try:
+                    lane_mapping.check_source(seps, k)
+                except lane_mapping.LaneMappingError as e:
+                    errs.append("目标行映射模式不接受这组源几何：%s" % e)
 
     marker_lane = _int(_require(data, "marker_lane", "导出", errs), "marker_lane", errs)
     if marker_lane is not None and not 1 <= marker_lane <= len(raw_lanes if isinstance(raw_lanes, list) else []):

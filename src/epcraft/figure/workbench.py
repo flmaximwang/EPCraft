@@ -46,6 +46,7 @@ profiles（marker 行）。marker 带「出生即 MW」：第 k 条检出带 = �
 import json
 import re
 
+from ..gel import lane_mapping
 from ..gel import profiles
 from ..vc import file as vc_file
 from ..gel import wells as well_grid
@@ -586,8 +587,74 @@ def add_workbench(doc, layers, model, gel_key, gel_w_px, gel_h_px, x0, y0=0.0, p
 
 # ---------------------------------------------------------------- 从文档读回
 
-def from_document(document):
+def _paths_in(document, name, ox, oy, notes, errs=None, anchor_count=None):
+    """该图层里的开放路径 → [(点列表 [(x, y)] cm, 节点)]。**保留全部锚点**。
+
+    泳道分隔线可以是多段折线（弯曲泳道），不能只看首末两点；闭合路径 / 非路径对象在旧模式里
+    记提示后跳过。目标行映射模式（`errs` 非 None）**不能静默少一条分隔线**：坏对象 / 锚点太少
+    都是错误，并点名对象 id（`anchor_count` 给出时说明该有的 K 个锚点）。"""
+    strict = errs is not None
+    l = vc_file.layer_by_name(document, name)
+    out = []
+    for _top, n in vc_file.walk({"layers": [l]} if l else {"layers": []}):
+        k = n.get("kind", {})
+        subs = (k.get("path") or {}).get("subpaths") or []
+        if k.get("type") != "path" or len(subs) != 1 or subs[0].get("closed"):
+            if k.get("type") not in ("group",):
+                msg = "%s 图层里有一个不是开放路径的对象（id %s）" % (name, n.get("id"))
+                (errs if strict else notes).append(
+                    (msg + "—— 目标行映射模式的每条分隔线必须是一条开放折线，不能跳过")
+                    if strict else (msg + "，忽略"))
+            continue
+        pts = [(ox(p["p"][0]), oy(p["p"][1])) for p in subs[0].get("anchors") or []]
+        if len(pts) < 2:
+            msg = "%s 图层里有一条只有 %d 个锚点的路径（id %s）" % (name, len(pts), n.get("id"))
+            if strict:
+                errs.append(msg + "—— 目标行映射模式不能少一条分隔线（每条要 %s 个锚点，"
+                            "自上而下编号；只有 1 个锚点没法参与切片）"
+                            % ("K = %d" % anchor_count if anchor_count else "K"))
+            else:
+                notes.append(msg + "，忽略")
+            continue
+        out.append((pts, n))
+    return out
+
+
+def exact_geometry(document, anchor_count=None):
+    """迁移 / 激活用的**未四舍五入**几何：分隔线源点 + 胶面物理尺寸 + 原点 + 实际 px/cm。
+
+    → {"separators": [[(x, y), …], …], "width_cm": W, "height_cm": H,
+       "origin": (gx, gy), "px_per_cm": px / W}
+
+    只读 gel 图与 lanes / trimmed 图层，**不校验** bands / marker / 变换元数据：迁移要能在这些
+    下游数据过期（源宽变了、旧 marker x 不再落道）时照常读出真实旧端点。读不通抛 WorkbenchError。
+    """
+    gel_img = vc_file.gel_node(document)
+    if gel_img is None:
+        raise WorkbenchError("找不到 Workbench 的胶面图（gel 图层里名叫 gel 的图片，应恰好一张）")
+    a, _b, _c, d_, gx, gy = gel_img["kind"]["xf"]
+    if abs(a - d_) > 1e-6 * max(1.0, abs(a)):
+        raise WorkbenchError("Workbench 胶面图被非等比缩放过（gel 图层应是锁定的）")
+    W = gel_img["kind"]["width"] * a / PT
+    H = gel_img["kind"]["height"] * a / PT
+    cx = lambda pt: (pt - gx) / PT
+    cy = lambda pt: (pt - gy) / PT
+    errs, notes = [], []
+    lanes = _shared_lanes(_paths_in(document, "lanes", cx, cy, notes, errs, anchor_count),
+                          _paths_in(document, "trimmed", cx, cy, notes), errs, exact=True)
+    if errs:
+        raise WorkbenchError("02 - Lanes 的源分隔线读不通（什么都没动）：\n- %s" % "\n- ".join(errs))
+    if not lanes:
+        raise WorkbenchError("02 - Lanes 里没有成对的分隔线 —— 迁移至少要两条")
+    return {"separators": lane_separators({"lanes": lanes}), "width_cm": W, "height_cm": H,
+            "origin": (gx, gy), "px_per_cm": gel_img["kind"]["width"] / W}
+
+
+def from_document(document, check_mapping=True, exact=False):
     """document.json 的结果（或 vc_file.read 的 top["document"]）→ (模型, 提示列表)。
+
+    `check_mapping=False` 只跳过 ep-meta.lane_mapping 的校验（迁移修复坏 mapping 时用）；
+    `exact=True` 强制源坐标 / 胶面尺寸不四舍五入（迁移读旧端点用；新模式本来就走 exact）。
 
     读不通 → WorkbenchError，消息列出全部要改的地方（一次说完，不让用户改一处跑一次）。
     """
@@ -609,26 +676,13 @@ def from_document(document):
     bcx = lambda pt: (pt - bx0) / PT
     bcy = lambda pt: (pt - by0) / PT
 
-    def paths(name, ox=cx, oy=cy):
-        """该图层里的开放路径 → [(点列表 [(x, y)] cm, 节点)]。**保留全部锚点**。
+    target_mode = exact
 
-        泳道分隔线可以是多段折线（弯曲泳道），不能只看首末两点；闭合路径 / 非路径对象记提示后跳过。"""
-        l = vc_file.layer_by_name(document, name)
-        out = []
-        for _top, n in vc_file.walk({"layers": [l]} if l else {"layers": []}):
-            k = n.get("kind", {})
-            subs = (k.get("path") or {}).get("subpaths") or []
-            if k.get("type") != "path" or len(subs) != 1 or subs[0].get("closed"):
-                if k.get("type") not in ("group",):
-                    notes.append("%s 图层里有一个不是开放路径的对象（id %s），忽略" % (name, n.get("id")))
-                continue
-            pts = [(ox(p["p"][0]), oy(p["p"][1])) for p in subs[0].get("anchors") or []]
-            if len(pts) < 2:
-                notes.append("%s 图层里有一条只有 %d 个锚点的路径（id %s），忽略"
-                             % (name, len(pts), n.get("id")))
-                continue
-            out.append((pts, n))
-        return out
+    def paths(name, ox=cx, oy=cy):
+        if name == "lanes" and target_mode:
+            k = (meta.get("lane_mapping") or {}).get("anchor_count") if isinstance(meta, dict) else None
+            return _paths_in(document, name, ox, oy, notes, errs, k)
+        return _paths_in(document, name, ox, oy, notes)
 
     def lines(name, ox=cx, oy=cy):
         """路径 → [(x0, y0, x1, y1, 是否竖, 节点)]（首末两点口径；band / trim 这种横线用）。"""
@@ -661,7 +715,9 @@ def from_document(document):
     meta.pop("draft", None)
 
     # 泳道（n+1 条折线；相邻两条夹一道）
-    lanes = _shared_lanes(paths("lanes"), paths("trimmed"), errs)
+    exact = exact or lane_mapping.has_mapping(meta)     # 目标行模式：源坐标 / 胶面尺寸不四舍五入
+    target_mode = exact
+    lanes = _shared_lanes(paths("lanes"), paths("trimmed"), errs, exact=exact)
 
     # marker 条带线（有 transformed gel 时坐标相对 Transformation 画板，否则相对 Lanes）
     bands, band_x, band_y, band_nm = [], [], [], []
@@ -680,7 +736,8 @@ def from_document(document):
             band_nm.append(n.get("name"))
     bands.sort(key=lambda b: b["y_cm"])
 
-    model = {"gel": {"width_cm": round(W, 4), "height_cm": round(H, 4)},
+    model = {"gel": {"width_cm": W if exact else round(W, 4),
+                     "height_cm": H if exact else round(H, 4)},
              "lanes": lanes, "bands": bands, "marker_lane": None, "meta": meta}
     if not errs and band_x:
         if t_img is not None:
@@ -710,26 +767,32 @@ def from_document(document):
         else:
             errs.append("marker bands 图层里一条 band 线都没有，ep-meta 也没记 marker 泳道 —— "
                         "重新 render，或在 ep-meta 里补 marker_lane")
-    errs += validate(model, structural_only=bool(errs))
+    errs += validate(model, structural_only=bool(errs), check_mapping=check_mapping)
     if errs:
         raise WorkbenchError("Workbench 有 %d 处要改（什么都没动）：\n- %s" % (len(errs), "\n- ".join(errs)))
     return model, notes
 
 
-def _ordered(pts):
-    """分隔线锚点规范化：按 y 升序（用户可能从胶底往上画），x / y 取 6 位小数。"""
-    seq = [(round(float(x), 6), round(float(y), 6)) for x, y in pts]
+def _ordered(pts, exact=False):
+    """分隔线锚点规范化：按 y 升序（用户可能从胶底往上画）。
+
+    `exact=True`（目标行映射模式）保留完整源坐标——版本摘要要能吃出极小的真实拖动；旧模式
+    仍取 6 位小数，与历史结果逐位一致。"""
+    if exact:
+        seq = [(float(x), float(y)) for x, y in pts]
+    else:
+        seq = [(round(float(x), 6), round(float(y), 6)) for x, y in pts]
     return list(reversed(seq)) if seq[-1][1] < seq[0][1] else seq
 
 
-def _shared_lanes(seps_raw, trims_raw, errs):
+def _shared_lanes(seps_raw, trims_raw, errs, exact=False):
     """lanes 层的开放折线 → 泳道：**相邻两条线夹一道**。
 
     排序按**顶锚点 x**（用户在胶顶看到的左右顺序就是泳道号顺序）。每条线保留**全部锚点**：
     两侧锚点数不必相等，各自按 y 递增即可；两条 2 点线 = 矩形泳道，把线中段拖弯就是曲边泳道。
     trim 标记（横着画的短线）按它所在那一行判道：折线按 y 插值，斜边 / 弯边也一样落对。
     """
-    seps = [(_ordered(pts), n) for pts, n in seps_raw]
+    seps = [(_ordered(pts, exact), n) for pts, n in seps_raw]
     if len(seps) < 2:
         errs.append("lanes 图层里只有 %d 条分隔线 —— 至少两条才夹得出一条泳道" % len(seps))
         return []
@@ -737,7 +800,8 @@ def _shared_lanes(seps_raw, trims_raw, errs):
     lanes = []
     for (a, _na), (b, _nb) in zip(seps, seps[1:]):
         ln = {"left_points": [list(pt) for pt in a], "right_points": [list(pt) for pt in b],
-              "left_cm": round(a[0][0], 4), "right_cm": round(b[0][0], 4), "trimmed": False}
+              "left_cm": float(a[0][0]) if exact else round(a[0][0], 4),
+              "right_cm": float(b[0][0]) if exact else round(b[0][0], 4), "trimmed": False}
         ln["warped"] = lane_is_warped(ln)
         lanes.append(ln)
     for pts, n in trims_raw:
@@ -819,7 +883,7 @@ def _station_ys(ln):
     return sorted(ys)
 
 
-def validate(model, structural_only=False):
+def validate(model, structural_only=False, check_mapping=True):
     """模型的不变式 → 错误列表；空 = 合法。structural_only 时跳过依赖 marker 泳道的检查。
 
     泳道由左右两条折线界定（锚点数可以不同，各自 y 严格递增）。检查顺序：
@@ -879,6 +943,17 @@ def validate(model, structural_only=False):
             errs.append("泳道 %d 与泳道 %d 的公共边界不一致：相邻泳道必须共用同一条分隔线"
                         "（上一道右边 %d 个锚点，这一道左边 %d 个）—— 删掉多余的那条线"
                         % (i, i + 1, len(prev), len(cur)))
+    if check_mapping:                                  # 目标行映射（旧工程无字段 → 什么都不查）
+        meta = model.get("meta") or {}
+        if lane_mapping.has_mapping(meta):
+            try:
+                lane_mapping.mapping_of(meta)           # 字段在但坏（null / mode / K / 高度）：先点名
+            except lane_mapping.LaneMappingError as e:
+                errs.append(str(e))
+            else:
+                if not errs:                            # 泳道本身读不通时先报结构问题，不级联
+                    errs += lane_mapping.problems(meta, lane_separators(model), W,
+                                                  model["gel"]["height_cm"])
     if structural_only:
         return errs
     bands = model["bands"]

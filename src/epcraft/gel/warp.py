@@ -906,3 +906,792 @@ def rgba_to_png(rgba, w, h):
                      "+set", "date:timestamp", "+set", "mime:type", "png:-"])
     finally:
         os.unlink(path)
+
+
+# ---------------------------------------------------------------- 目标行拉直（nonuniform lane rectification）
+#
+# spec `nonuniform-lane-rectification.md` §3：锚点按序号配对（L_j / R_j 的源 y 可以不同），
+# 第 k 片源四边形 (L_j, R_j, R_{j+1}, L_{j+1}) 映到目标矩形 [x_i0, x_i1] × [y_j, y_{j+1})
+# （y_j 是**物理**目标高度，不再是源归一化高度的线性函数）。四个角仍然由闭式 3×3 单应矩阵
+# 精确定位；片与片之间、道与道之间的共享边不靠「采样看起来接上了」来保证 —— 见下面的校正与定向
+# 证书：每片共享边改用同一条仿射弦（两端点 = 同一对共享端点），片内用连续边界修正把闭式单应
+# 矩阵平移到这条公共弦上（四角不动）。边上的点只由共享边端点决定，所以两条相邻片在同一条边上
+# 逐点**位相同**（不是「接近」）。
+
+_TARGET_EPS_CM = 1e-6       # 帽区触发阈值（cm），与 _CAP_EPS_CM 同口径
+_EDGE_SAME_CM = 1e-12       # 两片在同一条共享边上参数化「相同」的判定（cm）
+_CERT_MAX_DEPTH = 8         # 定向证书的二分深度上限（最深 2^8 × 2^8 个子块）
+_CERT_MAX_BOXES = 4096      # 定向证书 evaluate 的块数上限（超过即拒绝，不猜）
+
+
+def _dn(x):
+    """朝 −inf 挪一格（区间运算的下界外扩）。"""
+    return math.nextafter(x, -math.inf)
+
+
+def _up(x):
+    """朝 +inf 挪一格（区间运算的上界外扩）。"""
+    return math.nextafter(x, math.inf)
+
+
+class _Iv(object):
+    """闭区间 + 外扩舍入；只实现「检测目标定向」需要的四则运算。
+
+    每个运算结束都用 math.nextafter 朝 ±inf 各走一格，保证区间**一定**包住真值；分母区间含 0
+    时退回 (−inf, inf)，让上层当成「包不住」处理，而不是猜一个值。
+    """
+    __slots__ = ("lo", "hi")
+
+    def __init__(self, lo, hi):
+        self.lo = lo
+        self.hi = hi
+
+    def add(self, o):
+        return _Iv(_dn(self.lo + o.lo), _up(self.hi + o.hi))
+
+    def sub(self, o):
+        return _Iv(_dn(self.lo - o.hi), _up(self.hi - o.lo))
+
+    def mul(self, o):
+        p = (self.lo * o.lo, self.lo * o.hi, self.hi * o.lo, self.hi * o.hi)
+        return _Iv(_dn(min(p)), _up(max(p)))
+
+    def div(self, o):
+        if o.lo <= 0.0 <= o.hi:
+            return _Iv(-math.inf, math.inf)
+        p = (self.lo / o.lo, self.lo / o.hi, self.hi / o.lo, self.hi / o.hi)
+        return _Iv(_dn(min(p)), _up(max(p)))
+
+    def neg(self):
+        return _Iv(-self.hi, -self.lo)
+
+    def straddles_zero(self):
+        return self.lo <= 0.0 <= self.hi
+
+    def __repr__(self):
+        return "[%.17g, %.17g]" % (self.lo, self.hi)
+
+
+def _iv(x):
+    """float → 点区间（本身也是外扩一格的，防止 x 自己就是舍入结果）。"""
+    x = float(x)
+    if x != x:
+        return _Iv(-math.inf, math.inf)
+    return _Iv(_dn(x), _up(x))
+
+
+# ---------------------------------------------------------------- 边参数化与校正
+
+def _edge_rho(beta, s):
+    """边参数化 ρ(s)：w(s) = C·(1 + β·s) 下「沿边按弧长线性」的参数。
+
+    s·(1+β)/(1+β·s)：ρ(0) = 0、ρ(1) = 1（x/x 精确 1），两点共线时 β = 0 退化成 s。
+    """
+    if beta == 0.0:
+        return s
+    return s * (1.0 + beta) / (1.0 + beta * s)
+
+
+def _edge_rho_iv(beta, s):
+    one = _Iv(1.0, 1.0)
+    den = one.add(_iv(beta).mul(s))
+    return s.mul(one.add(_iv(beta))).div(den)
+
+
+def _edge_gap(beta_self, beta_common, s):
+    """Δ(s) = ρ_common(s) − ρ_self(s)：0 在边两端，s = 1/2 附近最大。"""
+    d = beta_common - beta_self
+    if d == 0.0:
+        return 0.0
+    return d * (s * (1.0 - s)) / ((1.0 + beta_self * s) * (1.0 + beta_common * s))
+
+
+def _edge_dgap(beta_self, beta_common, s):
+    """dΔ/ds（闭式）：ρ'(s) = (1+β)/(1+βs)²，Δ' = ρ'_c − ρ'_self。"""
+    d = beta_common - beta_self
+    if d == 0.0:
+        return 0.0
+    a, b = beta_self, beta_common
+    den = ((1.0 + a * s) * (1.0 + b * s)) ** 2
+    return d * ((1.0 - 2.0 * s) * (1.0 + a * s) * (1.0 + b * s)
+                - (s - s * s) * (a * (1.0 + b * s) + b * (1.0 + a * s))) / den
+
+
+def _edge_gap_iv(beta_self, beta_common, s):
+    """Δ(s) 的区间版（u、v 是区间 → 先算标量再包，θ 由 s 组成就够用）。"""
+    d = beta_common - beta_self
+    if d == 0.0:
+        return _Iv(0.0, 0.0)
+    one = _Iv(1.0, 1.0)
+    num = s.mul(one.sub(s))
+    den = one.add(_iv(beta_self).mul(s)).mul(one.add(_iv(beta_common).mul(s)))
+    return _iv(d).mul(num).div(den)
+
+
+def _edge_dgap_iv(beta_self, beta_common, s):
+    """dΔ/ds 的区间版。"""
+    d = beta_common - beta_self
+    if d == 0.0:
+        return _Iv(0.0, 0.0)
+    a, b = beta_self, beta_common
+    one = _Iv(1.0, 1.0)
+    sa = one.add(_iv(a).mul(s))
+    sb = one.add(_iv(b).mul(s))
+    num = one.sub(_iv(2.0).mul(s)).mul(sa).mul(sb) \
+        .sub(s.sub(s.mul(s)).mul(_iv(a).mul(sb).add(_iv(b).mul(sa))))
+    den = sa.mul(sb)
+    return _iv(d).mul(num).div(den.mul(den))
+
+
+def _edge_gap_bound_cm(beta_a, beta_b, length):
+    """sup_{s∈[0,1]} |Δ(s)| 的**解析上界**（用于判定两条边参数化是否已相同）。"""
+    d = abs(beta_a - beta_b)
+    if d == 0.0:
+        return 0.0
+    if beta_a * beta_b >= 0.0:
+        gmin = min(1.0, (1.0 + beta_a) * (1.0 + beta_b))
+    else:
+        gmin = 1.0
+    if gmin <= 0.0:
+        return math.inf
+    return d / (4.0 * gmin) * length
+
+
+class _Edge(object):
+    """一条**共享边**的公共参数化：两端点 a / b 由相邻两片共用，ρ 用同一条 β_c。
+
+    单片自己那条单应矩阵的边参数化 β_self 记在引用它的片里（同一个 key 的两片 β 可能不同）；
+    β_c 相同 → 两边已经逐点同参（无需校正，live False）；否则公共边 = 仿射弦（β_c = 0），
+    两片各自用 Δ = ρ_c − ρ_self 把闭式单应矩阵搬到这条弦上（live True）。
+    """
+    __slots__ = ("key", "a", "b", "d", "beta_c", "live", "label")
+
+    def __init__(self, key, a, b, beta_c, label):
+        self.key = key
+        self.a = a
+        self.b = b
+        self.d = (b[0] - a[0], b[1] - a[1])
+        self.beta_c = beta_c
+        self.live = False
+        self.label = label
+
+
+def _edge_length(edge):
+    return math.hypot(edge.d[0], edge.d[1])
+
+
+def _edge_point(edge, s):
+    """公共边上的点（目标 u/v → 源 cm）。s = 0 / 1 时**精确**返回两端点。"""
+    if s == 0.0:
+        return edge.a
+    if s == 1.0:
+        return edge.b
+    r = _edge_rho(edge.beta_c, s)
+    return (edge.a[0] + r * edge.d[0], edge.a[1] + r * edge.d[1])
+
+
+def _cell_point(cell, u, v):
+    """校正后的反采样映射：目标单位正方形 (u, v) → 源 (x_cm, y_cm)。
+
+    四角直接返回共享端点（位相同）；在边上返回该边公共参数化的点（也是位相同）；内部 =
+    闭式单应矩阵 + 四条边的连续修正。修正项在边端点处系数为 0，四角固定不动。
+    """
+    eb, et, el, er = cell["edges"]
+    if u == 0.0:
+        if v == 0.0:
+            return eb[0].a
+        if v == 1.0:
+            return et[0].a
+    elif u == 1.0:
+        if v == 0.0:
+            return eb[0].b
+        if v == 1.0:
+            return et[0].b
+    if v == 0.0:
+        return _edge_point(eb[0], u)
+    if v == 1.0:
+        return _edge_point(et[0], u)
+    if u == 0.0:
+        return _edge_point(el[0], v)
+    if u == 1.0:
+        return _edge_point(er[0], v)
+    h00, h01, h02, h10, h11, h12, h20, h21 = cell["h"]
+    wq = h20 * u + h21 * v + 1.0
+    sx = (h00 * u + h01 * v + h02) / wq
+    sy = (h10 * u + h11 * v + h12) / wq
+    for idx, edge, beta_self in cell["live"]:
+        if idx == 0:
+            wgt, s = 1.0 - v, u
+        elif idx == 1:
+            wgt, s = v, u
+        elif idx == 2:
+            wgt, s = 1.0 - u, v
+        else:
+            wgt, s = u, v
+        g = _edge_gap(beta_self, edge.beta_c, s)
+        dx, dy = edge.d
+        sx += wgt * g * dx
+        sy += wgt * g * dy
+    return (sx, sy)
+
+
+def _cell_jacobian(cell, u, v):
+    """(∂x/∂u, ∂x/∂v, ∂y/∂u, ∂y/∂v)：校正映射的解析雅可比（cm / 目标单位正方形）。
+
+    修正项 (1−v)·Δ(u)·d 的导数：u 方向 (1−v)·Δ'(u)·d、v 方向 −Δ(u)·d（上边同理，权重 v）；
+    竖直边按 (1−u)·Δ(v)·d / u·Δ(v)·d 展开 —— 权重跟着它依赖的那个坐标走。
+    """
+    h00, h01, h02, h10, h11, h12, h20, h21 = cell["h"]
+    wq = h20 * u + h21 * v + 1.0
+    nx = h00 * u + h01 * v + h02
+    ny = h10 * u + h11 * v + h12
+    w2 = wq * wq
+    xu = (h00 * wq - nx * h20) / w2
+    xv = (h01 * wq - nx * h21) / w2
+    yu = (h10 * wq - ny * h20) / w2
+    yv = (h11 * wq - ny * h21) / w2
+    eb, et, el, er = cell["edges"]
+    e, b_self = eb                        # 下边：s = u，权重 1 − v
+    if e.live:
+        g = _edge_gap(b_self, e.beta_c, u)
+        gp = _edge_dgap(b_self, e.beta_c, u)
+        xu += (1.0 - v) * gp * e.d[0]
+        yu += (1.0 - v) * gp * e.d[1]
+        xv -= g * e.d[0]
+        yv -= g * e.d[1]
+    e, b_self = et                        # 上边：s = u，权重 v
+    if e.live:
+        g = _edge_gap(b_self, e.beta_c, u)
+        gp = _edge_dgap(b_self, e.beta_c, u)
+        xu += v * gp * e.d[0]
+        yu += v * gp * e.d[1]
+        xv += g * e.d[0]
+        yv += g * e.d[1]
+    e, b_self = el                        # 左边：s = v，权重 1 − u
+    if e.live:
+        g = _edge_gap(b_self, e.beta_c, v)
+        gp = _edge_dgap(b_self, e.beta_c, v)
+        xu -= g * e.d[0]
+        yu -= g * e.d[1]
+        xv += (1.0 - u) * gp * e.d[0]
+        yv += (1.0 - u) * gp * e.d[1]
+    e, b_self = er                        # 右边：s = v，权重 u
+    if e.live:
+        g = _edge_gap(b_self, e.beta_c, v)
+        gp = _edge_dgap(b_self, e.beta_c, v)
+        xu += g * e.d[0]
+        yu += g * e.d[1]
+        xv += u * gp * e.d[0]
+        yv += u * gp * e.d[1]
+    return (xu, xv, yu, yv)
+
+
+def _cell_det(cell, u, v):
+    """局部雅可比行列式（cm² / 目标单位正方形）：正 = 定向保持。"""
+    xu, xv, yu, yv = _cell_jacobian(cell, u, v)
+    return xu * yv - xv * yu
+
+
+def plan_det(cell, u, v):
+    """对外别名：校正映射在 (u, v) 的雅可比行列式。"""
+    return _cell_det(cell, float(u), float(v))
+
+
+def plan_point(cell, u, v):
+    """对外别名：校正映射 (u, v) → 源 (x_cm, y_cm)。"""
+    return _cell_point(cell, float(u), float(v))
+
+
+def plan_edge_point(edge_slot, s):
+    """对外别名：共享边上参数 s ∈ [0, 1] 的点（相邻两片拿到的点逐位相同）。"""
+    return _edge_point(edge_slot[0], float(s))
+
+
+# ---------------------------------------------------------------- 区间版（定向证书）
+
+def _cell_jacobian_iv(cell, ub, vb):
+    one = _Iv(1.0, 1.0)
+    h = cell["h"]
+    h20, h21 = _iv(h[6]), _iv(h[7])
+    wq = h20.mul(ub).add(h21.mul(vb)).add(one)
+    nx = _iv(h[0]).mul(ub).add(_iv(h[1]).mul(vb)).add(_iv(h[2]))
+    ny = _iv(h[3]).mul(ub).add(_iv(h[4]).mul(vb)).add(_iv(h[5]))
+    w2 = wq.mul(wq)
+    xu = _iv(h[0]).mul(wq).sub(nx.mul(h20)).div(w2)
+    xv = _iv(h[1]).mul(wq).sub(nx.mul(h21)).div(w2)
+    yu = _iv(h[3]).mul(wq).sub(ny.mul(h20)).div(w2)
+    yv = _iv(h[4]).mul(wq).sub(ny.mul(h21)).div(w2)
+    eb, et, el, er = cell["edges"]
+    e, b_self = eb
+    if e.live:
+        g = _edge_gap_iv(b_self, e.beta_c, ub)
+        gp = _edge_dgap_iv(b_self, e.beta_c, ub)
+        w = one.sub(vb)
+        xu = xu.add(w.mul(gp).mul(_iv(e.d[0])))
+        yu = yu.add(w.mul(gp).mul(_iv(e.d[1])))
+        xv = xv.sub(g.mul(_iv(e.d[0])))
+        yv = yv.sub(g.mul(_iv(e.d[1])))
+    e, b_self = et
+    if e.live:
+        g = _edge_gap_iv(b_self, e.beta_c, ub)
+        gp = _edge_dgap_iv(b_self, e.beta_c, ub)
+        xu = xu.add(vb.mul(gp).mul(_iv(e.d[0])))
+        yu = yu.add(vb.mul(gp).mul(_iv(e.d[1])))
+        xv = xv.add(g.mul(_iv(e.d[0])))
+        yv = yv.add(g.mul(_iv(e.d[1])))
+    e, b_self = el
+    if e.live:
+        g = _edge_gap_iv(b_self, e.beta_c, vb)
+        gp = _edge_dgap_iv(b_self, e.beta_c, vb)
+        w = one.sub(ub)
+        xu = xu.sub(g.mul(_iv(e.d[0])))
+        yu = yu.sub(g.mul(_iv(e.d[1])))
+        xv = xv.add(w.mul(gp).mul(_iv(e.d[0])))
+        yv = yv.add(w.mul(gp).mul(_iv(e.d[1])))
+    e, b_self = er
+    if e.live:
+        g = _edge_gap_iv(b_self, e.beta_c, vb)
+        gp = _edge_dgap_iv(b_self, e.beta_c, vb)
+        xu = xu.add(g.mul(_iv(e.d[0])))
+        yu = yu.add(g.mul(_iv(e.d[1])))
+        xv = xv.add(ub.mul(gp).mul(_iv(e.d[0])))
+        yv = yv.add(ub.mul(gp).mul(_iv(e.d[1])))
+    return (xu, xv, yu, yv)
+
+
+def _cell_det_iv(cell, ub, vb):
+    xu, xv, yu, yv = _cell_jacobian_iv(cell, ub, vb)
+    return xu.mul(yv).sub(xv.mul(yu))
+
+
+def _homography_det_bound(cell):
+    """纯单应（无活校正边）的 det 下界：det(H)/w³，w 在四角取最大（w 是 (u, v) 的仿射正函数）。"""
+    h = cell["h"]
+    det = _det3(h)
+    ws = (1.0, 1.0 + h[6], 1.0 + h[7], 1.0 + h[6] + h[7])
+    wmax = max(ws)
+    if det <= 0.0 or wmax <= 0.0:
+        return -math.inf
+    return det / (wmax * wmax * wmax)
+
+
+def _certify_cell(cell, max_depth=_CERT_MAX_DEPTH, max_boxes=_CERT_MAX_BOXES, min_depth=0):
+    """一片的**定向证书**：自适应区间细分证明 det(∂S/∂(u,v)) 在整片上 > 0。
+
+    返回 dict(ok, status, det_min, boxes, depth, label)。status：
+      * "ok" / "ok_homography"：整片保定向，det_min 是拿到的下界；
+      * "fold"：某个子块 det 上界 ≤ 0（该块整体反向，必然折叠）；
+      * "unknown"：细分到 max_depth 仍有子块区间跨 0（无法证明，按 spec 拒绝）；
+      * "budget"：块数超过 max_boxes。
+    """
+    label = cell["label"]
+    live = [e for e, _b in cell["edges"] if e.live]
+    if not live:
+        d = _homography_det_bound(cell)
+        if d <= 0.0:
+            return {"ok": False, "status": "fold", "det_min": d, "boxes": 0,
+                    "depth": 0, "label": label}
+        return {"ok": True, "status": "ok_homography", "det_min": d, "boxes": 0,
+                "depth": 0, "label": label}
+    stack = [(0.0, 0.0, 1.0, 1.0, 0)]
+    boxes = 0
+    best = math.inf
+    deepest = 0
+    while stack:
+        u0, v0, u1, v1, depth = stack.pop()
+        boxes += 1
+        if boxes > max_boxes:
+            return {"ok": False, "status": "budget", "det_min": best, "boxes": boxes,
+                    "depth": deepest, "label": label}
+        det = _cell_det_iv(cell, _Iv(u0, u1), _Iv(v0, v1))
+        if det.lo > 0.0 and depth >= min_depth:
+            if det.lo < best:
+                best = det.lo
+            if depth > deepest:
+                deepest = depth
+            continue
+        if det.hi <= 0.0:
+            return {"ok": False, "status": "fold", "det_min": det.hi, "boxes": boxes,
+                    "depth": max(depth, deepest), "label": label}
+        if depth >= max_depth:
+            return {"ok": False, "status": "unknown", "det_min": det.lo, "boxes": boxes,
+                    "depth": depth, "label": label}
+        um = 0.5 * (u0 + u1)
+        vm = 0.5 * (v0 + v1)
+        d1 = depth + 1
+        stack.append((u0, v0, um, vm, d1))
+        stack.append((um, v0, u1, vm, d1))
+        stack.append((u0, vm, um, v1, d1))
+        stack.append((um, vm, u1, v1, d1))
+    # det_min 是**保守下界**：区间算术在可分性差的片（薄帽区、跨片的活校正边）上会比真实最小值
+    # 小 3–5 倍。要更紧的诊断值，用 min_depth=4 之类再跑一次（块数按 4^depth 涨）。
+    return {"ok": True, "status": "ok", "det_min": best, "boxes": boxes,
+            "depth": deepest, "label": label}
+
+
+def _live_edge_names(cell):
+    names = []
+    for e, _b in cell["edges"]:
+        if e.live:
+            names.append(e.label)
+    return names
+
+
+def plan_certify(plan, max_depth=_CERT_MAX_DEPTH, max_boxes=_CERT_MAX_BOXES,
+                 min_depth=0, raise_on_error=False):
+    """整张拉直计划的定向证书（spec §3 共享边条款）：逐片证明校正后的反采样映射保定向。
+
+    raise_on_error=True 时第一个失败片直接抛 RuntimeError，消息点名该片与它的活共享边。
+    """
+    report = []
+    ok = True
+    det_min = math.inf
+    boxes = 0
+    for cell in plan["cells"]:
+        r = _certify_cell(cell, max_depth=max_depth, max_boxes=max_boxes,
+                          min_depth=min_depth)
+        boxes += r["boxes"]
+        report.append(r)
+        if not r["ok"]:
+            ok = False
+            if raise_on_error:
+                hint = {"fold": "反采样映射在该片上折叠（det 处处 ≤ 0）",
+                        "unknown": "细分到第 %d 层仍有子块 det 区间跨 0，无法证明保定向" % max_depth,
+                        "budget": "定向证书的评估块数超过 %d" % max_boxes}[r["status"]]
+                raise RuntimeError(
+                    "%s 的目标定向无法保证：%s；共享边 %s。目标行拉直要求反采样映射在整片"
+                    "（含共享边）上保持正定向（spec §3），请检查该片的源锚点 / 目标行高度。"
+                    % (cell["label"], hint, "、".join(_live_edge_names(cell)) or "无"))
+        else:
+            if r["det_min"] < det_min:
+                det_min = r["det_min"]
+    return {"ok": ok, "cells": report, "det_min": det_min if ok else -math.inf,
+            "boxes": boxes}
+
+
+def _plan_rows_in(y0, y1, ppc):
+    """目标区间 [y0, y1) 占的输出行号区间 [r0, r1)：行中心 (r + 0.5)/ppc ∈ [y0, y1)。"""
+    r0 = int(math.ceil(y0 * ppc - 0.5))
+    r1 = int(math.ceil(y1 * ppc - 0.5))
+    return r0, r1
+
+
+def _lane_columns(intervals, out_w):
+    """道的目标 x 区间 → 像素列边界（末位钉在 out_w，每道至少 1 px）。"""
+    px = [0]
+    for _x0, x1 in intervals[:-1]:
+        px.append(int(round(x1 * out_w / intervals[-1][1])))
+    px.append(out_w)
+    for i in range(1, len(px) - 1):
+        if px[i] <= px[i - 1]:
+            px[i] = px[i - 1] + 1
+    if px[-2] >= out_w:
+        raise RuntimeError("输出宽度 %d px 装不下 %d 条泳道（每条至少要 1 px）：请提高 out_px_per_cm"
+                           % (out_w, len(intervals)))
+    return px
+
+
+def _bind_edge(reg, key, a, b, beta_self, label, cell_label):
+    """把一片的一条边登记到共享边表：端点必须逐位相同；两边参数化不同就改用公共仿射弦。"""
+    e = reg.get(key)
+    if e is None:
+        e = _Edge(key, a, b, beta_self, label)
+        reg[key] = e
+        return e
+    if (abs(e.a[0] - a[0]) > _EDGE_SAME_CM or abs(e.a[1] - a[1]) > _EDGE_SAME_CM
+            or abs(e.b[0] - b[0]) > _EDGE_SAME_CM or abs(e.b[1] - b[1]) > _EDGE_SAME_CM):
+        raise RuntimeError("%s 与 %s 共用同一条目标边，但端点不一致：%r…%r / %r…%r"
+                           % (cell_label, e.label, e.a, e.b, a, b))
+    if not e.live:
+        gap = _edge_gap_bound_cm(e.beta_c, beta_self, _edge_length(e))
+        if gap > _EDGE_SAME_CM:
+            e.beta_c = 0.0             # 公共边 = 仿射弦，两片各自做边界修正
+            e.live = True
+    return e
+
+
+def _make_cell(lane_idx, kind, slice_no, y0, y1, quad, label, reg, key_v0, key_v1,
+               seg, edge_labels):
+    """一片（帽区或 body 第 k 片）→ cell dict；四条边登记进共享边表（同一条边只有一份）。"""
+    h = _quad_matrix(quad, label)
+    q00, q10, q11, q01 = quad
+    h20, h21 = h[6], h[7]
+    l_v0, l_v1, l_u0, l_u1 = edge_labels
+    e_v0 = _bind_edge(reg, ("h", lane_idx, key_v0), q00, q10, h20 / 1.0, l_v0, label)
+    e_v1 = _bind_edge(reg, ("h", lane_idx, key_v1), q01, q11, h20 / (1.0 + h21), l_v1, label)
+    e_u0 = _bind_edge(reg, ("v", lane_idx, seg), q00, q01, h21 / 1.0, l_u0, label)
+    e_u1 = _bind_edge(reg, ("v", lane_idx + 1, seg), q10, q11,
+                      h21 / (1.0 + h20), l_u1, label)
+    edges = ((e_v0, h20 / 1.0), (e_v1, h20 / (1.0 + h21)),
+             (e_u0, h21 / 1.0), (e_u1, h21 / (1.0 + h20)))
+    return {"lane": lane_idx + 1, "kind": kind, "slice": slice_no,
+            "y0": y0, "y1": y1, "quad": quad, "h": h, "label": label,
+            "edges": edges}
+
+
+def _refresh_live(cells):
+    """把每片的活校正边缓存成 (边序号, 边, 本片参数 β) —— 逐像素循环里不再现搭元组。
+
+    一条共享边要等**两侧**的片都绑好才知道要不要活校正（参数化不一致才活），所以这个缓存
+    必须在所有片建完之后统一刷一次；之后改 edge.live 的话也要再调它。
+    """
+    for cell in cells:
+        cell["live"] = tuple((i, e, b) for i, (e, b) in enumerate(cell["edges"]) if e.live)
+    return cells
+
+
+def target_rows_plan(separators, target_y_cm, out_px_per_cm=None,
+                     out_height_px=None, out_width_px=None, gel_width_cm=None,
+                     certify=True):
+    """目标行拉直计划（spec §3）：n 条泳道 + n+1 条共享分隔线 + K 个物理目标高度。
+
+    返回 dict：
+      * y_top / y_bot / h_out_cm：目标行首 / 末（cm），h_out_cm = y_bot；
+      * x_intervals / w_out_cm：按道累加的 [x0, x1)（cm），W_i 取道顶边宽度；
+      * out_w_px / out_h_px：实际输出栅格；nominal_ppc 是**标称** px/cm（mapping_version 用它
+        推 out_h，见 lane_mapping._out_height）；ppc_x = out_w_px / w_out_cm、ppc_y = out_h_px /
+        y_bot 是实际栅格比例（两者因取整而略不同 —— 渲染与面积因子都必须用实际值）；
+      * lanes[i]：{x0, x1, px0, px1, cells, y1s}（px0 含、px1 不含；cells 按目标 y 连续排好）；
+      * cells：所有片（含帽区），逐片带 h / 四条边 / 定向证书所需的全部信息；
+      * edges：共享边表 {key: _Edge}。
+
+    certify=True（默认）时逐片跑定向证书（见 plan_certify），任何一片折叠或证不出来都抛
+    RuntimeError 并点名该片与共享边 —— 不猜、不 clamp、不部分提交。
+    """
+    if not isinstance(separators, (list, tuple)) or len(separators) < 2:
+        raise RuntimeError("separators 至少要有 2 条分隔线（1 条泳道），收到 %r"
+                           % (separators,))
+    seps = []
+    k_anchors = None
+    for i, sep in enumerate(separators):
+        xs, ys = _check_points(sep, "第 %d 条分隔线" % (i + 1))
+        if k_anchors is None:
+            k_anchors = len(xs)
+        elif len(xs) != k_anchors:
+            raise RuntimeError("第 %d 条分隔线有 %d 个锚点，第 1 条有 %d 个：目标行拉直要求"
+                               "所有分隔线锚点数一致（按序号配对）"
+                               % (i + 1, len(xs), k_anchors))
+        seps.append((xs, ys))
+    if k_anchors < 2:
+        raise RuntimeError("分隔线至少要有 2 个锚点（收到 %d）" % k_anchors)
+    rows = []
+    for i, v in enumerate(target_y_cm):
+        try:
+            v = float(v)
+        except (TypeError, ValueError):
+            raise RuntimeError("target_y_cm[%d] 不是数字：%r" % (i, target_y_cm[i]))
+        if v != v or v in (math.inf, -math.inf):
+            raise RuntimeError("target_y_cm[%d] 不是有限值：%r" % (i, target_y_cm[i]))
+        rows.append(v)
+    if len(rows) != k_anchors:
+        raise RuntimeError("target_y_cm 有 %d 个高度，分隔线有 %d 个锚点：必须一一对应"
+                           % (len(rows), k_anchors))
+    if rows[0] < 0.0:
+        raise RuntimeError("第一个目标高度必须 ≥ 0（收到 %.6f cm）：目标图从 y = 0 开始" % rows[0])
+    for j in range(1, len(rows)):
+        if rows[j] <= rows[j - 1]:
+            raise RuntimeError("目标高度必须严格递增：第 %d 个 %.6f ≥ 第 %d 个 %.6f"
+                               % (j + 1, rows[j], j, rows[j - 1]))
+    y_top, y_bot = rows[0], rows[-1]
+    if y_bot <= 0.0:
+        raise RuntimeError("最后一个目标高度必须 > 0（收到 %.6f cm）" % y_bot)
+    intervals = []
+    x_acc = 0.0
+    for i in range(len(seps) - 1):
+        wid = abs(seps[i + 1][0][0] - seps[i][0][0])
+        if wid <= 0.0:
+            raise RuntimeError("第 %d 道的顶边宽度 %.6f cm ≤ 0：相邻两条分隔线在首个锚点重合"
+                               % (i + 1, wid))
+        intervals.append((x_acc, x_acc + wid))
+        x_acc += wid
+    w_out = x_acc
+    if out_px_per_cm is None:
+        if out_height_px is None or out_width_px is None:
+            raise RuntimeError("out_px_per_cm 省略时必须同时给 out_height_px 与 out_width_px")
+        nominal = float(out_height_px) / y_bot
+    else:
+        nominal = float(out_px_per_cm)
+        if nominal != nominal or nominal <= 0.0 or nominal == math.inf:
+            raise RuntimeError("out_px_per_cm 必须 > 0（收到 %r）" % (out_px_per_cm,))
+    out_h = max(1, int(round(y_bot * nominal))) if out_height_px is None else int(out_height_px)
+    out_w = max(1, int(round(w_out * nominal))) if out_width_px is None else int(out_width_px)
+    if out_h <= 0 or out_w <= 0:
+        raise RuntimeError("输出栅格尺寸必须为正：%d × %d px" % (out_w, out_h))
+    if nominal <= 0.0:
+        raise RuntimeError("由输出高度反推的标称分辨率 %.9g px/cm ≤ 0" % nominal)
+    ppc_y = out_h / y_bot
+    ppc_x = out_w / w_out
+    for j in range(1, k_anchors):
+        r0, r1 = _plan_rows_in(rows[j - 1], rows[j], ppc_y)
+        if r1 <= r0:
+            raise RuntimeError("第 %d 片目标区间 [%.6f, %.6f) 在 %d px 输出（%.6f px/cm）里"
+                               "没有完整分配一行：请调整目标高度或提高输出分辨率"
+                               % (j, rows[j - 1], rows[j], out_h, ppc_y))
+    cap = y_top > _TARGET_EPS_CM
+    if cap:
+        r0, r1 = _plan_rows_in(0.0, y_top, ppc_y)
+        if r1 <= r0:
+            raise RuntimeError("帽区目标区间 [0, %.6f) 在 %d px 输出（%.6f px/cm）里没有"
+                               "完整分配一行" % (y_top, out_h, ppc_y))
+    cols = _lane_columns(intervals, out_w)
+    reg = {}
+    lanes = []
+    cells = []
+    for i in range(len(seps) - 1):
+        lxs, lys = seps[i]
+        rxs, rys = seps[i + 1]
+        lane_cells = []
+        if cap:
+            lx = _top_extrapolation(lxs, lys, gel_width_cm)
+            rx = _top_extrapolation(rxs, rys, gel_width_cm)
+            quad = ((lx, 0.0), (rx, 0.0), (rxs[0], rys[0]), (lxs[0], lys[0]))
+            label = "第 %d 道帽区（y ∈ [0, %.6f)）" % (i + 1, y_top)
+            cell = _make_cell(i, "cap", 0, 0.0, y_top, quad, label, reg,
+                              -1, 0, 0,
+                              ("第 %d 道目标图上边" % (i + 1),
+                               "第 %d 道第 1 行锚点横边" % (i + 1),
+                               "分隔线 %d 帽区段" % (i + 1),
+                               "分隔线 %d 帽区段" % (i + 2)))
+            lane_cells.append(cell)
+        for k in range(1, k_anchors):
+            quad = ((lxs[k - 1], lys[k - 1]), (rxs[k - 1], rys[k - 1]),
+                    (rxs[k], rys[k]), (lxs[k], lys[k]))
+            label = "第 %d 道第 %d 片（y ∈ [%.6f, %.6f)）" % (i + 1, k, rows[k - 1], rows[k])
+            cell = _make_cell(i, "body", k, rows[k - 1], rows[k], quad, label, reg,
+                              k - 1, k, k,
+                              ("第 %d 道第 %d 行锚点横边" % (i + 1, k),
+                               "第 %d 道第 %d 行锚点横边" % (i + 1, k + 1),
+                               "分隔线 %d 第 %d 段" % (i + 1, k),
+                               "分隔线 %d 第 %d 段" % (i + 2, k)))
+            lane_cells.append(cell)
+        lanes.append({"x0": intervals[i][0], "x1": intervals[i][1],
+                      "px0": cols[i], "px1": cols[i + 1],
+                      "cells": lane_cells,
+                      "y1s": [c["y1"] for c in lane_cells]})
+        cells.extend(lane_cells)
+    _refresh_live(cells)                       # 共享边的 liveness 要等两侧都绑完才知道
+    plan = {"y_top": y_top, "y_bot": y_bot, "h_out_cm": y_bot,
+            "x_intervals": intervals, "w_out_cm": w_out,
+            "out_w_px": out_w, "out_h_px": out_h,
+            "nominal_ppc": nominal, "ppc_x": ppc_x, "ppc_y": ppc_y,
+            "anchor_count": k_anchors, "target_y_cm": rows,
+            "cap": cap, "lanes": lanes, "cells": cells, "edges": reg}
+    if certify:
+        plan_certify(plan, raise_on_error=True)
+    return plan
+
+
+def _cell_at(lane, y_cm):
+    """目标行 y_cm 落在该道的哪一片（片按 y 连续排好；最后一格兜住底行）。"""
+    cells = lane["cells"]
+    for cell in cells:
+        if y_cm < cell["y1"]:
+            return cell
+    return cells[-1]
+
+
+def _uv_in(cell, lane, x_px, y_cm, ppc_x, ppc_y):
+    """像素列 + 目标行 → 该片的 (u, v)；u 用实际栅格比例（ppc_x），与渲染逐位一致。"""
+    u = ((x_px + 0.5) / ppc_x - lane["x0"]) / (lane["x1"] - lane["x0"])
+    y0, y1 = cell["y0"], cell["y1"]
+    v = (y_cm - y0) / (y1 - y0)
+    if v < 0.0:
+        v = 0.0
+    elif v > 1.0:
+        v = 1.0
+    return u, v
+
+
+def plan_rows(plan):
+    """分析窗 (iy0, out_h)：从第一个行中心 ≥ y_top 的输出行到底行（与 profiles 口径一致）。"""
+    out_h = plan["out_h_px"]
+    ppc_y = plan["ppc_y"]
+    iy0 = int(math.ceil(plan["y_top"] * ppc_y - 0.5))
+    if iy0 < 0:
+        iy0 = 0
+    if iy0 > out_h - 1:
+        iy0 = out_h - 1
+    return iy0, out_h
+
+
+def plan_meta(plan):
+    """(y_top, y_bot, x_intervals, w_out_cm, h_out_cm, ppc_x, ppc_y, out_w_px, out_h_px)。"""
+    return (plan["y_top"], plan["y_bot"], list(plan["x_intervals"]), plan["w_out_cm"],
+            plan["h_out_cm"], plan["ppc_x"], plan["ppc_y"], plan["out_w_px"], plan["out_h_px"])
+
+
+def rectify_plan_rgb(rgb, w, h, src_px_per_cm, plan):
+    """按目标行拉直计划把整张胶拉直成 RGBA（spec §3/§3.2：渲染与面积因子共用同一张实际映射）。
+
+    每个输出像素 (ix, iy)：y_cm = (iy + 0.5)/ppc_y，u = ((ix + 0.5)/ppc_x − x_i0)/W_i，
+    再取该道该片的 v；源点 = 校正后的反采样映射（plan_point），换算成源像素后**先 clamp
+    再双线性采样**，alpha 恒为 255。ppc_x / ppc_y 是**实际**栅格比例（不是标称值）：
+    输出宽高由计划给出时，两者可以相差不到 1 px，必须各用各的。
+    """
+    w, h = int(w), int(h)
+    ppc = float(src_px_per_cm)
+    if w <= 0 or h <= 0:
+        raise RuntimeError("源图尺寸必须为正：w=%r h=%r" % (w, h))
+    if ppc <= 0.0:
+        raise RuntimeError("src_px_per_cm 必须 > 0（收到 %r）" % (src_px_per_cm,))
+    if len(rgb) < w * h * 3:
+        raise RuntimeError("RGB 缓冲区长度 %d < w*h*3 = %d（需要 P6 PPM 的裸数据）"
+                           % (len(rgb), w * h * 3))
+    out_w, out_h = plan["out_w_px"], plan["out_h_px"]
+    ppc_x, ppc_y = plan["ppc_x"], plan["ppc_y"]
+    rgba = bytearray(out_w * out_h * 4)
+    lanes = plan["lanes"]
+    for iy in range(out_h):
+        y_cm = (iy + 0.5) / ppc_y
+        row = iy * out_w * 4
+        for lane in lanes:
+            cell = _cell_at(lane, y_cm)
+            y0, y1 = cell["y0"], cell["y1"]
+            v = (y_cm - y0) / (y1 - y0)
+            if v < 0.0:
+                v = 0.0
+            elif v > 1.0:
+                v = 1.0
+            dw = lane["x1"] - lane["x0"]
+            o = row + lane["px0"] * 4
+            for ix in range(lane["px0"], lane["px1"]):
+                u = ((ix + 0.5) / ppc_x - lane["x0"]) / dw
+                sx, sy = _cell_point(cell, u, v)
+                r, g, b = _bilinear_rgb_clamped(rgb, w, h, sx * ppc - 0.5, sy * ppc - 0.5)
+                rgba[o] = r
+                rgba[o + 1] = g
+                rgba[o + 2] = b
+                rgba[o + 3] = 255
+                o += 4
+    return out_w, out_h, bytes(rgba)
+
+
+def plan_area_factors(plan, lane_no):
+    """第 lane_no 道逐输出行（y_top 起的分析窗）的面积补偿因子列表（spec §3.2）。
+
+    J(y) = mean_cols[ det(∂S/∂(u,v)) ] / (W_i·Δy_片)：分子是同一片、同一像素中心、同一张
+    实际映射的解析雅可比行列式；分母是目标条带的物理面积。纯单应片退化为 |det H|/(W·Δy·w³)。
+    """
+    n = int(lane_no)
+    if n < 1 or n > len(plan["lanes"]):
+        raise RuntimeError("lane_no 越界：%d（共 %d 条泳道）" % (n, len(plan["lanes"])))
+    lane = plan["lanes"][n - 1]
+    iy0, out_h = plan_rows(plan)
+    ppc_x, ppc_y = plan["ppc_x"], plan["ppc_y"]
+    dw = lane["x1"] - lane["x0"]
+    ncols = lane["px1"] - lane["px0"]
+    out = []
+    for iy in range(iy0, out_h):
+        y_cm = (iy + 0.5) / ppc_y
+        cell = _cell_at(lane, y_cm)
+        v = (y_cm - cell["y0"]) / (cell["y1"] - cell["y0"])
+        if v < 0.0:
+            v = 0.0
+        elif v > 1.0:
+            v = 1.0
+        acc = 0.0
+        for ix in range(lane["px0"], lane["px1"]):
+            u = ((ix + 0.5) / ppc_x - lane["x0"]) / dw
+            acc += _cell_det(cell, u, v)
+        out.append(acc / (ncols * dw * (cell["y1"] - cell["y0"])))
+    return out

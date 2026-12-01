@@ -22,6 +22,7 @@ from epcraft.figure import figure
 from epcraft.vc import file as vc_file
 from epcraft.figure import workbench
 from epcraft.figure import workbench_io
+from epcraft.gel import lane_mapping
 
 
 TOP_CM, BOTTOM_CM = 0.15, 3.3
@@ -451,6 +452,51 @@ def test_import_file_is_valid_json_only():
         _expect(lambda: workbench_io._load_json(os.path.join(td, "missing.json")), "找不到")
 
 
+def _k3(x, k=3):
+    """一条竖直分隔线的 K 个源锚点（目标行映射模式）。"""
+    return [(x, TOP_CM + (BOTTOM_CM - TOP_CM) * j / (k - 1)) for j in range(k)]
+
+
+def test_import_keeps_target_rows_mode_and_validates_quads():
+    """导入保持接收工程的目标行模式与 K；锚点数、切片宽、四边形有效性都按精确坐标现算。"""
+    lanes = [_lane(_k3(0.1 + 1.2 * i), _k3(0.1 + 1.2 * (i + 1))) for i in range(3)]
+    mapping = {"mode": lane_mapping.MODE, "anchor_count": 3, "target_y_cm": [0.3, 1.8, 3.3]}
+    _doc, document, model = _build(lanes=lanes, meta_extra={"lane_mapping": mapping})
+    data = _export(document, model)
+    clean = workbench_io.validate_export(data, model)                # 数量 / 形状都对：通过
+    assert all(len(ln["left_points"]) == 3 and len(ln["right_points"]) == 3
+               for ln in clean["lanes"])
+    merged = dict(model["meta"], **clean.get("demo", {}))
+    assert lane_mapping.mapping_of(merged)["anchor_count"] == 3      # 导入不导出、也不改 K
+
+    # 少一个锚点：点名泳道与分隔线编号（泳道 1 的右边界就是分隔线 2）
+    bad = copy.deepcopy(clean)
+    bad["lanes"][0]["right_points"] = bad["lanes"][0]["right_points"][:2]
+    _expect(lambda: workbench_io.validate_export(bad, model), "分隔线 2")
+    _expect(lambda: workbench_io.validate_export(bad, model), "正好 3 个")
+
+    # 中间锚点贴到另一边：切片源宽不成立（只查上下边宽的旧规则放得过）
+    bad = copy.deepcopy(clean)
+    bad["lanes"][0]["left_points"][1][0] = bad["lanes"][0]["right_points"][1][0] - 0.005
+    _expect(lambda: workbench_io.validate_export(bad, model), "源宽只有")
+    _expect(lambda: workbench_io.validate_export(bad, model), "目标行映射模式不接受")
+
+    # 折返（中间锚点越过对边）：四边形校验拒绝，而不是只数锚点
+    bad = copy.deepcopy(clean)
+    bad["lanes"][0]["left_points"][1][0] = bad["lanes"][0]["right_points"][1][0] + 0.2
+    _expect(lambda: workbench_io.validate_export(bad, model), "不凸或自交")
+
+    # 合法导入：落盘后仍是 K 个锚点、精确坐标（导出 → 导入 → 读回逐点一致）
+    document2, meta2, _ops = _import(document, model, clean)
+    assert lane_mapping.mapping_of(meta2)["target_y_cm"] == mapping["target_y_cm"]
+    model2, _notes = workbench.from_document(document2)
+    for old, new in zip(lanes, model2["lanes"]):
+        for side in ("left_points", "right_points"):
+            for a, b in zip(old[side], new[side]):
+                assert abs(a[0] - b[0]) < 1e-9 and abs(a[1] - b[1]) < 1e-9, (a, b)
+        assert len(new["left_points"]) == 3 and len(new["right_points"]) == 3
+
+
 # ---------------------------------------------------------------- 入口
 
 TESTS = (test_export_shape, test_validate_rules, test_unmodified_roundtrip_is_noop,
@@ -462,7 +508,7 @@ TESTS = (test_export_shape, test_validate_rules, test_unmodified_roundtrip_is_no
          test_import_rejects_version_1,
          test_geometry_and_names_roundtrip, test_lane_count_change_rebases_names,
          test_low_confidence_flag_propagation, test_legacy_without_peak_auto_refuses_sample_edits,
-         test_import_file_is_valid_json_only)
+         test_import_file_is_valid_json_only, test_import_keeps_target_rows_mode_and_validates_quads)
 
 
 def run():
