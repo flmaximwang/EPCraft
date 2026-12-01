@@ -195,7 +195,7 @@ init-canvas → img-to-crop → crop → crop-to-workbench → lane-position →
     "trimmed": false
   }
   ```
-  (`left_cm` / `right_cm` remain aliases for `left_points[0][0]` / `right_points[0][0]`; straight 2-point trapezoids keep `left_bottom_cm` / `right_bottom_cm` for compatibility with `clip_quad`.)
+  (`left_cm` / `right_cm` remain the top-edge x of the two sides, i.e. `left_points[0][0]` / `right_points[0][0]`; the trapezoid keys `left_bottom_cm` / `right_bottom_cm` are gone — a lane's bottom x is `left_points[-1][0]` / `right_points[-1][0]`, and `profiles.analyze` derives the `clip_quad` corners from the point lists.)
 - Top-level `window` is removed from the Workbench model and `workbench_io` JSON schema.
 
 ### 6.2 Report v2 (`fig.mw.json`)

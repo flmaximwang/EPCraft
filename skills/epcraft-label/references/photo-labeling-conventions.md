@@ -110,10 +110,9 @@ Crop 的比例：pt / 原图像素 `s = width_cm·PT / 框宽px`，所以框画�
 | 图层 | 画板 | 锁 / 打印 | 对象 | 用户可改 |
 |---|---|---|---|---|
 | `gel` | 全部 | 锁定、打印 | Workbench：一张图 `gel`；Figure：每个保留段一个剪切组 `gel seg k` | 否 |
-| `analysis` | Workbench | 锁定、不打印 | 泳道号 `tag n`（灰） | 否（每次 sync 重建） |
+| `analysis` | Workbench | 锁定、不打印 | 泳道号 `tag n`（灰）+ 每道顶 / 底起止边 `edge n.1` / `edge n.2`（浅蓝：把该道两条分隔线的首锚点、末锚点各自连起来，曲边道就跟着斜） | 否（每次 sync 重建） |
 | `sample bands` | Workbench | 不锁、不打印 | 样品带的短刻度 `peak n.k`（绿，k = 道内自上而下的序号）；中点落在哪道就是哪道，名字不参与判断，用户画的线叫什么都可以 | **拖、加、删**（= 该道的 override，见 spec §7.5） |
-| `window` | Workbench | 不锁、不打印 | 两条横线 `top`、`bottom`（橙），伸出胶边 0.15 cm 方便抓 | **拖** |
-| `lanes` | Workbench | 不锁、不打印 | 竖线 `lane`（青），全窗高；是**分隔线**：相邻泳道共用一条，n 道 = n+1 条 | **拖、加、删** |
+| `lanes` | Workbench | 不锁、不打印 | 开放折线 `lane`（青，**无 `live`**）；是**分隔线**：相邻泳道共用一条，n 道 = n+1 条，任意锚点数（两点 = 直边，三点以上 = 曲边） | **拖、加锚点、加、删** |
 | `trimmed` | Workbench | 不锁、不打印 | trim 标记：胶顶上方横跨泳道的灰色短线 `trim`，中点落在哪道就拿掉哪道 | **画、删** |
 | `marker bands` | Workbench | 不锁、不打印 | 横线 `band <MW>`（品红），伸出 marker 泳道 0.15 cm | **拖、删、改名** |
 | `labels` | Figure | 不锁、打印 | `label lane n`、`label band <MW>`（并带：`label band 21/20`）、用户自加的任意文字 | **文字与样式**；位置归 agent |
@@ -160,16 +159,17 @@ marker 标签表、**上一次的泳道中心**（给标签匹配用）、上一
 
 `sync` 读活文档（`document.json`，不需要先存盘），按**图层**绑定，不靠对象名（用户新画的线没名字也算）：
 
-- `lanes` 层的竖线按**胶顶那一行的 x** 排序，**相邻两条之间就是一条泳道**（相邻泳道共用中间那条线），从左到右编号 1…n；
-  要劈开一条泳道就在中间加一条线，要合并两条就删掉中间那条。线画斜了泳道就是**梯形**：两条分隔线各自
-  沿自己的方向延伸到胶顶 / 胶底，泳道 = 四边形（`left_top_cm` / `left_bottom_cm` / `right_top_cm` /
-  `right_bottom_cm`，`left_cm` / `right_cm` 仍是胶顶那行的值）；剖面每行按那一行的 L(y)..R(y) 积分，
-  Figure 按四边形裁，标签落位用胶顶那行的中心。两条分隔线在胶面内相交 → 报错点名是哪一对，什么都不改。
+- `lanes` 层的折线按**首锚点的 x** 排序，**相邻两条之间就是一条泳道**（相邻泳道共用中间那条线），从左到右编号 1…n；
+  要劈开一条泳道就在中间加一条线，要合并两条就删掉中间那条。分隔线是**纯锚点折线**：两点就是直边，
+  用钢笔 / 加锚点工具往线上加点就折弯，锚点的 y 必须自上而下严格递增。一条泳道的**起止边就是它两侧
+  折线的首锚点与末锚点**（`analysis` 层的 `edge n.1` / `edge n.2` 把这两对点连起来给你看），所以上下边
+  可以斜、两侧锚点数也可以不一样；两条边之间的区域就是这条泳道，剖面每行按那一行的 L(y)..R(y) 积分。
+  两条分隔线在胶面内相交 → 报错点名是哪一对，什么都不改。
 - `trimmed` 层里每条线的中点 x 落在哪条泳道里，那条泳道就不进 Figure；同一道放几条都算一次。删掉标记 = 恢复。
-- `window` 层恰好两条横线 → 上 = `top`、下 = `bottom`。超出胶面只提示、按胶面裁。
 - `marker bands` 层的横线名字必须是 `band <MW>`（数字可带小数）。
 - marker 泳道 = **[L, R] 包含全部 band 线中点**的那一条（不存序号，增删泳道后照样找得到）。
-- 线不必横平竖直：竖线两端都保留（斜线 = 梯形泳道的一条边，不再压成中点），横线取两端 y 的中点。
+- 线不必横平竖直：折线的**每一个锚点都保留**，不再压成两点。旧文档如果还留着 `window` 层（两条橙色横线），
+  第一次 sync / `workbench import` 会删掉那两条线、把图层改名 `window（旧，已废弃）` 并隐藏；不要再往它上面画东西。
 - 位置换算靠 Workbench 那张 `gel` 图的 `xf`；它被非等比缩放过 / 找不到 → 只能重新 render（`gel` 层本来是锁的）。
 
 读不通时**什么都不改**，一次列出全部要改的地方（`Workbench 有 N 处要改（什么都没动）`）：
@@ -180,11 +180,10 @@ marker 标签表、**上一次的泳道中心**（给标签匹配用）、上一
 | `lanes` 图层里有横线 —— 泳道分隔线应是竖线 | 横线画错层了 |
 | `trimmed` 图层里有竖线 | 按旧习惯把泳道线挪进了 `trimmed`；挪回 `lanes`，改在 `trimmed` 里画一条短横线落在那条泳道里 |
 | `trimmed` 图层里的线中点不在任何泳道里 | trim 标记落在最外两条分隔线之外（或正好压在分隔线上）；拖进要拿掉的那条泳道 |
-| 泳道 i 的胶顶 / 胶底边几乎重合 | 梯形泳道有一端被两条分隔线夹成零宽（线画斜了）；拉开那一端 |
+| 泳道 i 的胶顶 / 胶底边几乎重合 | 两条分隔线在那一端几乎并到一起（夹成零宽）；拉开那一端 |
 | 泳道 i 的两条边线在胶面内相交 / 第 i 与第 j 条分隔线在胶面内相交 | 两条分隔线交叉了（泳道交错）；拖直或删掉多出来的那条 |
 | 泳道 i 与泳道 j 的胶顶 / 胶底边界不连续 | 相邻两道共用的那条线在某一端被拖开了；让两道的端点对齐 |
 | 泳道 i 的两条边线几乎重合 / 整个在胶面外 | 两条分隔线叠在一起（多复制了一条）；删掉多的那条 |
-| window 应当恰好有两条横线 / top 与 bottom 几乎重合（<0.05 cm）/ top 在 bottom 下面 | 积分窗被删了一条、多了一条或拖反了 |
 | 一条线名叫 'xxx' —— 改名为「band <分子量>」 | band 线名不是 `band 35` 这种格式（含复制出来的无名线） |
 | marker bands 图层里有竖线 | 竖线画错层 |
 | 条带线的中点不在任何泳道里 | band 线被拖到了最外两条分隔线之外 |
@@ -305,12 +304,13 @@ marker 标签表、**上一次的泳道中心**（给标签匹配用）、上一
 
 **Figure**：
 
-- **保留段**：没 trim 的泳道里，连续的成一段；**每段用泳道自己的 `left_cm..right_cm`**（梯形泳道用胶底那对
-  `left_bottom_cm..right_bottom_cm`），泳道外的胶（第 1 道左边、第 n 道右边，以及任何一道自己的边界之外）**被丢弃**。
+- **保留段**：没 trim 的泳道里，连续的成一段，泳道外的胶（第 1 道左边、第 n 道右边，以及任何一道自己的边界之外）**被丢弃**。
   相邻且都保留的两段**对接**（无白缝、无拼缝线）；被 trim 的泳道隔开的段边界仍留 `SPLICE_GAP_CM = 0.15 cm` 的白缝
   （拼缝披露；没有额外的线），拼缝规则本身不变。输出宽度 = 各保留段宽度之和 + （段数 − 1）× 0.15 cm。
-  梯形泳道相接的段是一个**四边形**（上 / 下边各按胶顶 / 胶底那行的边界裁，不是矩形），梯形程度为 0 时与矩形版逐像素一致。
-  不拉伸、不上下位移、不调色。
+- **直边段**（两侧都只有两个锚点、且上下边水平）用矩形 / 四边形剪切组裁，与旧版逐像素一致；**曲边或斜边段**
+  （任一侧 ≥ 3 个锚点，或上下边不水平）先按 `P(u,t) = (1-u)P_L(t) + u P_R(t)` 重采样成矩形条（`gel seg k` 是一张
+  普通图片），拼进段里 —— 边界被拉直、斜着的带也被一起扶正。详见 spec `curved-lane-rectification.md`。
+  不拉伸、不上下位移、不调色（重采样只做几何，不做灰度变换）。
 - **泳道名**：`label lane n` 用**原泳道号**（留下的第 8 道还是 `label lane 8`），Arial 8 pt；
   **按墨迹框摆**：框的底边在胶顶上方 4 pt、框的中线对准泳道中心。角度 0° 时就是「水平居中、基线离胶顶 4 pt」；
   角度 90° 时框宽 = 大写字高，字从胶顶上方 4 pt 起往上竖排。
@@ -328,8 +328,9 @@ marker 标签表、**上一次的泳道中心**（给标签匹配用）、上一
 - `stack`：每道一行横向曲线，横轴 = 积分窗内的 y，上方标 MW 刻度；每行右侧注满幅灰度级。
 - `strips`：每道一条竖向曲线，纵轴与胶同比例（1 cm = 1 cm），按泳道顺序并排，左边一列 MW 刻度。
 - 曲线画 `ink`；满幅 = max(曲线最高点, 本胶最强样品道的 1/4, 10 × 该道噪声)（空道不会被放大成像有带）；marker 道按自己的最高点画。
-- 梯形泳道的曲线照旧：每一行按该行的 L(y)..R(y) 取平均灰（泳道说明与横轴不变）；只有 `fig.mw.json` 的
-  `lanes[]` 多带四个梯形端点、`notes` 里多一句「泳道 n 是梯形：胶顶 … → 胶底 …」。
+- 曲边 / 斜边泳道的曲线：每一行按该行的 L(y)..R(y) 取平均灰，并乘上该行的 Jacobian 面积因子
+  `area_factor`（`A_src / (W_out · dy)`），`fig.mw.json` 的该道多带 `warped: true` 与 `left_points` / `right_points`，
+  `notes` 里多一句「泳道 n 经过 2D 非刚性拉直重采样，峰面积已按逐行 Jacobian 面积因子补偿」。
   叫出的带有标记，marker 道带标定点。
 
 ## 9. 阶段命令（原来的一次性 sync）
@@ -379,7 +380,7 @@ epcraft workbench sample-band-detect fig.vectorcraft [--reset-peaks [N ...]] [--
 ⌘Z 一次全撤；随后用 `--entry=workbench-to-figure` 刷新标签、Profiles、`fig.png`、`fig.mw.json`。重检结果与现有线一致 → 0 个改动
 （只重写 `marker_confidence`）。
 
-**`workbench sample-band-detect`：样品刻度重叫。** `--reset-peaks` 清掉命名泳道的样品带 override（不给道号 = 全部），按纯自动重叫、重写 `peak_auto` / `peak_overrides`；它不动 `lanes`、`marker bands` 和 `window`，也不动 ladder。之后同样用 `--entry=workbench-to-figure` 刷新派生画板。
+**`workbench sample-band-detect`：样品刻度重叫。** `--reset-peaks` 清掉命名泳道的样品带 override（不给道号 = 全部），按纯自动重叫、重写 `peak_auto` / `peak_overrides`；它不动 `lanes` 和 `marker bands`，也不动 ladder。之后同样用 `--entry=workbench-to-figure` 刷新派生画板。
 
 ### 9b. 会变什么、永远不变什么
 
@@ -582,7 +583,7 @@ epcraft import fig.vectorcraft --canvas workbench --input workbench.json [--port
 | `epcraft workflow …` 整组、老扁平 `render` / `sync` / `edit`、`workbench export` / `import` | `epcraft canvas …` 的过渡、按画板分工的 `epcraft crop` / `epcraft workbench` 阶段命令，或 `epcraft pipeline --entry=<stage>`；画板数据用 `epcraft export` / `import --canvas …`（见 `docs/specs/canvas-pipeline.md` §9） |
 | `--svg` | `fig.vectorcraft` 本身是矢量文档；要 SVG 在 VectorCraft 里 File → Export |
 | `--no-editor` | 不再写 HTML 编辑器 |
-| `--debug` 覆盖图 | Workbench 画板（`lanes` / `window` / `marker bands` / `analysis` 图层） |
+| `--debug` 覆盖图 | Workbench 画板（`lanes` / `marker bands` / `analysis` 图层） |
 | `--record` JSON | Workbench 上的线 + `ep-meta`；数值在 `fig.mw.json` |
 | `--keep-lanes` | `--trim-lanes`（写要拿掉的），或在 `trimmed` 里给那条泳道画一条 trim 标记 |
 | `--marker-policy` | 固定行为：marker 泳道被 trim 时只标定、不画标签 |
@@ -631,23 +632,21 @@ epcraft import fig.vectorcraft --canvas workbench --input workbench.json [--port
 
 导出连控制口读**活文档**（没开就打开），未存盘的泳道名也会带上；所有几何量都是胶面 cm（原点 = 胶面左上角，与 §4/§5 同一口径）。导入先整份校验，再改活文档，全部操作落在**一个**撤销组里，然后存盘；它**不跑下游阶段**，消息会告诉你接下来该跑哪条 `epcraft canvas …` 或 `pipeline --entry=…`（通常是 `--entry=workbench-to-figure` 来刷新 Figure / Profiles / `fig.png` / `fig.mw.json`）。
 
-### 13a. JSON 格式（`version: 1`）
+### 13a. JSON 格式（`version: 2`）
 
 ```json
 {
   "schema": "ep-craft-workbench-lanes",
-  "version": 1,
+  "version": 2,
   "doc": "/tmp/fig.vectorcraft",
   "gel": {"width_cm": 5.0, "height_cm": 3.5},
-  "window": {"top_cm": 0.15, "bottom_cm": 3.395},
   "marker_lane": 1,
   "low_confidence": true,
   "lanes": [
-    {"left_cm": 0.1, "right_cm": 0.5, "trimmed": false, "name": "M"},
-    {"left_cm": 0.5, "right_cm": 0.9, "trimmed": false, "name": "WT",
-     "left_top_cm": 0.5, "left_bottom_cm": 0.5, "right_top_cm": 0.9, "right_bottom_cm": 0.95},
-    {"left_cm": 0.9, "right_cm": 1.4, "trimmed": false, "name": "S1",
-     "left_top_cm": 0.9, "left_bottom_cm": 0.95, "right_top_cm": 1.4, "right_bottom_cm": 1.5}
+    {"left_points": [[0.1, 0.15], [0.1, 3.35]],
+     "right_points": [[0.5, 0.15], [0.5, 3.35]], "trimmed": false, "name": "M"},
+    {"left_points": [[0.5, 0.15], [0.52, 1.5], [0.55, 3.35]],
+     "right_points": [[0.9, 0.15], [0.95, 3.35]], "trimmed": false, "name": "WT"}
   ],
   "bands": [
     {"mw": 100, "y_cm": 0.8},
@@ -660,13 +659,12 @@ epcraft import fig.vectorcraft --canvas workbench --input workbench.json [--port
 
 | 键 | 含义 |
 |---|---|
-| `schema` / `version` | 固定 `"ep-craft-workbench-lanes"` / `1`（只接受 v1，别的版本报错并点名 v1）。 |
+| `schema` / `version` | 固定 `"ep-craft-workbench-lanes"` / `2`（只接受 v2；v1 报错并点名 v2）。 |
 | `doc` | 导出时那份文档的绝对路径；只作信息，导入**忽略**它（允许从别的胶/别的目录导入）。 |
 | `gel.width_cm` / `gel.height_cm` | 胶面尺寸；导入时要与目标文档的胶面尺寸相差 ≤ 0.01 cm，否则报「export was taken from a different gel」。 |
-| `window.top_cm` / `bottom_cm` | 所有泳道共用的积分窗；`top < bottom`，都在 `[0, gel.height_cm]` 内。 |
 | `marker_lane` | 1 起，`1 … len(lanes)`。 |
-| `low_confidence` | 低置信标记（字段更名，语义不变）。导出带来源值；导入只在来源为 `true` 时把目标标为低置信，来源为 `false` **不会清掉**目标已有的标记——导入永远不「认证」标定。 |
-| `lanes[]` | 从左到右；相邻泳道共用边界（`lanes[i].left_cm == lanes[i-1].right_cm`，容差 1e-4）；`left/right_cm` 是**胶顶那行**的边界、每道宽 ≥ 0.02 cm；至少一条未 trim。`trimmed` 必填布尔；`name` 可省略（省略 = 保留目标文档该道现有的名字），`null` = 占位的 `?`，`""` = 空白道。**梯形泳道**另带 `left_top_cm` / `left_bottom_cm` / `right_top_cm` / `right_bottom_cm`（四个键要么全给、要么全不给；老文件没有 = 矩形），胶底边也各 ≥ 0.02 cm，相邻泳道的胶顶边、胶底边各自连续（容差 1e-4）。 |
+| `low_confidence` | 低置信标记。导出带来源值；导入只在来源为 `true` 时把目标标为低置信，来源为 `false` **不会清掉**目标已有的标记——导入永远不「认证」标定。 |
+| `lanes[]` | 从左到右；`left_points` / `right_points` 是这条泳道两侧分隔线的**全部锚点**（`[[x_cm, y_cm], …]`，y 严格递增、≥ 2 个点，两侧点数可以不同；锚点数一变，剖面的 L(y)..R(y) 就跟着变，曲边泳道就是这么表达的）。`trimmed` 必填布尔；`name` 可省略（省略 = 保留目标文档该道现有的名字），`null` = 占位的 `?`，`""` = 空白道。没有 `left_cm` / `right_cm`、没有梯形四个端点键。 |
 | `bands[]` | marker 带线，自上而下；`mw > 0`，`y_cm` 严格递增、`mw` 严格递减，不能有重复 y。`mw` 就是 `band <MW>` 线上的数字（§5）。**0 / 1 / 2 条也合法**：标定点少时样品 MW 估计不出（0/1 条）或按两点插值（2 条），照常往返（§10a）。 |
 | `sample_bands[]` | **可选**；导出只在文档有 `sample bands` 图层时出现。每条 `{lane, y_cm}`，`lane` 是 1 起的非 marker 泳道，重复的 y 会去重。省略 = 导入不动刻度；给了就按它重建刻度。 |
 
@@ -676,13 +674,12 @@ epcraft import fig.vectorcraft --canvas workbench --input workbench.json [--port
 
 校验在任何改动之前一次做完，任何一条不过就什么都不写（`RuntimeError` / `ValueError`，退出 2）：
 
-- 顶层必须是 JSON 对象；`schema` / `version` 精确匹配 v1；必须有 `schema`、`version`、`gel`、`window`、`lanes`、`bands`、`marker_lane`。未知键忽略。
+- 顶层必须是 JSON 对象；`schema` / `version` 精确匹配 v2；必须有 `schema`、`version`、`gel`、`lanes`、`bands`、`marker_lane`。未知键忽略。
 - 所有数字必须是有限的 JSON number（布尔、NaN、Infinity 都拒绝）。
-- `gel` 尺寸 > 0，且与目标文档相差 ≤ 0.01 cm；`window` 见上；`lanes` 非空、几何连续（胶顶边与胶底边各自连续）、至少一条保留；梯形端点四个键必须齐（否则报「要么四个都给…」）；任何两条分隔线在胶面内相交都拒绝（在产生任何 op 之前）；`marker_lane` 在范围内；`bands` 见上（0/1/2 条也接受）；`sample_bands` 的泳道在范围内且不是 marker 道。
+- `gel` 尺寸 > 0，且与目标文档相差 ≤ 0.01 cm；`lanes` 非空、每道两侧锚点都 ≥ 2 个且 y 严格递增、每道宽 ≥ 0.02 cm、相邻泳道共用同一条分隔线（逐锚点连续，容差 1e-4）、至少一条保留；任何两条分隔线在胶面内相交都拒绝（在产生任何 op 之前）；`marker_lane` 在范围内；`bands` 见上（0/1/2 条也接受）；`sample_bands` 的泳道在范围内且不是 marker 道。
 - 活文档本身必须读得通（`workbench.from_document`）；读不通就拒绝，绝不在坏文档上「半修」。
-- 有 `sample_bands` **且与文档现有刻度不同**、而文档没有 `peak_auto`（无法把它换算成 override、默认 sync 复现不了）→ 拒绝，什么都不改；刻度没变则允许通过。
 
-通过后：来源 `low_confidence: true` 时把目标也标成低置信；按导入的几何生成与 `plan_sync` 同一套 op；重写 `ep-meta.prev_centres_cm` / `lane_names`，使随后默认的 `sync` 不会把导入的泳道名改回去；把导入的 `sample_bands` 相对当前 `peak_auto` 换算成 `peak_overrides`，让默认 `sync` 复现这些刻度；然后按上面的撤销组落盘 / sync。导入一份未改过的导出是 0 个改动（`test_workbench_io` 覆盖）。
+通过后：来源 `low_confidence: true` 时把目标也标成低置信；按导入的几何生成与 `plan_sync` 同一套 op（分隔线写回纯锚点折线，锚点数原样保留；旧文档里 `live` 形状的竖线会被整条重建）；重写 `ep-meta.prev_centres_cm` / `lane_names`，使随后默认的 `sync` 不会把导入的泳道名改回去；把导入的 `sample_bands` 相对当前 `peak_auto` 换算成 `peak_overrides`，让默认 `sync` 复现这些刻度；然后按上面的撤销组落盘 / sync。导入一份未改过的导出是 0 个改动（`test_workbench_io` 覆盖）。
 
 ### 13c. 与其它文件的关系
 

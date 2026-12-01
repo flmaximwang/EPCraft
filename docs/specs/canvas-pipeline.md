@@ -129,7 +129,7 @@ Each row is the whole write set of that stage. Anything not listed is untouched,
 
 `figure.targets` currently derives segment edges from the **midpoints between neighbouring lane centres** (`gel/lanes.py: strips`, `x0 = 0.0` for the first lane, `x1 = gel_width_cm` for the last), which keeps the gel outside the lane grid. New rule:
 
-- A kept lane's source range is its own boundary pair: `left_cm .. right_cm`, and for a trapezoid lane the bottom pair `left_bottom_cm .. right_bottom_cm` (the existing `quad` code path already handles a top/bottom width difference).
+- A kept lane's source range is its own boundary pair: `left_cm .. right_cm` at the lane's top edge, and `left_points[-1][0] .. right_points[-1][0]` at its bottom edge (`left_bottom_cm` / `right_bottom_cm` were the trapezoid form of the same thing, and are gone with the anchor-polyline model — see `curved-lane-rectification.md`). A lane whose sides are not two-point straight lines is rectified first, so the segment sees a rectangle.
 - The outside-the-lanes gel is dropped: no first-lane left margin, no last-lane right margin.
 - Kept lanes that are adjacent in the original gel are butt-joined (no gap, no splice line). A run boundary caused by a trimmed lane keeps `SPLICE_GAP_CM` and its disclosure line.
 - The output width is therefore `Σ (right_cm − left_cm)` over kept runs plus `(runs − 1) × SPLICE_GAP_CM`.
