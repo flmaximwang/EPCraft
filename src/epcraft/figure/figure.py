@@ -111,6 +111,22 @@ def gel_plan(model, out_px_per_cm):
                                  gel_width_cm=model["gel"]["width_cm"])
 
 
+def gel_mapping_record(model, png, out_w, out_h):
+    """Version fields for a transformed raster built at the source's nominal density."""
+    mapping = lane_mapping.mapping_of(model["meta"])
+    if mapping is None:
+        return {}
+    gel = model["gel"]
+    width, _ = vc_file.png_size(png)
+    version = lane_mapping.mapping_version(
+        mapping, warp.separators_of(model["lanes"]), photo_sha1=vc_file.blob_key(png),
+        gel_width_cm=gel["width_cm"], gel_height_cm=gel["height_cm"],
+        out_w_px=out_w, out_h_px=out_h, out_px_per_cm=width / gel["width_cm"],
+    )
+    return {"mapping_version": version, "anchor_count": mapping["anchor_count"],
+            "target_y_cm": mapping["target_y_cm"]}
+
+
 def trans_frame(w_out_cm, h_out_cm, x0=0.0, y0=0.0):
     """03 - Transformation 画板矩形与 transformed gel 左上角（pt）。"""
     m = workbench.MARGIN_CM * PT
@@ -705,6 +721,7 @@ def build_document(model, report, png, title="fig", layout=None, crop=None):
         "out_size_cm": [round(w_out, 6), round(h_out, 6)],
         "warped_lanes": list(warped_lanes),
         "blob_key": t_key,
+        **gel_mapping_record(model, png, tw_px, th_px),
     }
     tg = targets(model, report, key, (w, h), wb, layout=layout, png=png, trans=trans, board_sizes=board_sizes)
     _meta_angles(model, tg)                              # ep-meta 与标签角度一起写（sync 幂等的前提）

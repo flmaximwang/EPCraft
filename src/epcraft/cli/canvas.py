@@ -106,6 +106,12 @@ def add_commands(sub, probe=None):
     pn.add_argument("--lane", type=int, dest="lane", metavar="N", help="marker 泳道号（marker-band-detect 用）")
     pn.add_argument("--reset-peaks", nargs="*", type=int, default=None, metavar="N",
                     help="sample-band-detect：清掉这些道的样品带 override（给空 = 全部）")
+    pn.add_argument("--anchor-count", type=int, default=None, metavar="K",
+                    help="crop-to-lanes：目标行映射的锚点数（≥2，默认 3）")
+    pn.add_argument("--rebuild-lane-anchors", action="store_true",
+                    help="crop-to-lanes：按 --anchor-count 重建分隔线锚点（改 K 或旧工程启用目标行时必须给）")
+    pn.add_argument("--target-heights-cm", default=None, metavar="Y1,…,YK",
+                    help="lanes-to-transform：本次的目标行高度（cm，K 个，如 1.8840,3.5300,5.1760）")
     pn.add_argument("--background", default="white", help="PNG 导出背景（默认 white）")
     _peak_margins(pn)
     _port(pn)
@@ -129,6 +135,10 @@ def add_commands(sub, probe=None):
     p.add_argument("--gel-size", help="胶体预设 JSON（ep-meta 里没记预设时给）")
     p.add_argument("--gel-cm", help="覆盖预设宽高，如 8.6x6.25")
     p.add_argument("--gel-lanes", type=int, default=None, help="照片只含 N 条泳道时给 N")
+    p.add_argument("--anchor-count", type=int, default=None, metavar="K",
+                   help="目标行映射的锚点数（≥2，默认 3）：每条分隔线沿源 y 等距重采样成 K 个锚点")
+    p.add_argument("--rebuild-lane-anchors", action="store_true",
+                   help="按 --anchor-count 重建锚点（改 K 或在旧工程上启用目标行映射时必须给）")
     p.add_argument("--markers", help="marker 配置或预设库 JSON（缺省用 ep-meta.marker_config）")
     p.add_argument("--preset", help="marker 预设编号或关键字")
     p.add_argument("--lanes", help="泳道名配置 JSON（缺省用 ep-meta.lane_names）")
@@ -137,8 +147,10 @@ def add_commands(sub, probe=None):
                    help="Profiles 版式（缺省用 ep-meta.profiles_layout，默认 stack）")
     p.add_argument("--label-angle", type=float, default=None, help="泳道名角度（度）")
     p.add_argument("--marker-label-angle", type=float, default=None, help="marker 标签角度（度）")
-    _doc_stage(cvs, "lanes-to-transform", "对 02 - Lanes 分段单应拉直并生成 03 - Transformation",
-               stages.cmd_lanes_to_transform, dpi=False)
+    p = _doc_stage(cvs, "lanes-to-transform", "对 02 - Lanes 分段单应拉直并生成 03 - Transformation",
+                   stages.cmd_lanes_to_transform, dpi=False)
+    p.add_argument("--target-heights-cm", default=None, metavar="Y1,…,YK",
+                   help="本次的目标行高度（cm，K 个，如 1.8840,3.5300,5.1760）；缺省用 ep-meta 里已提交的数组")
     _peak_margins(_doc_stage(cvs, "transform-to-profile", "从 03 - Transformation 重建 05 - Profiles",
                              stages.cmd_transform_to_profile))
     _peak_margins(_doc_stage(cvs, "transform-to-figure", "从 03 - Transformation 重建 04 - Figure（简单矩形剪切）",
@@ -167,6 +179,12 @@ def add_commands(sub, probe=None):
     p.add_argument("--gel-size", help="auto 模式重新种子时用的胶体预设（缺省用 ep-meta.preset）")
     _port(p)
     p.set_defaults(func=stages.cmd_lane_position)
+    p = lns.add_parser("targets-watch", help="在当前 Lanes 文档高亮同编号源锚点（临时 guide，不保存）")
+    p.add_argument("doc", help="fig.vectorcraft（必须是当前活动标签页）")
+    p.add_argument("--interval", type=float, default=0.35, help="轮询间隔秒（默认 0.35）")
+    p.add_argument("--once", action="store_true", help="只刷新一次并清理（测试用）")
+    _port(p)
+    p.set_defaults(func=stages.cmd_lanes_targets_watch)
     p = lns.add_parser("lane-label", help="同步泳道数字 / 名称 / trimmed 标记（不动分隔线）")
     p.add_argument("doc", help="fig.vectorcraft")
     p.add_argument("--lanes", help="泳道名配置 JSON")

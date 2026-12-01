@@ -13,6 +13,7 @@
     set_text  → text.setText {id, text}
     stroke    → paint.setStroke {ids, color:[r,g,b]}
     reshape   → path.setAnchors {id, subpaths}
+    anchors   → path.setAnchors {id, subpaths}（通用路径原语，保留 kind.guide）
     relink    → 胶面图换像素（Crop 画板改了裁切框）：临时 PNG → links.relink {ids, path, preserve:"transforms"}
                 → links.embed {ids}；永远在组里**最先**跑，临时文件在组结束后删
     backfill  → 旧文档补 Crop 画板：artboard.new、图层 photo / crop（layer.new）、file.place 预览 JPEG
@@ -46,11 +47,11 @@ from . import file as vc_file
 
 LABEL = "epcraft sync"
 OP_KINDS = ("relink", "artboard", "layer", "retire", "delete", "create", "move", "rename", "set_text", "stroke", "reshape",
-            "backfill")
+            "backfill", "anchors")
 CROP_RGB, CROP_W = (0.0, 0.75, 0.25), 0.75           # 裁切框：绿、0.75 pt、无填充（与 render 写的一致）
 
 
-def apply_ops_live(client, ops, document, label=LABEL):
+def apply_ops_live(client, ops, document, label=LABEL, *, during=None):
     """ops（figure.plan_sync 的结果）→ 活文档。document = 规划时读的 client.document_json()。
 
     返回 {op 种类: 条数}（没有的种类不列）；外加 "created_ids": [新对象 id…]。ops 为空 → 什么都不发。
@@ -63,6 +64,11 @@ def apply_ops_live(client, ops, document, label=LABEL):
     if not ops:
         return dict(summary, created_ids=[])
     ops = [op for op in ops if op["op"] == "relink"] + [op for op in ops if op["op"] != "relink"]
+    for op in ops:
+        if op["op"] == "anchors":
+            subs = op.get("subpaths") or []
+            if not subs or not any(sub.get("anchors") for sub in subs):
+                raise vc_control.VCError("anchors %r 的 subpaths 不能为空" % op.get("id"))
 
     layers = {l["name"]: l for l in document["layers"]}
     added = {op["name"] for op in ops if op["op"] == "layer"}
@@ -91,6 +97,8 @@ def apply_ops_live(client, ops, document, label=LABEL):
                     else:
                         _apply_one(client, op, layers, document, cur, created)
                 _place_check(client, layers, created)
+                if during is not None:
+                    during(client, ops)
             except BaseException:
                 with contextlib.suppress(vc_control.VCError):
                     _close_layers(client, opened)
@@ -118,7 +126,14 @@ def _apply_one(client, op, layers, document, cur, created):
     ex = client.execute
     if o == "artboard":
         x, y, w, h = op["rect"]
-        ex("artboard.setProps", {"index": op["index"], "x": x, "y": y, "width": w, "height": h,
+        index = op.get("index")
+        if index is None:
+            name = op.get("name")
+            index = next((i for i, ab in enumerate(document.get("artboards") or [])
+                          if ab.get("name") == name), None)
+            if index is None:
+                raise VCError("artboard 重排找不到画板 %r" % (name,))
+        ex("artboard.setProps", {"index": index, "x": x, "y": y, "width": w, "height": h,
                                  "moveArt": False})
     elif o == "retire":
         # 旧 window 层：删掉里面的横线，图层改名 + 隐藏（改名后 plan_sync 不再发这条 op）
@@ -141,6 +156,8 @@ def _apply_one(client, op, layers, document, cur, created):
     elif o == "reshape":
         ex("path.setAnchors", {"id": op["id"], "subpaths": [
             {"anchors": [{"x": p[0], "y": p[1]} for p in op["points"]], "closed": bool(op["closed"])}]})
+    elif o == "anchors":
+        ex("path.setAnchors", {"id": op["id"], "subpaths": op["subpaths"]})
     elif o == "create":
         lay = layers[op["layer"]]
         if cur[0] != lay["id"]:

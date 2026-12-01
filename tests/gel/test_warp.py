@@ -599,6 +599,96 @@ def _target_rows_tests():
     assert key_a == vc_file.blob_key(png_a)
     ok += 1
 
+    # 23) 剖面 / Jacobian 与分析栅格对齐（ep-7mo.4）：按**解码出来的**拉直图宽高重建计划，
+    #     ppc_x / ppc_y / 每道像素列 / 每片行区间与 Figure 出图逐项相同；analyze 只建一次计划，
+    #     目标行模式下三道全部 warped，面积因子就是 plan_area_factors；marker 直采同一剖面；
+    #     检峰边距吃光窗口时报告补原因（且样品道没有带）。
+    from epcraft.gel import marker_redetect as mred
+    amodel = _tr_model(seps, TARGETS3, mapping={"mode": "target_rows", "anchor_count": 3,
+                                                "target_y_cm": TARGETS3})
+    amodel.update({"marker_lane": 1,
+                   "bands": [{"y_cm": 0.40, "mw": 250.0}, {"y_cm": 4.60, "mw": 20.0}]})
+    gray_a = bytearray([220]) * (W * H)
+    for py in range(H):
+        if abs((py + 0.5) / PPC - 2.45) <= 0.06:            # 源胶面上的横带
+            gray_a[py * W:(py + 1) * W] = bytes([40]) * W
+    for k in range(3):                                       # 每道中心一条竖线，列采样错位就会看出来
+        cx = 1.5 + k
+        for px in range(W):
+            if abs((px + 0.5) / PPC - cx) <= 0.03:
+                for py in range(H):
+                    gray_a[py * W + px] = 50
+    rgba_a = bytearray(W * H * 4)
+    for i, v in enumerate(gray_a):
+        rgba_a[4 * i:4 * i + 4] = bytes((v, v, v, 255))
+    src_png = warp.rgba_to_png(bytes(rgba_a), W, H)
+    t_png, (tw, th), _tk = fig.rectify_gel(src_png, amodel)
+    gp = fig.gel_plan(amodel, PPC)
+    assert (tw, th) == (gp["out_w_px"], gp["out_h_px"])
+    tp = prof.transformed_plan(amodel, tw, th)               # 解码宽高重建，不是按标称反推
+    for key in ("out_w_px", "out_h_px", "ppc_x", "ppc_y", "y_top", "y_bot",
+                "h_out_cm", "w_out_cm", "x_intervals"):
+        assert tp[key] == gp[key], (key, tp[key], gp[key])
+    for la, lb in zip(tp["lanes"], gp["lanes"]):
+        assert (la["x0"], la["x1"], la["px0"], la["px1"]) == (lb["x0"], lb["x1"], lb["px0"], lb["px1"])
+        assert [(c["y0"], c["y1"], c["h"]) for c in la["cells"]] == \
+               [(c["y0"], c["y1"], c["h"]) for c in lb["cells"]]
+    #     analyze：全部道 warped（K=2/3 都一样），面积因子逐行 == 计划自己算的
+    rep = prof.analyze(amodel, src_png, ["M", "1", "2"], transformed_png=t_png)
+    assert len(rep["lanes"]) == 3
+    iy0, out_h = warp.plan_rows(tp)
+    for ld in rep["lanes"]:
+        assert ld["warped"] is True, ld["lane"]
+        assert (ld["top_cm"], ld["bottom_cm"]) == (TARGETS3[0], TARGETS3[-1])
+        hs = ld["profile"]["y_cm"]
+        assert len(hs) == out_h - iy0, (ld["lane"], len(hs), out_h - iy0)
+        assert abs(hs[0] - (iy0 + 0.5) / tp["ppc_y"]) < 5e-5
+        assert abs(hs[-1] - (out_h - 0.5) / tp["ppc_y"]) < 5e-5
+        want_af = [round(v, 6) for v in warp.plan_area_factors(tp, ld["lane"])]
+        assert ld["profile"]["area_factor"] == want_af, ld["lane"]
+    #     采样列 / 行中心就是计划里的 [px0, px1) 与 (iy + 0.5)/ppc_y
+    wt_a, ht_a, gt_a = prof.gel_gray(t_png)
+    for lane_no in (1, 2, 3):
+        li = tp["lanes"][lane_no - 1]
+        ys_a, gs_a, ppc_y_a, yt_a, yb_a, ncols_a = prof.transformed_lane_profile(t_png, amodel, lane_no)
+        assert (yt_a, yb_a, ppc_y_a) == (tp["y_top"], tp["y_bot"], tp["ppc_y"])
+        assert ncols_a == li["px1"] - li["px0"]
+        step = 1 if lane_no == 2 else 7                     # 第 2 道逐行验，其余抽样
+        for j in range(0, len(ys_a), step):
+            assert abs(ys_a[j] - (iy0 + j + 0.5) / tp["ppc_y"]) < 1e-12
+            row = (iy0 + j) * wt_a
+            want = sum(gt_a[row + x] for x in range(li["px0"], li["px1"])) / float(ncols_a)
+            assert abs(gs_a[j] - want) < 1e-12, (lane_no, j)
+    #     marker 直采也走同一张计划（不需要 analyze 传 plan）
+    ys_m, gs_m, (mw_, mh_, mppc), _note = mred.profile(amodel, src_png, 1, transformed_png=t_png)
+    ys_p, gs_p, ppc_p, _t, _b, _nc = prof.transformed_lane_profile(t_png, amodel, 1)
+    assert (mw_, mh_) == (tw, th) and mppc == tp["ppc_y"]
+    assert ys_m == ys_p and gs_m == gs_p
+    #     边距（20 + 20 cm）吃光 5.09 cm 的窗口：样品道不叫峰，并写明原因
+    rep2 = prof.analyze(amodel, src_png, ["M", "1", "2"], transformed_png=t_png,
+                        top_margin_cm=20.0, bottom_margin_cm=20.0)
+    for ld in rep2["lanes"]:
+        if ld["marker"]:
+            continue
+        assert ld["bands"] == [], (ld["lane"], ld["bands"])
+        assert any(("泳道 %d" % ld["lane"]) in n and "吃光" in n for n in rep2["notes"]), rep2["notes"]
+    #     K=2 也只有帽区 + 一个 body 片：同样整道 warped、面积因子按计划
+    k2_targets = [0.30, 4.60]
+    amodel2 = _tr_model(_tr_seps(2), k2_targets,
+                        mapping={"mode": "target_rows", "anchor_count": 2,
+                                 "target_y_cm": k2_targets})
+    amodel2.update({"marker_lane": 1,
+                    "bands": [{"y_cm": 0.40, "mw": 250.0}, {"y_cm": 4.60, "mw": 20.0}]})
+    t2_png, (tw2, th2), _tk2 = fig.rectify_gel(src_png, amodel2)
+    tp2 = prof.transformed_plan(amodel2, tw2, th2)
+    assert tp2["anchor_count"] == 2 and len(tp2["lanes"][0]["cells"]) == 2
+    rep3 = prof.analyze(amodel2, src_png, ["M", "1", "2"], transformed_png=t2_png)
+    for ld in rep3["lanes"]:
+        assert ld["warped"] is True, ld["lane"]
+        assert ld["profile"]["area_factor"] == \
+               [round(v, 6) for v in warp.plan_area_factors(tp2, ld["lane"])], ld["lane"]
+    ok += 1
+
     return ok
 
 

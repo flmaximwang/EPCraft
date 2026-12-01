@@ -28,13 +28,14 @@ from ..workflow.export import cmd_export, cmd_import
 from ..workflow.pipeline import cmd_pipeline
 from ..workflow.transitions import cmd_transform_to_figure, cmd_transform_to_profile
 from ..workflow.workbench import (cmd_crop_to_lanes, cmd_lane_label, cmd_lane_position,
-                                  cmd_lanes_to_transform, cmd_marker_band_detect,
-                                  cmd_sample_band_detect)
+                                  cmd_lanes_targets_watch, cmd_lanes_to_transform,
+                                  cmd_marker_band_detect, cmd_sample_band_detect)
 
 
 __all__ = (
     "cmd_init_canvas", "cmd_img_to_crop", "cmd_crop_to_lanes", "cmd_lanes_to_transform",
     "cmd_transform_to_profile", "cmd_transform_to_figure", "cmd_crop_detect",
-    "cmd_lane_position", "cmd_lane_label", "cmd_marker_band_detect", "cmd_sample_band_detect",
+    "cmd_lane_position", "cmd_lane_label", "cmd_lanes_targets_watch",
+    "cmd_marker_band_detect", "cmd_sample_band_detect",
     "cmd_export", "cmd_import", "cmd_pipeline",
 )

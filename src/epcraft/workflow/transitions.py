@@ -24,6 +24,7 @@ from ..vc import sync as sync_exec
 from ..vc import control as vc_control
 from . import config as wconfig
 from . import document as wdoc
+from . import versions
 
 
 _CANON_BOARDS = ("Crop", "Lanes", "Transformation", "Figure", "Profiles")
@@ -60,29 +61,57 @@ def _stub_report(model):
             "calibration": {"points": [], "marker_lane": model["marker_lane"]}}
 
 
+def _stale_marker_note(state, meta, path):
+    """marker band 线的映射版本过期 → 一句警告（报告照出，但不拿旧 y 做 MW 标定）。"""
+    if state is None or versions.marker_ok(meta, state["version"]):
+        return None
+    return ("marker band 线不是在当前映射上检的（%s ≠ %s）：本次不拿它们做 MW 标定，"
+            "报告里 marker 道为空、样品带 mw_kda 为 null；重跑 "
+            "`epcraft transform marker-band-detect %s` 可恢复"
+            % (versions.short(meta.get("marker_mapping_version")), state["version"], path))
+
+
 def _common(port, path, args=None):
-    """读活文档并在 03 - Transformation 上做剖面分析 → (client, document, model, report, layout, png)。
+    """读活文档并在 03 - Transformation 上做剖面分析
+    → (client, document, model, report, layout, png, state)。
 
     检峰边距走 `config.peak_margins`：pipeline 显式传的 --top/--bottom-margin 优先，其次
     ep-meta.peak_margins，最后默认值 —— 让 transform-to-profile 与导出报告口径一致。
+
+    `state` 是拉直结果与当前映射的版本核对（`workflow/versions.py`）；旧工程 → None，
+    下面的行为与从前完全一样。marker 版本过期时不拦（spec §4 允许先看现状），只去掉标定。
     """
     client, document, blobs, model, png, layout = _load(port, path)
     if vc_file.transformed_gel_node(document) is None:
         raise RuntimeError("03 - Transformation 缺 transformed gel —— 先跑 `epcraft canvas lanes-to-transform %s`" % path)
+    state = versions.require_transform(document, model, blobs, path)
     _tgel, t_png = wdoc.transformed_gel_png(document, blobs)
     meta = model["meta"]
+    calibrated = state is None or versions.marker_ok(meta, state["version"])
+    note = _stale_marker_note(state, meta, path)
+    if note:
+        print("[!] %s" % note)
+    overrides = meta.get("peak_overrides")
+    if state is not None and overrides and not versions.sample_ok(meta, state["version"]):
+        # 手工刻度记的是旧拉直图的 y：不参与这次分析（记录与图上对象都保留，重检后还能复核），
+        # 样品带的自动检峰照常跑。
+        overrides = None
+        print("[!] 样品带手工刻度是在旧映射上标的（%s ≠ %s）：本次不参与分析（刻度保留可见）；"
+              "重跑 `epcraft transform sample-band-detect %s`，或加 --reset-peaks 清空"
+              % (versions.short(meta.get("sample_mapping_version")), state["version"], path))
     top_cm, bottom_cm = wconfig.peak_margins(args, meta)
     raw = {}
     report = gel_session.mark_low_confidence(
-        model, profiles.analyze(model, png, [None] * len(model["lanes"]),
-                                overrides=meta.get("peak_overrides"), raw=raw,
+        model, profiles.analyze(versions.calibration_model(model, calibrated),
+                                png, [None] * len(model["lanes"]),
+                                overrides=overrides, raw=raw,
                                 transformed_png=t_png,
                                 top_margin_cm=top_cm, bottom_margin_cm=bottom_cm))
     meta.update(gel_session.meta_state(model, raw))
     names = meta.get("lane_names") or []
     report = dict(report, lanes=[dict(ln, label=names[ln["lane"] - 1] if ln["lane"] - 1 < len(names) else None)
                                  for ln in report["lanes"]])
-    return client, document, model, report, layout, png
+    return client, document, model, report, layout, png, state
 
 
 # ---------------------------------------------------------------- 计划
@@ -206,9 +235,17 @@ def _apply(client, document, ops, path, label, title):
 
 def _run_figure(path, port, args):
     """Figure 阶段：从 03 - Transformation 重画 Figure 的胶段 / 标签，不跑剖面分析、不写报告。"""
-    client, document, _blobs, model, png, layout = _load(port, path)
+    client, document, blobs, model, png, layout = _load(port, path)
     if vc_file.transformed_gel_node(document) is None:
         raise RuntimeError("03 - Transformation 缺 transformed gel —— 先跑 `epcraft canvas lanes-to-transform %s`" % path)
+    state = versions.require_transform(document, model, blobs, path)
+    if state is not None and not versions.marker_ok(model["meta"], state["version"]):
+        # marker 的 y 是拉直图坐标：映射一换就指错行。这次不画 marker 标签（旧标签对象留在
+        # 画板上不动 —— 看得见但不冒充新结果），重检后重跑本阶段即可恢复。
+        model = versions.calibration_model(model, False)
+        print("[!] marker band 线不是在当前映射上检的（%s ≠ %s）：本次不画 marker 标签；"
+              "重跑 `epcraft transform marker-band-detect %s` 后再跑本阶段"
+              % (versions.short(model["meta"].get("marker_mapping_version")), state["version"], path))
     report = _stub_report(model)
     ops, _meta = _plan(document, model, report, layout, rebuild_stale_gel=True, png=png)
     ops = _stage_filter(ops, document, "figure")
@@ -216,6 +253,12 @@ def _run_figure(path, port, args):
         top_cm, bottom_cm = wconfig.peak_margins(args, model["meta"])
         patch = {"peak_margins": wconfig.peak_margins_record(top_cm, bottom_cm)}
         meta_op = wdoc.meta_op(document, patch)
+        if meta_op is not None:
+            ops.append(meta_op)
+    if state is not None:
+        # Figure 画板 = 这张拉直图 + 这组 marker 标签：整体绑一次来源，导出时据此拒绝旧画板。
+        meta_op = wdoc.meta_op(document, {"figure_state":
+                                          versions.board_stamp(model, state, "figure")})
         if meta_op is not None:
             ops.append(meta_op)
     _apply(client, document, ops, path, "epcraft figure", "Figure")
@@ -227,11 +270,18 @@ def _run_figure(path, port, args):
 
 
 def _run(path, port, stage, title, args=None):
-    client, document, model, report, layout, png = _common(port, path, args)
+    client, document, model, report, layout, png, state = _common(port, path, args)
     report_path = os.path.splitext(path)[0] + ".mw.json"
     wdoc.check_outputs([report_path], [path, model["meta"].get("photo")])
     ops, _meta = _plan(document, model, report, layout, rebuild_stale_gel=False, png=png)
     ops = _stage_filter(ops, document, stage)
+    if state is not None:
+        # Profiles 画板画的是这张拉直图上的剖面：把它的来源记下来，导出时才能拒绝「新拉直图 +
+        # 旧剖面画板」的成品（spec §4）。值与上次相同 → meta_op 返回 None，重跑仍是 0 改动。
+        op = wdoc.meta_op(document, {"profiles_state":
+                                     versions.board_stamp(model, state, "profile")})
+        if op is not None:
+            ops.append(op)
     _apply(client, document, ops, path, "epcraft %s" % stage, title)
     write_v2(report, report_path)
     print("[i] MW 报告：%s。导出 PNG：`epcraft export %s --canvas figure`"

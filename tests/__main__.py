@@ -1,6 +1,7 @@
 """Run the full EPCraft regression suite from a checkout."""
 
-from .cli import test_cli, test_lane_mapping_workflow, test_pipeline, test_workflow
+from .cli import (test_cli, test_lane_mapping_workflow, test_mapping_versions,
+                  test_pipeline, test_workflow)
 from .core import test_core
 from .core import test_layout
 from .densitometry import test_ep4xa_acceptance
@@ -19,6 +20,7 @@ def main():
     test_marker_redetect.selftest()
     test_lane_mapping.run()
     test_lane_mapping_workflow.run()
+    test_mapping_versions.run()
     test_lane_warp_acceptance.run()
     test_warp.run()
 

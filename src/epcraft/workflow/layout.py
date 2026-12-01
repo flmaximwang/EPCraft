@@ -96,3 +96,97 @@ def assert_no_overlap(rects):
             if (a[0] < b[0] + b[2] and b[0] < a[0] + a[2]
                     and a[1] < b[1] + b[3] and b[1] < a[1] + a[3]):
                 raise AssertionError("画板 %s 与 %s 重叠：%r / %r" % (name_a, name_b, a, b))
+
+
+# ---------------------------------------------------------------- 内容随画板移动
+#
+# 只改画板 rect 不够：Figure 的胶段/标签、Transformation 的带/标签、Profiles 的曲线都
+# 还在旧坐标上。这里按「图层 + 名字」把顶层对象归到五块画板，画板平移多少就跟着平移
+# 多少；ep-meta 按 Lanes 底边重新落位（目标行把板拉高时尤其重要）。
+#
+# 已知边界：对象必须是顶层节点（组会整体移动）；跨画板的用户自画对象按图层归属，
+# 不按几何中点猜——名字/图层才是本项目的绑定。
+
+def _owner(layer_name, node, *, has_transformed=False):
+    """顶层对象 → 画板名；None 表示不归布局管。"""
+    name = node.get("name") or ""
+    typ = (node.get("kind") or {}).get("type")
+    if layer_name == "photo":
+        return "Crop"
+    if layer_name == "crop":
+        return "Crop"
+    if layer_name in ("lanes", "trimmed", "lane targets", "lane target labels"):
+        return "Lanes"
+    if layer_name == "transformed":
+        return "Transformation"
+    if layer_name == "profiles":
+        return "Profiles"
+    if layer_name == "ep-meta":
+        return "Lanes"
+    if layer_name == "gel":
+        if name == "gel":
+            return "Lanes"
+        if name.startswith("gel seg "):
+            return "Figure"
+        return None
+    if layer_name == "analysis":
+        if name.startswith("t-tag"):
+            return "Transformation"
+        return "Lanes"
+    if layer_name == "labels":
+        # target 标签是 "label <数字>"；Figure 的泳道名标签不是这个形状。
+        rest = name[len("label "):] if name.startswith("label ") else ""
+        return "Lanes" if rest.isdigit() else "Figure"
+    if layer_name in ("sample bands", "marker bands"):
+        return "Transformation" if has_transformed else "Lanes"
+    if layer_name == "figure":
+        return "Figure"
+    return None
+
+
+def content_moves(document, old_rects, new_rects, *, has_transformed=None):
+    """→ sync `move` ops：顶层对象按所属画板的 (dx, dy) 平移；ep-meta 跟 Lanes 底边。"""
+    doc = _document(document)
+    if has_transformed is None:
+        has_transformed = any(n.get("name") == "transformed gel"
+                              for lay in doc.get("layers") or []
+                              for n in (lay.get("kind", {}).get("children") or []))
+    deltas = {name: (new_rects[name][0] - old_rects[name][0],
+                     new_rects[name][1] - old_rects[name][1]) for name in BOARDS}
+    lane_dy = new_rects["Lanes"][1] + new_rects["Lanes"][3] - (old_rects["Lanes"][1] + old_rects["Lanes"][3])
+    ops = []
+    for lay in doc.get("layers") or []:
+        lname = lay.get("name")
+        for node in lay.get("kind", {}).get("children") or []:
+            owner = _owner(lname, node, has_transformed=has_transformed)
+            if owner is None:
+                continue
+            if lname == "ep-meta":
+                dx = new_rects["Lanes"][0] - old_rects["Lanes"][0]
+                dy = lane_dy
+            else:
+                dx, dy = deltas[owner]
+            if abs(dx) < 1e-3 and abs(dy) < 1e-3:
+                continue
+            ops.append({"op": "move", "id": node["id"], "dx": dx, "dy": dy})
+    return ops
+
+
+def reflow_ops(document, *, sizes=None, has_transformed=None):
+    """重排五块画板并把内容一起搬走 → sync ops（artboard + move），幂等。
+
+    ``sizes`` 可覆盖某几块画板的尺寸（例如目标行把 Lanes 拉高）；缺省保持当前尺寸。
+    调用方负责把这些 ops 放进一个 undo group；本函数不碰文件。
+    """
+    doc = _document(document)
+    old = {name: board_rect(doc, name) for name in BOARDS}
+    new_sizes = {name: old[name][2:] for name in BOARDS}
+    if sizes:
+        new_sizes.update({k: (float(v[0]), float(v[1])) for k, v in sizes.items()})
+    new = layout_rects(new_sizes)
+    ops = []
+    for name in BOARDS:
+        if any(abs(float(a) - float(b)) > 1e-3 for a, b in zip(new[name], old[name])):
+            ops.append({"op": "artboard", "name": name, "rect": [float(v) for v in new[name]]})
+    ops.extend(content_moves(doc, old, new, has_transformed=has_transformed))
+    return ops

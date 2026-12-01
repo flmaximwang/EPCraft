@@ -39,6 +39,7 @@ from ..vc import file as vc_file
 from ..vc import sync as sync_exec
 from . import config as wconfig
 from . import document as wdoc
+from . import versions
 
 
 PNG_SUFFIX = ".png"
@@ -86,22 +87,28 @@ def _write_json(path, data):
     return path
 
 
-def _report(document, blobs, args=None):
+def _report(document, blobs, args=None, model=None, calibrated=True, sample_fresh=True):
     """按当前活文档重算分析 → 报告 v2 dict（**不改文档**）。
 
     检峰边距与 transform-to-profile 同一口径（`config.peak_margins`）：pipeline 一路带下来的
     显式 `--top/--bottom-margin` 优先，其次 ep-meta.peak_margins，最后默认值 —— 否则导出时重算
     会把 `transform-to-profile` 刚写好的报告按默认边距改写（spec peak-detection-margins §4.2）。
+
+    `calibrated=False`（marker band 线的映射版本过期）→ 照出报告但不拿旧 y 做 MW 标定：
+    走 `profiles.analyze` 既有的「0 条标定线」路径（`mw_kda: null`），报告结构不变。
     """
-    model, _notes = wdoc.model_from(document)
+    if model is None:
+        model, _notes = wdoc.model_from(document)
     _gel, png = wdoc.gel_png(document, blobs)
     if vc_file.transformed_gel_node(document) is None:
         raise RuntimeError("03 - Transformation 缺 transformed gel —— 先跑 `epcraft canvas lanes-to-transform`")
     _tgel, t_png = wdoc.transformed_gel_png(document, blobs)
     top_cm, bottom_cm = wconfig.peak_margins(args, model["meta"])
     report = gel_session.mark_low_confidence(
-        model, profiles.analyze(model, png, [None] * len(model["lanes"]),
-                                overrides=model["meta"].get("peak_overrides"),
+        model, profiles.analyze(versions.calibration_model(model, calibrated),
+                                png, [None] * len(model["lanes"]),
+                                overrides=(model["meta"].get("peak_overrides")
+                                           if sample_fresh else None),
                                 transformed_png=t_png,
                                 top_margin_cm=top_cm, bottom_margin_cm=bottom_cm))
     names = model["meta"].get("lane_names") or []
@@ -263,10 +270,33 @@ def cmd_export(args):
     live_meta = wdoc.load_meta(document)
     inputs.append(live_meta.get("photo"))
     targets, report_path = _targets(canvas_name, out, path, stem)
+    # 版本与画板新鲜度先查（只读）：要导的 Figure / Profiles 必须画在**当前**这张拉直图上，
+    # 否则导出的是一份「新报告 + 旧画板」的成品。旧工程没有 lane_mapping → 全部跳过。
+    model, state, calibrated, sample_fresh = None, None, True, True
+    if (report_path or canvas_name in ("figure", "profile", "all")) \
+            and versions.enabled(live_meta):
+        model, notes = wdoc.model_from(document)
+        for n in notes:
+            print("[i] %s" % n)
+        state = versions.require_transform(document, model, blobs, path)
+        versions.require_boards(document, model, blobs, state, canvas_name, path)
+        calibrated = state is None or versions.marker_ok(model["meta"], state["version"])
+        if not calibrated:
+            print("[!] marker band 线不是在当前映射上检的（%s ≠ %s）：导出的报告不带 MW 标定"
+                  "（mw_kda 为 null）；重跑 `epcraft transform marker-band-detect %s` 可恢复"
+                  % (versions.short(model["meta"].get("marker_mapping_version")),
+                     state["version"], path))
+        sample_fresh = state is None or versions.sample_ok(model["meta"], state["version"])
+        if not sample_fresh and (model["meta"].get("peak_overrides") or None):
+            print("[!] 样品带手工刻度是在旧映射上标的（%s ≠ %s）：导出的报告不采用（刻度保留可见）；"
+                  "重跑 `epcraft transform sample-band-detect %s` 或加 --reset-peaks 清空"
+                  % (versions.short(model["meta"].get("sample_mapping_version")),
+                     state["version"], path))
     # 先把所有输出路径与报告一次校验完（任何一处不合法都不开始导图）。
     wdoc.check_outputs([t for _n, t in targets] + ([report_path] if report_path else []), inputs)
     # 报告也要在写任何 PNG 之前算好：缺 Workbench / 胶面图时直接失败，不留半套输出。
-    report = _report(document, blobs, args) if report_path else None
+    report = (_report(document, blobs, args, model=model, calibrated=calibrated,
+                      sample_fresh=sample_fresh) if report_path else None)
     indexes = [(name, target, _board_index(client, CANVAS_BOARD[name])) for name, target in targets]
     changed = 0
     for name, target, idx in indexes:

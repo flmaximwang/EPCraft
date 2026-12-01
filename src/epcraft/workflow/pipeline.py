@@ -30,6 +30,7 @@ from ..vc import control as vc_control
 from . import config as wconfig
 from . import document as wdoc
 from . import export as wexport
+from ..gel import lane_mapping
 
 
 STAGES = (
@@ -108,7 +109,8 @@ def _stage_args(base, stage, doc, image=None):
     for key in ("gel_size", "gel_cm", "gel_lanes", "trim_top_cm", "trim_bottom_cm", "angle",
                 "no_rotate", "longest", "cue", "ink_thr", "rect", "markers", "preset", "lanes",
                 "trim_lanes", "profiles", "label_angle", "marker_label_angle", "lane",
-                "reset_peaks", "background", "top_margin", "bottom_margin"):
+                "reset_peaks", "background", "top_margin", "bottom_margin", "anchor_count",
+                "rebuild_lane_anchors", "target_heights_cm"):
         if not hasattr(ns, key):
             setattr(ns, key, None)
     if stage == "export":
@@ -118,6 +120,29 @@ def _stage_args(base, stage, doc, image=None):
 
 def _stage_prefix(stage):
     return "[i] 阶段 %s：" % stage
+
+
+# 这三个旗标只属于对应阶段；`--entry` 从下游起步却带着它们，说明用户以为能从中间改
+# 目标行/锚点 —— 那些改动必须由产生它们的阶段写进文档，静默忽略会做出错误的图。
+_ENTRY_FLAGS = (
+    ("anchor_count", "crop-to-lanes", "--anchor-count"),
+    ("rebuild_lane_anchors", "crop-to-lanes", "--rebuild-lane-anchors"),
+    ("target_heights_cm", "lanes-to-transform", "--target-heights-cm"),
+)
+_ENTRY_HINT = {"anchor_count": "crop-to-lanes", "rebuild_lane_anchors": "crop-to-lanes",
+               "target_heights_cm": "lanes-to-transform"}
+
+
+def _check_entry_flags(entry, args):
+    """跳阶段参数：显式给了就必须由它自己的阶段消费，否则点名拒绝并指出入口。"""
+    for attr, stage, flag in _ENTRY_FLAGS:
+        value = getattr(args, attr, None)
+        if value in (None, False) or entry == stage:
+            continue
+        raise RuntimeError(
+            "%s 只在 %s 阶段生效，`--entry=%s` 从它下游起步时给这个参数不会改变任何东西"
+            "（映射必须由它自己的阶段写进文档）。要么 `--entry=%s`，要么去掉 %s。"
+            % (flag, stage, entry, stage, flag))
 
 
 # ---------------------------------------------------------------- 命令
@@ -131,6 +156,12 @@ def cmd_pipeline(args):
         raise RuntimeError("--entry 只认 %s（收到 %r）" % (STAGE_HELP, entry))
     if mode != "label":
         raise RuntimeError("--mode 现在只支持 label（收到 %r）" % (mode,))
+    _check_entry_flags(entry, args)
+    # 纯输入先校验：锚点数 / 目标高度串坏掉时不该等到连上 VectorCraft 才报。
+    if getattr(args, "anchor_count", None) is not None:
+        lane_mapping.check_anchor_count(args.anchor_count, "--anchor-count")
+    if getattr(args, "target_heights_cm", None) is not None:
+        lane_mapping.parse_target_heights(args.target_heights_cm)
 
     # 显式边距在连接 / 写盘之前先校验：`--entry=transform-to-profile` 这类中途直达若等到
     # marker 阶段才在 analyze 里失败，文档已经被前面的阶段改掉一半。只校验显式值 —— 未给的

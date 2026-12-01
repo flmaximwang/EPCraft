@@ -22,7 +22,7 @@ import os
 import tempfile
 
 from ..gfx.magick import read_ppm, to_gray
-from . import warp
+from . import lane_mapping, warp
 from .mw import build_cal, estimate
 
 
@@ -458,9 +458,45 @@ def call_bands(ys, gs, sm, px_per_cm, k=K_NOISE, top_margin_cm=None, bottom_marg
 
 # ---------------------------------------------------------------- 整份报告
 
-def transformed_lane_profile(transformed_png, model, lane, decoded=None):
-    """从 03 - Transformation 的 `transformed gel` 上沿直列采样一条泳道 → (ys_cm, grays, ppc_y, y_top, y_bot, ncols)。"""
+def transformed_plan(model, width_px, height_px):
+    """03 拉直图的**实际**像素栅格 → 目标行拉直计划；旧工程（无 `lane_mapping`）→ None。
+
+    宽高必须取解码出来的实际尺寸（不是按标称 px/cm 反推的），这样 `ppc_x` / `ppc_y`、
+    每道的像素列和各片的行区间才与渲染那张图逐位一致。新模式的计划由 Figure 用标称分辨率
+    生成；这里只按同一套分隔线与目标高度重建，不另算一遍网格（spec §3.1 / §3.2）。
+    """
+    mapping = lane_mapping.mapping_of(model.get("meta") or {})
+    if mapping is None:
+        return None
+    return warp.target_rows_plan(
+        warp.separators_of(model["lanes"]), mapping["target_y_cm"],
+        out_width_px=int(width_px), out_height_px=int(height_px),
+        gel_width_cm=float(model["gel"]["width_cm"]))
+
+
+def transformed_lane_profile(transformed_png, model, lane, decoded=None, plan=None):
+    """从 03 - Transformation 的 `transformed gel` 上沿直列采样一条泳道 → (ys_cm, grays, ppc_y, y_top, y_bot, ncols)。
+
+    新模式（`ep-meta.lane_mapping`）直接用计划里的像素列 `[px0, px1)` 与行中心 `(iy+0.5)/ppc_y`；
+    旧工程保留原来的「按 `global_span` 反推 ppc_y + `_span` 取列」路径，逐位不变。
+    `plan` 由 `analyze` 建一次传进来；单独调用（`marker_redetect`）时按解码宽高自建。
+    """
     wt, ht, gray_t = decoded if decoded is not None else gel_gray(transformed_png)
+    if plan is None:
+        plan = transformed_plan(model, wt, ht)
+    if plan is not None:
+        lane_info = plan["lanes"][int(lane) - 1]
+        xa_px, xb_px = lane_info["px0"], lane_info["px1"] - 1
+        ncols = xb_px - xa_px + 1
+        ppc_y = plan["ppc_y"]
+        iy0, out_h = warp.plan_rows(plan)
+        nx = float(ncols)
+        ys, gs = [], []
+        for y in range(iy0, out_h):
+            row = y * wt
+            ys.append((y + 0.5) / ppc_y)
+            gs.append(sum(gray_t[row + x] for x in range(xa_px, xb_px + 1)) / nx)
+        return ys, gs, ppc_y, plan["y_top"], plan["y_bot"], ncols
     lanes = model["lanes"]
     seps = warp.separators_of(lanes)
     y_top, y_bot = warp.global_span(seps)
@@ -500,13 +536,20 @@ def analyze(model, png, lane_names, overrides=None, raw=None, transformed_png=No
     由 workflow.config.peak_margins 决定，调用方把实际要用的值传进来（spec §4.2）。
     """
     H = float(model["gel"]["height_cm"])
+    plan = None
     if transformed_png is not None:
         wt, ht, gray_t = gel_gray(transformed_png)
         decoded_t = (wt, ht, gray_t)
-        seps = warp.separators_of(model["lanes"])
-        g_top, g_bot = warp.global_span(seps)
-        x_ints = warp.lane_x_intervals(model["lanes"])
-        ppc_t = ht / float(g_bot)
+        plan = transformed_plan(model, wt, ht)          # 新模式：与渲染同一张目标行计划
+        if plan is not None:
+            g_top, g_bot = plan["y_top"], plan["y_bot"]
+            ppc_t = plan["ppc_y"]
+            x_ints = plan["x_intervals"]
+        else:                                           # 旧工程：源锚点全局跨度 + 线性映射
+            seps = warp.separators_of(model["lanes"])
+            g_top, g_bot = warp.global_span(seps)
+            x_ints = warp.lane_x_intervals(model["lanes"])
+            ppc_t = ht / float(g_bot)
         if png is not None:
             w, h, _g = gel_gray(png)
             ppc = w / float(model["gel"]["width_cm"])
@@ -540,8 +583,12 @@ def analyze(model, png, lane_names, overrides=None, raw=None, transformed_png=No
         warped_ln = lane_is_warped(ln)
         if transformed_png is not None:
             ys, gs, ppc_prof, l_top, l_bot, ncols = transformed_lane_profile(
-                transformed_png, model, i, decoded=decoded_t)
-            af = warp.lane_area_factors(ln, l_top, l_bot, ppc_prof, ncols=ncols) if warped_ln else None
+                transformed_png, model, i, decoded=decoded_t, plan=plan)
+            if plan is not None:                    # 目标行映射：每道都按片的实际映射重采样
+                warped_ln = True
+                af = warp.plan_area_factors(plan, i)
+            else:
+                af = warp.lane_area_factors(ln, l_top, l_bot, ppc_prof, ncols=ncols) if warped_ln else None
         else:
             l_top = max(0.0, min(H, spans[i - 1][0]))
             l_bot = min(H, max(l_top + 1e-6, spans[i - 1][1]))
@@ -553,6 +600,14 @@ def analyze(model, png, lane_names, overrides=None, raw=None, transformed_png=No
                 af = None
         base, ink, sm = ink_trace(gs, ppc_prof)
         marker = i == model["marker_lane"]
+        if plan is not None and not marker:
+            # 目标行把胶面压短后，上下检峰边距可能把整条剖面窗吃光 —— 此时 _peaks 必然返回空，
+            # 报告里补一句原因，免得读成「这道真的没带」（spec §4.2）。
+            mt, mb = _peak_margins(top_margin_cm, bottom_margin_cm)
+            n_rows = len(ys)
+            if n_rows >= 5 and _margin_px(mt, ppc_prof, n_rows) + _margin_px(mb, ppc_prof, n_rows) >= n_rows - 1:
+                notes.append("泳道 %d：检峰边距 %.2f + %.2f cm 吃光了 %.2f cm 的剖面窗口（%d 行），本道不叫峰"
+                             % (i, mt, mb, n_rows / ppc_prof, n_rows))
         if marker:            # 带由 band 线给（吸附最近的极小补量测），不在 marker 道上叫峰（spec ep-9ji D4）
             bands, mnotes = snap_lines(model["bands"], ys, gs, ppc_prof,
                                        top_margin_cm=top_margin_cm, bottom_margin_cm=bottom_margin_cm)
@@ -593,8 +648,12 @@ def analyze(model, png, lane_names, overrides=None, raw=None, transformed_png=No
             ld.update(left_points=[[round(x, 4), round(y, 4)] for x, y in left_pts],
                       right_points=[[round(x, 4), round(y, 4)] for x, y in right_pts])
             if transformed_png is not None:
-                notes.append("泳道 %d 是曲边 / 斜边（%d / %d 个锚点）：已在 03 - Transformation 按分段单应拉直，剖面按垂直列采样"
-                             % (i, len(left_pts), len(right_pts)))
+                if plan is not None:
+                    notes.append("泳道 %d 按目标行映射拉直（K = %d，%d / %d 个源锚点）：剖面按 03 - Transformation 的实际栅格列采样，面积因子与渲染共用同一张拉直计划"
+                                 % (i, plan["anchor_count"], len(left_pts), len(right_pts)))
+                else:
+                    notes.append("泳道 %d 是曲边 / 斜边（%d / %d 个锚点）：已在 03 - Transformation 按分段单应拉直，剖面按垂直列采样"
+                                 % (i, len(left_pts), len(right_pts)))
             else:
                 notes.append("泳道 %d 是曲边 / 斜边（%d / %d 个锚点）：Figure 走 2D 拉直，剖面按拉直图采样"
                              % (i, len(left_pts), len(right_pts)))

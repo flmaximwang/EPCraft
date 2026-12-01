@@ -90,7 +90,7 @@ def _patch_export(meta, builder, client, document=None):
         _patched(wdoc, "load_meta", lambda obj: meta),
         _patched(wdoc, "live_document",
                  lambda port, path, open_if_missing=True: (client, document or client.document, {})),
-        _patched(wexport, "_report", lambda document, blobs, args=None: {"lanes": [], "notes": []}),
+        _patched(wexport, "_report", lambda document, blobs, args=None, **kw: {"lanes": [], "notes": []}),
         _patched(mw, "write_v2", lambda report, path: open(path, "w", encoding="utf-8").write("{}")),
     ]
 
@@ -112,7 +112,7 @@ def test_export_all_dpi_rules():
                 _patched(wdoc, "load_meta", lambda obj: meta), \
                 _patched(wdoc, "live_document",
                          lambda port, path, open_if_missing=True: (client, client.document, {})), \
-                _patched(wexport, "_report", lambda document, blobs, args=None: {"lanes": [], "notes": []}), \
+                _patched(wexport, "_report", lambda document, blobs, args=None, **kw: {"lanes": [], "notes": []}), \
                 _patched(mw, "write_v2",
                          lambda report, path: open(path, "w", encoding="utf-8").write("{}")):
             assert wexport.cmd_export(_export(doc, canvas_name="all")) == 0

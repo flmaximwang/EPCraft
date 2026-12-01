@@ -34,11 +34,14 @@ from ..vc import file as vc_file
 from ..vc import sync as sync_exec
 from . import config as wconfig
 from . import document as wdoc
+from . import lane_targets
 from . import layout as wlayout
+from . import versions
 
 
 PT = vc_file.PT_PER_CM
-_WB_LAYERS = ("gel", "lanes", "trimmed", "analysis", "transformed", "sample bands", "marker bands")
+_WB_LAYERS = ("gel", "lanes", "trimmed", "analysis", "transformed", "sample bands", "marker bands",
+              lane_targets.TARGET_LAYER, lane_targets.LABEL_LAYER)
 
 
 # ---------------------------------------------------------------- 线工具的共用小件
@@ -266,6 +269,11 @@ def _write_shell(builder, model, gel_key, w_px, h_px):
     """把「几何 + 胶面图」写进 builder：02 - Lanes 画板（并 reflow 五画板）、gel 图、分隔线、ep-meta。"""
     document = builder["top"]["document"]
     fr0 = wb.frame(model, 0.0, 0.0)
+    rows = lane_targets.target_rows(model)
+    # 目标行超过胶面底边时，Lanes 板向下延伸；gel 原点仍在板内 0.6 cm 处。
+    h_cm = lane_targets.target_board_height_cm(model, rows)
+    ab = fr0["artboard"]
+    fr0["artboard"] = (ab[0], ab[1], ab[2], h_cm * PT + 2 * wb.MARGIN_CM * PT)
     wdoc.set_board_rect(builder, "Lanes", fr0["artboard"])
     rects = wlayout.reflow(builder)
     fr = wb.frame(model, *rects["Lanes"][:2])
@@ -283,6 +291,8 @@ def _write_shell(builder, model, gel_key, w_px, h_px):
     for sep in wb.lane_separators(model):
         kids(vc_file.layer_by_name(document, "lanes")).append(
             vc_file.polyline(builder, "lane", [(X(x), Y(y)) for x, y in sep], wb.RGB["lane"], wb.LINE_W))
+    if rows:
+        lane_targets.write_targets(builder, model, gx, gy, rows)
     wdoc.set_meta(builder, model["meta"])
     return fr
 
@@ -554,6 +564,10 @@ def cmd_crop_to_lanes(args):
     _clear_workbench(builder, document)
     _write_shell(builder, model, key, w_px, h_px)
     wdoc.commit_document(client, builder, path)
+    # 目标线 / 文本标签 → guide paths；这是独立的可撤销步骤，不影响 crop 的原子写盘。
+    if mapping is not None:
+        lane_targets.install_targets(client, path)
+        lane_targets.install_labels(client, path)
 
     print("[i] 泳道种子：%s，%d 道，孔距 %.3f cm，首道中心 %.3f cm（孔深 %.0f 灰度级）%s" % (
         {"wells": "按加样孔定相", "even": "看不清孔，预设间距居中"}.get(sd["source"], sd["source"]),
@@ -567,6 +581,16 @@ def cmd_crop_to_lanes(args):
           % (len(lanes), dpi))
     print("下一步：`epcraft lanes lane-label %s`" % path)
     return 0
+
+def cmd_lanes_targets_watch(args):
+    """前台轮询：当前活动文档若是 DOC，就在临时 guide 层高亮同编号源锚点。"""
+    try:
+        return lane_targets.watch(args.doc, port=args.port, interval=args.interval,
+                                  once=getattr(args, "once", False))
+    except KeyboardInterrupt:
+        print("[i] 停止目标行高亮")
+        return 0
+
 
 # ================================================================ lane-position
 
@@ -929,6 +953,31 @@ def _named(value):
 
 # ================================================================ lanes-to-transform
 
+def _source_ppc(model, png):
+    """源胶面图的标称像素密度（px/cm）—— 与 `figure.rectify_gel` 推输出栅格的口径一致。"""
+    return vc_file.png_size(png)[0] / float(model["gel"]["width_cm"])
+
+
+def _batch_targets(args, mapping, model, path):
+    """`--target-heights-cm` → K 个目标高度（cm）；没给 → None（用 ep-meta 里已提交的数组）。
+
+    只做解析：数值校验（K 个、有限、严格递增、首值 ≥ 0）与输出网格校验在调用处按
+    `lane_mapping` 的同一套函数做，这样批量值与拖动草稿走的是同一条路。
+    """
+    text = getattr(args, "target_heights_cm", None)
+    if text is None:
+        return None
+    if mapping is None:
+        raise RuntimeError("这个工程没有目标行映射（ep-meta.lane_mapping）：先跑 "
+                           "`epcraft canvas crop-to-lanes %s --rebuild-lane-anchors` 启用目标行，"
+                           "再用 --target-heights-cm 给高度" % path)
+    values = lane_mapping.parse_target_heights(text)
+    if len(values) != mapping["anchor_count"]:
+        raise ValueError("--target-heights-cm 给了 %d 个高度，映射有 K=%d 个目标行：必须一一对应"
+                         % (len(values), mapping["anchor_count"]))
+    return values
+
+
 def cmd_lanes_to_transform(args):
     """`epcraft canvas lanes-to-transform DOC`：按 02 - Lanes 分隔线分段单应拉直，写入 03 - Transformation。"""
     path = wdoc.require_path(args.doc, "lanes-to-transform")
@@ -936,14 +985,26 @@ def cmd_lanes_to_transform(args):
     ctx = live(path, port)
     document, model, meta = ctx["document"], ctx["model"], ctx["model"]["meta"]
     _warning_lines(ctx["notes"])
-    seps = warp.separators_of(model["lanes"])
-    y_top, y_bot = warp.global_span(seps)
-    x_ints = warp.lane_x_intervals(model["lanes"])
-    w_out = round(sum(xb - xa for xa, xb in x_ints), 4)
-    h_out = round(y_bot, 4)
-    warped = [i for i, ln in enumerate(model["lanes"], 1) if warp.is_warped(ln)]
+    mapping = lane_mapping.mapping_of(meta)
+    batch = _batch_targets(args, mapping, model, path)
+    draft = None
+    rows = None
+    render_model = model
+    if mapping is not None:
+        # 显式数组 > 已提交数组 > 精确拖动草稿。目标行是 transform 的输入：
+        # 先整组验证，任何错误都在 append 第一个 op 之前抛出，旧图 / 旧版本不动。
+        draft = lane_targets.read_for_commit(
+            document, model, explicit=batch, anchor_count=mapping["anchor_count"])
+        rows = list(draft.rows_cm)
+        lane_mapping.check_targets(rows, mapping["anchor_count"], where="lane targets")
+        lane_mapping.check_output_grid(rows, _source_ppc(model, ctx["png"]))
+        render_model = dict(model, meta=dict(
+            meta, lane_mapping=dict(mapping, target_y_cm=rows)))
+    y_top, y_bot, x_ints, w_out, h_out, warped = figure.trans_meta(render_model)
+    if mapping is None:
+        w_out, h_out = round(w_out, 4), round(h_out, 4)
 
-    t_png, (out_w, out_h), t_key = figure.rectify_gel(ctx["png"], model)
+    t_png, (out_w, out_h), t_key = figure.rectify_gel(ctx["png"], render_model)
     sizes = {}
     for ab in document.get("artboards") or []:
         nm = ab.get("name")
@@ -959,27 +1020,23 @@ def cmd_lanes_to_transform(args):
     ops = []
     if vc_file.layer_by_name(document, "transformed") is None:
         ops.append(dict(wb.layer_props("transformed"), op="layer"))
-    for idx, ab in enumerate(document.get("artboards") or []):
-        nm = ab.get("name")
-        if nm not in rects:
-            continue
-        cur = wlayout.board_rect(document, nm)
-        want_r = [round(v, 4) for v in rects[nm]]
-        if any(abs(float(a) - b) > 0.01 for a, b in zip(cur, want_r)):
-            ops.append({"op": "artboard", "index": idx, "rect": want_r})
+    ops += wlayout.reflow_ops(
+        document, sizes=sizes, has_transformed=vc_file.transformed_gel_node(document) is not None)
 
     t_img = vc_file.transformed_gel_node(document)
     prev_meta = meta.get("transform") or {}
     s_t = w_out * PT / float(out_w)
+    s_t_y = s_t if mapping is None else h_out * PT / out_h
     same_img = (
         t_img is not None
         and prev_meta.get("blob_key") == t_key
+        and (mapping is None or ctx["blobs"].get(t_img["kind"]["key"]) == t_png)
         and int(t_img["kind"].get("width") or 0) == out_w
         and int(t_img["kind"].get("height") or 0) == out_h
         and abs(t_img["kind"]["xf"][4] - tx) <= 0.01
         and abs(t_img["kind"]["xf"][5] - ty) <= 0.01
         and abs(t_img["kind"]["xf"][0] - s_t) <= 1e-4
-        and abs(t_img["kind"]["xf"][3] - s_t) <= 1e-4
+        and abs(t_img["kind"]["xf"][3] - s_t_y) <= 1e-4
     )
     if not same_img:
         for node in _layer_nodes(document, "transformed"):
@@ -988,26 +1045,40 @@ def cmd_lanes_to_transform(args):
             "op": "create", "layer": "transformed",
             "spec": {
                 "kind": "clip_image", "layer": "transformed", "name": wb.TRANSFORMED_NAME,
-                "rect": (tx, ty, w_out * PT, out_h * s_t),
+                "rect": (tx, ty, w_out * PT, out_h * s_t_y),
                 "png": t_png, "px": (out_w, out_h), "key": t_key,
             },
         })
 
     gx, gy = vc_file.doc_origin(document)
-    want_analysis = _tag_specs(model, gx, gy) + figure.trans_specs(x_ints, tx, ty)
+    want_analysis = _tag_specs(render_model, gx, gy) + figure.trans_specs(x_ints, tx, ty)
     ops += _replace_prefix_ops(ctx, "analysis", want_analysis, ("tag ", "edge ", "t-tag "))
     want_tmeta = {
-        "ref_span_cm": [round(y_top, 4), round(y_bot, 4)],
+        "ref_span_cm": [round(y_top, 4), round(y_bot, 4)] if mapping is None else [y_top, y_bot],
         "lane_widths_cm": [round(xb - xa, 4) for xa, xb in x_ints],
         "out_size_cm": [w_out, h_out],
         "warped_lanes": warped,
         "blob_key": t_key,
     }
-    ops += meta_patch(ctx, {"transform": want_tmeta})
+    want_tmeta.update(figure.gel_mapping_record(render_model, ctx["png"], out_w, out_h))
+    if draft is not None:
+        # 目标控制线标准化与图像 / 版本同组：一次 ⌘Z 回到拖动前。
+        ops += lane_targets.standardize_ops(document, render_model, draft)
+    patch = {"transform": want_tmeta}
+    if rows is not None and list(mapping["target_y_cm"]) != rows:
+        patch["lane_mapping"] = dict(mapping, target_y_cm=rows)
+    ops += meta_patch(ctx, patch)
     if ops:
         commit(ctx, ops, path, "epcraft lanes-to-transform")
         print("[i] 03 - Transformation：%d×%d px（%.2f×%.2f cm，参考跨度 %.2f–%.2f cm，%d 道变形）"
               % (out_w, out_h, w_out, h_out, y_top, y_bot, len(warped)))
+        if draft is not None:
+            # 标签是注释层：转 guide 单独成组，失败不回滚已经写好的 03 几何。
+            labels = lane_targets.label_ops(document, render_model, rows=rows)
+            if labels:
+                commit(ctx, labels, path, "epcraft lane labels")
+            lane_targets.install_targets(ctx["client"], path)
+            lane_targets.install_labels(ctx["client"], path)
     else:
         print("[i] 03 - Transformation 已经是最新的（0 个改动）")
     print("下一步：`epcraft transform marker-band-detect %s`" % path)
@@ -1044,6 +1115,7 @@ def cmd_marker_band_detect(args):
     _warning_lines(ctx["notes"])
     if vc_file.transformed_gel_node(ctx["document"]) is None:
         raise RuntimeError("03 - Transformation 缺 transformed gel —— 先跑 `epcraft canvas lanes-to-transform %s`" % path)
+    state = versions.require_transform(ctx["document"], model, ctx["blobs"], path)
     _tgel, t_png = wdoc.transformed_gel_png(ctx["document"], ctx["blobs"])
     n = len(model["lanes"])
     top_cm, bottom_cm, margins_explicit = _peak_margins(args, meta)
@@ -1066,6 +1138,9 @@ def cmd_marker_band_detect(args):
         print("[i] %s" % note)
     patch = {"marker_lane": rk["lane"], "marker_confidence": rk["confidence"],
              "marker_config": dict(cfg), "marker_lanes": list(cand)}
+    if state is not None:
+        # 这组 band 线是在哪张拉直图上检的：下游据此判断能不能拿它们的 y 做标定（spec §4）。
+        patch.update(versions.stamp("marker", state["version"]))
     if margins_explicit:
         patch["peak_margins"] = wconfig.peak_margins_record(top_cm, bottom_cm)
     if explicit:
@@ -1088,24 +1163,47 @@ def cmd_sample_band_detect(args):
     _warning_lines(ctx["notes"])
     if vc_file.transformed_gel_node(ctx["document"]) is None:
         raise RuntimeError("03 - Transformation 缺 transformed gel —— 先跑 `epcraft canvas lanes-to-transform %s`" % path)
+    state = versions.require_transform(ctx["document"], model, ctx["blobs"], path)
     _tgel, t_png = wdoc.transformed_gel_png(ctx["document"], ctx["blobs"])
     n = len(model["lanes"])
     top_cm, bottom_cm, margins_explicit = _peak_margins(args, meta)
+    calibrated = state is None or versions.marker_ok(meta, state["version"])
+    if state is not None and not calibrated:
+        print("[!] marker band 线不是在当前映射上检的（%s ≠ %s）：本次不拿它们做 MW 标定，"
+              "只记样品带位置（mw_kda 为 null）；重跑 `epcraft transform marker-band-detect %s` 可恢复"
+              % (versions.short(meta.get("marker_mapping_version")), state["version"], path))
+    # 样品带刻度/override 也是拉直图坐标：映射一换，旧的 y 指的就是别的行了。刻度对象留在
+    # 画板上（看得见、可辨认），但这次不读它们的 override，也不因为「没 override」去删旧记录。
+    stale_ticks = state is not None and not versions.sample_ok(meta, state["version"])
     reset_lanes, reset_all, warns = gel_session.peak_reset_lanes(model, getattr(args, "reset_peaks", None))
     for w in warns:
         print("[!] %s" % w)
-    overrides, more = gel_session.peak_override_state(
-        model, wb.sample_ticks(ctx["document"]), reset_lanes, transformed=True)
-    for w in more:
-        print("[!] %s" % w)
+    overrides, drop_overrides = None, False
+    if stale_ticks:
+        print("[!] 样品带刻度是在旧映射上记的（%s ≠ %s）：画布上 %s 条旧刻度保留，"
+              "本次不读它们的 override；重跑 `epcraft canvas lanes-to-transform %s` 后重新检带可恢复"
+              % (versions.short(meta.get("sample_mapping_version")), state["version"],
+                 len(wb.sample_ticks(ctx["document"])), path))
+        if getattr(args, "reset_peaks", None) is not None:
+            drop_overrides = True
+            print("[!] --reset-peaks 直接清掉 ep-meta.peak_overrides（旧刻度不参与本次分析）")
+    else:
+        overrides, more = gel_session.peak_override_state(
+            model, wb.sample_ticks(ctx["document"]), reset_lanes, transformed=True)
+        for w in more:
+            print("[!] %s" % w)
     raw = {}
     report = gel_session.mark_low_confidence(
-        model, profiles.analyze(model, ctx["png"], [None] * n, overrides=overrides or None,
+        model, profiles.analyze(versions.calibration_model(model, calibrated), ctx["png"],
+                                [None] * n, overrides=overrides or None,
                                 raw=raw, transformed_png=t_png,
                                 top_margin_cm=top_cm, bottom_margin_cm=bottom_cm))
     bands_patch = gel_session.meta_state(model, raw)
     if overrides:
         bands_patch["peak_overrides"] = overrides
+    if state is not None:
+        # 这组刻度的映射来源（下次从这里判断旧 override 还能不能用）。
+        bands_patch.update(versions.stamp("sample", state["version"]))
     if margins_explicit:
         bands_patch["peak_margins"] = wconfig.peak_margins_record(top_cm, bottom_cm)
 
@@ -1122,7 +1220,14 @@ def cmd_sample_band_detect(args):
                                    (tx + (cx - 0.08) * PT, ty + b["y_cm"] * PT),
                                    (tx + (cx + 0.08) * PT, ty + b["y_cm"] * PT), (0.1, 0.6, 0.1), wb.LINE_W))
     ops = _replace_layer_ops(ctx, "sample bands", want)
-    ops += _meta_ops(ctx, bands_patch, delete=() if overrides else ("peak_overrides",))
+    # 旧 override 只在「这次确实读到了刻度」或「刻度过期但保留可辨认」时留着；
+    # 过期 + --reset-peaks 是用户明确要清，直接删记录。
+    if drop_overrides:
+        ops += _meta_ops(ctx, bands_patch, delete=("peak_overrides",))
+    else:
+        keep_overrides = bool(overrides) or stale_ticks
+        ops += _meta_ops(ctx, bands_patch,
+                         delete=() if keep_overrides else ("peak_overrides",))
     commit(ctx, ops, path, "epcraft sample-band-detect")
     print("[i] 样品带刻度：%d 条%s" % (len(want),
           "（--reset-peaks 清了%s的 override）" % ("全部道" if reset_all else "道 %s " % "、".join(

@@ -439,6 +439,36 @@ class _FakeVC:
         return {"pending": False}
 
     def _c_select_set(self, p):
+        self.selected = [int(i) for i in (p.get("ids") or [])]
+        return None
+
+    def _c_type_createOutlines(self, p):
+        """`type.createOutlines`：替身把文本框换成同层同位的字形外框 path，返回新对象 id。"""
+        made = []
+        for nid in list(getattr(self, "selected", [])):
+            node = self._find(nid)
+            if (node.get("kind") or {}).get("type") != "text":
+                continue
+            xf = node["kind"].get("xf") or [1.0, 0.0, 0.0, 1.0, 0.0, 0.0]
+            x, y = float(xf[4]), float(xf[5])
+            box = vc_file.polyline(self.doc, node.get("name") or "",
+                                   [(x - 2.0, y - 2.0), (x + 2.0, y - 2.0),
+                                    (x + 2.0, y), (x - 2.0, y)])
+            for lay in self.doc["top"]["document"]["layers"]:
+                kids = vc_file.lay_children(lay)
+                if node in kids:
+                    kids[kids.index(node)] = box
+                    break
+            made.append(box["id"])
+        return {"ids": made}
+
+    def _c_view_guides_make(self, p):
+        """`view.guides.make`：选中的 path 就地变成 guide path（导出不渲染，但仍可拖）。"""
+        for nid in list(getattr(self, "selected", [])):
+            node = self._find(nid)
+            kind = node.get("kind") or {}
+            if kind.get("type") == "path":
+                kind["guide"] = {"color": "default"}
         return None
 
     def _c_edit_undoGroup_begin(self, p):
