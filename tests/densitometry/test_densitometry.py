@@ -442,13 +442,13 @@ def check_schema():
     assert set(dens["source"]) == {"report", "gel", "window", "marker_lane"}, dens["source"]
     assert set(dens["params"]) == {"flank_cm", "min_ink", "smooth_cm", "window", "lanes"}, dens["params"]
     assert dens["source"]["report"] == "", "内存里的报告没有路径，source.report 应是空串"
-    lane_keys = {"lane", "label", "marker", "trimmed", "noise", "profile", "bands",
+    lane_keys = {"lane", "label", "marker", "trimmed", "warped", "noise", "profile", "bands",
                  "area_global", "area_flank"}
     band_keys = {"index", "y_cm", "mw_kda", "strongest", "peak_ink_global", "peak_ink_flank",
                  "window_global", "window_flank", "area_global", "area_flank", "ramp", "clipped",
                  "flat_top", "notes"}
     tags = {"invisible", "clamped_top", "clamped_bottom", "clamped_mid_up", "clamped_mid_down",
-            "flank_fallback_left", "flank_fallback_right"}
+            "flank_fallback_left", "flank_fallback_right", "warped"}
     for lane in dens["lanes"]:
         assert set(lane) == lane_keys, sorted(lane)
         assert set(lane["profile"]) == {"y_cm", "gray", "baseline_global"}, sorted(lane["profile"])

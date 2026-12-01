@@ -1,58 +1,69 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""test_lane_quad_acceptance — independent acceptance suite for ep-t27 (trapezoid lanes).
+"""test_lane_quad_acceptance — independent acceptance suite for ep-t27 (anchor-polyline lanes).
 
 Written from the ticket and the conventions, not from the implementation: every expected number
-below is re-derived here (separator interpolation, midpoint-of-centres seams, pixel-centre
-integration spans), so the suite can disagree with the code.
+below is re-derived here (piecewise-linear separator interpolation, midpoint-of-centres seams,
+pixel-centre integration spans), so the suite can disagree with the code.
+
+The model has no global `window` layer (spec `curved-lane-rectification.md` §2): every lane is
+bounded by two open anchor polylines, `left_points` / `right_points`, whose first / last anchors
+are the lane's top / bottom edge. A separator is a plain path (no `live`), so users can add
+anchors; 2 anchors are a straight side (rectangle or trapezoid), 3+ a bent side. A lane is
+`warped` when either side has 3+ anchors or its two top (or two bottom) anchors sit at different
+y; flat 2-point trapezoids stay `warped=False` and keep the `clip_quad` Figure path.
 
 What is asserted
 ----------------
-1. Read-back, rectangular input: the lane dicts stay exactly the old three keys and the old
-   numbers; nothing gains a quad key it does not need.
-2. Read-back, slanted separator: the two ends of the drawn line are kept. A separator drawn
-   *only* across the window (not the whole gel) is extended along its own line to y = 0 and
-   y = H, so the vertices are the line's own values, never a midpoint. Neighbour lanes stay
-   untouched.
-3. Profile sampling: for a quad the integration span is L(y)..R(y) per row, with the same
+1. Read-back, rectangular input: every lane is the two-anchor polyline pair with `left_cm` /
+   `right_cm` aliasing the top anchors, all numbers unchanged and `warped` False.
+2. Read-back, slanted separator: both anchors of the drawn line are kept (top and bottom x),
+   `left_cm` / `right_cm` are the gel-top values, neighbours stay untouched two-anchor lines.
+3. A separator drawn across part of the gel keeps exactly its own anchors: no extension to the
+   gel edges and no invented anchors; the lane span follows the anchors' midpoint rule and rows
+   outside the drawn segment extrapolate along it.
+4. Profile sampling: for a quad the integration span is L(y)..R(y) per row, with the same
    pixel-centre rule and the same y grid as before; a fixture is used where the old
    midpoint-of-the-ends rectangle would have swallowed ink from the neighbouring lane and the
    per-row quad does not. The scalar `lane_profile(...)` keeps behaving like the old one.
-4. Crossing separators: read-back refuses, names the offending pair of separators, and leaves
+5. Crossing separators: read-back refuses, names the offending pair of separators, and leaves
    the document byte-identical (no partial model).
-5. validate(): a quad that is too narrow at the top or at the bottom, and a quad whose two
-   edges cross, are refused; the old message for a degenerate rectangle is unchanged.
-6. Figure: the gel clip is a quadrilateral (not a rectangle); its top edge is the seam from the
+6. validate(): a quad that is too narrow at the top or at the bottom, and a quad whose two
+   edges cross, are refused; a folded side (anchor y not strictly increasing) is refused with
+   the lane and the side named.
+7. Figure: the gel clip is a quadrilateral (not a rectangle); its top edge is the seam from the
    top-row centres and its bottom edge the seam from the bottom-row centres, so a trimmed
    neighbour still splices by the midpoint rule; a lane label sits at the lane's gel-top centre.
-7. Regression: a rectangular model produces the geometry captured from the pre-change
+8. Regression: a rectangular model produces the geometry captured from the current
    implementation (fixture `ep-t27_rect_golden.json`), the clip stays a live rectangle, and a
    re-plan is empty.
-8. Sync: two trapezoids with the same bounding box but different vertices are distinguished
+9. Sync: two trapezoids with the same bounding box but different vertices are distinguished
    (the clip is reshaped to the new vertices), and the second plan is empty.
-9. Workbench IO: the export stays `version 1`; a rectangular export is byte-for-byte the old
-   one. A quad export carries the four optional keys, round-trips (import = no ops when the
-   document already matches), and refuses narrow / discontinuous / crossing quads. An old
-   rectangular export is still read as rectangles.
-10. fig.mw.json: quad lanes carry the four keys, `left_cm` / `right_cm` are the gel-top values,
-    and `notes` says the lane is a trapezoid with both extents. The rectangular report is
-    unchanged byte for byte, and the Profiles captions / axis are identical between the
-    rectangular and the trapezoid render.
-11. Writer: a quad model rendered by `workbench.add_workbench` / `figure.build_document` is
-    read back unchanged (slanted separators, no flattening), and re-planning that document is
-    empty. A model whose trapezoid degree is 0 (four keys present, both rows equal) produces the
-    same report and the same bytes as the plain rectangle.
+10. Workbench IO: the export is `version 2` and carries `left_points` / `right_points` only (no
+    `window`, no x aliases on the wire); a v1 payload is refused by version instead of being
+    silently reinterpreted. A slanted export round-trips (import = no ops when the document
+    already matches) and refuses narrow / discontinuous / crossing / malformed polylines.
+11. fig.mw.json: a flat trapezoid carries the four endpoint keys with `left_cm` / `right_cm` as
+    the gel-top values and no rectification note; a lane with a third anchor carries its
+    polylines, sets `warped: true` and gets the "2D 拉直" note. The rectangular report is
+    unchanged (it gained only `top_cm` / `bottom_cm` / `warped`), and the Profiles captions /
+    axis are identical between the rectangular and the trapezoid render.
+12. Writer: a quad model rendered by `workbench.add_workbench` / `figure.build_document` is
+    read back unchanged (slanted separators, no flattening, no `live`), every separator keeps
+    all of its anchors across a save/load round trip, and re-planning that document is empty.
+    A separator given a third anchor reads back with all three and raises `warped`. Flattening
+    the trapezoid produces the same bytes as the plain rectangle.
 
-Run:  PYTHONPATH=src python -m tests.test_lane_quad_acceptance
+Run:  PYTHONPATH=src python -m tests.gel.test_lane_quad_acceptance
 """
 import base64
 import copy
 import json
 import math
 import os
-import re
 import struct
 import zlib
+from collections import Counter
 
 from epcraft.figure import figure
 from epcraft.gel import lanes as lane_select
@@ -74,10 +85,27 @@ def _golden():
         return json.load(f)
 
 
+def _pts(ln, side):
+    """The lane's own anchors for one side (cm), as plain [x, y] lists."""
+    key = "left_points" if side == "left" else "right_points"
+    return [[float(p[0]), float(p[1])] for p in ln[key]]
+
+
+def _lane(left, right, trimmed=False):
+    """A lane dict in the model's shape; `warped` is re-derived here, not taken from the library."""
+    left = [[float(x), float(y)] for x, y in left]
+    right = [[float(x), float(y)] for x, y in right]
+    warped = (len(left) >= 3 or len(right) >= 3
+              or abs(left[0][1] - right[0][1]) > 1e-4
+              or abs(left[-1][1] - right[-1][1]) > 1e-4)
+    return {"left_points": left, "right_points": right,
+            "left_cm": left[0][0], "right_cm": right[0][0],
+            "warped": warped, "trimmed": bool(trimmed)}
+
+
 def _tops(model):
     """Refresh the stored gel-top centres so a slanted model's ep-meta is self-consistent."""
-    model["meta"]["prev_centres_cm"] = [round((ln.get("left_top_cm", ln["left_cm"])
-                                               + ln.get("right_top_cm", ln["right_cm"])) / 2.0, 4)
+    model["meta"]["prev_centres_cm"] = [round((_pts(ln, "left")[0][0] + _pts(ln, "right")[0][0]) / 2.0, 4)
                                         for ln in model["lanes"]]
     return model
 
@@ -90,10 +118,11 @@ def _model_quad():
     """Golden rectangular model with separators 3 (and therefore lanes 2/3) slanted 2.30 → 2.60."""
     g = _golden()
     model = copy.deepcopy(g["model"])
-    model["lanes"][1] = dict(model["lanes"][1], left_top_cm=1.25, left_bottom_cm=1.25,
-                            right_top_cm=2.30, right_bottom_cm=2.60)
-    model["lanes"][2] = dict(model["lanes"][2], left_top_cm=2.30, left_bottom_cm=2.60,
-                            right_top_cm=3.35, right_bottom_cm=3.35)
+    H = float(model["gel"]["height_cm"])
+    model["lanes"][1] = _lane([[1.25, 0.0], [1.25, H]], [[2.30, 0.0], [2.60, H]],
+                              trimmed=model["lanes"][1]["trimmed"])
+    model["lanes"][2] = _lane([[2.30, 0.0], [2.60, H]], [[3.35, 0.0], [3.35, H]],
+                              trimmed=model["lanes"][2]["trimmed"])
     return _tops(model)
 
 
@@ -101,12 +130,24 @@ def _model_quad_swapped():
     """Same bounding box as _model_quad, opposite slant: 2.60 at the top, 2.30 at the bottom.
 
     `left_cm` / `right_cm` are the gel-top values, so they move with the top row (the contract)."""
-    model = copy.deepcopy(_golden()["model"])
-    model["lanes"][1] = dict(model["lanes"][1], left_cm=1.25, left_top_cm=1.25, left_bottom_cm=1.25,
-                            right_cm=2.60, right_top_cm=2.60, right_bottom_cm=2.30)
-    model["lanes"][2] = dict(model["lanes"][2], left_cm=2.60, left_top_cm=2.60, left_bottom_cm=2.30,
-                            right_top_cm=3.35, right_bottom_cm=3.35)
+    g = _golden()
+    model = copy.deepcopy(g["model"])
+    H = float(model["gel"]["height_cm"])
+    model["lanes"][1] = _lane([[1.25, 0.0], [1.25, H]], [[2.60, 0.0], [2.30, H]],
+                              trimmed=model["lanes"][1]["trimmed"])
+    model["lanes"][2] = _lane([[2.60, 0.0], [2.30, H]], [[3.35, 0.0], [3.35, H]],
+                              trimmed=model["lanes"][2]["trimmed"])
     return _tops(model)
+
+
+def _model_third_anchor():
+    """Golden model with separator 3 bent through a middle anchor (2.30 → 2.45 → 2.60)."""
+    m = _model_rect()
+    H = float(m["gel"]["height_cm"])
+    sep = [[2.30, 0.0], [2.45, H / 2.0], [2.60, H]]
+    m["lanes"][1] = _lane([[1.25, 0.0], [1.25, H]], sep, trimmed=m["lanes"][1]["trimmed"])
+    m["lanes"][2] = _lane(sep, [[3.35, 0.0], [3.35, H]], trimmed=m["lanes"][2]["trimmed"])
+    return _tops(m)
 
 
 def _png_gray(w, h, value=230):
@@ -136,12 +177,13 @@ def _model_fifteen(trim=(1, 15)):
     `trim` is 1-based. The default trims only the two outer lanes, so lanes 2–14 form one run; the
     internal-gap fixture passes e.g. (1, 8, 15) to leave a trimmed lane between two runs."""
     n = 15
+    H = 3.0
     edges = [float(i) for i in range(n + 1)]
     names = ["M"] + [str(i) for i in range(1, n)]
-    lanes = [{"left_cm": edges[i], "right_cm": edges[i + 1], "trimmed": (i + 1) in trim}
+    lanes = [_lane([[edges[i], 0.0], [edges[i], H]], [[edges[i + 1], 0.0], [edges[i + 1], H]],
+                   trimmed=(i + 1) in trim)
              for i in range(n)]
-    return {"gel": {"width_cm": 15.0, "height_cm": 3.0},
-            "window": {"top_cm": 0.0, "bottom_cm": 3.0},
+    return {"gel": {"width_cm": 15.0, "height_cm": H},
             "lanes": lanes,
             "bands": [{"mw": 100.0, "y_cm": 0.6}, {"mw": 50.0, "y_cm": 1.4},
                       {"mw": 25.0, "y_cm": 2.2}],
@@ -153,13 +195,24 @@ def _model_fifteen(trim=(1, 15)):
 
 
 def _bounds(ln, y_cm, height_cm):
-    """Independent re-derivation of the lane edge positions at one row (rect = constant)."""
-    lt = ln.get("left_top_cm", ln["left_cm"])
-    rt = ln.get("right_top_cm", ln["right_cm"])
-    lb = ln.get("left_bottom_cm", ln["left_cm"])
-    rb = ln.get("right_bottom_cm", ln["right_cm"])
-    t = 0.0 if height_cm <= 0 else float(y_cm) / float(height_cm)
-    return lt + (lb - lt) * t, rt + (rb - rt) * t
+    """Independent re-derivation of the lane edge positions at one row.
+
+    Piecewise linear along each side, extrapolating along the first / last segment outside the
+    anchors' own y range (the same rule the sampler uses). `height_cm` is accepted for signature
+    parity with the old fixture helper; the anchors carry their own y, so it is not used."""
+    def x_at(side):
+        pts = _pts(ln, side)
+        y = float(y_cm)
+        if y <= pts[0][1]:
+            a, b = pts[0], pts[1]
+        elif y >= pts[-1][1]:
+            a, b = pts[-2], pts[-1]
+        else:
+            a, b = next((a, b) for a, b in zip(pts, pts[1:]) if a[1] <= y <= b[1])
+        if abs(b[1] - a[1]) <= 1e-12:
+            return a[0]
+        return a[0] + (b[0] - a[0]) * (y - a[1]) / (b[1] - a[1])
+    return x_at("left"), x_at("right")
 
 
 def _row_span(a_cm, b_cm, n, ppc):
@@ -180,18 +233,15 @@ def _centres(model, y_cm, height_cm):
 def _expected_segs(model, keep, gap_cm):
     """Independent re-derivation of the Figure strips.
 
-    Boundaries are the lanes' **own** edges (`left_cm` / `right_cm` at the gel-top row, and the
-    `*_bottom_cm` pair at the gel-bottom row) — the canvas-pipeline spec §7 rule that drops the gel
-    outside the lane grid. (This used to be the midpoints between adjacent lane centres, which kept
-    the outer margins; the change is deliberate and the width assertion below pins it.) The gel image
-    is placed at `dst − src_x0_top`, so source x maps to `dst + (x − src_x0_top)`; a strip therefore
-    occupies `dst .. dst + (t1 − t0)` at the top and `dst + (b0 − t0) .. dst + (b1 − t0)` at the
-    bottom. The splice gap is derived **per row**: the next strip starts far enough right that the
-    narrowest of the two gaps (top/bottom) is exactly `gap_cm`, so slanted strips never overlap."""
-    H = float(model["gel"]["height_cm"])
+    Boundaries are the lanes' **own** edges: the first anchors of the run's two sides at the gel
+    top, the last anchors at the gel bottom (canvas-pipeline spec §7 rule that drops the gel outside
+    the lane grid). The gel image is placed at `dst − src_x0_top`, so source x maps to
+    `dst + (x − src_x0_top)`; a strip therefore occupies `dst .. dst + (t1 − t0)` at the top and
+    `dst + (b0 − t0) .. dst + (b1 − t0)` at the bottom. The splice gap is derived **per row**: the
+    next strip starts far enough right that the narrowest of the two gaps (top/bottom) is exactly
+    `gap_cm`, so slanted strips never overlap."""
     W = float(model["gel"]["width_cm"])
-    ct, cb = _centres(model, 0.0, H), _centres(model, H, H)     # 只用于自证顺序
-    n = len(ct)
+    n = len(model["lanes"])
     ks = sorted(set(int(k) for k in keep))
     runs = []
     for k in ks:
@@ -201,13 +251,9 @@ def _expected_segs(model, keep, gap_cm):
             runs.append([k])
 
     def edge(where, first, last, last_index):
-        row = "top" if where == "top" else "bottom"
         def side(ln, which):
-            if row == "top":
-                return float({"left": ln.get("left_top_cm", ln["left_cm"]),
-                              "right": ln.get("right_top_cm", ln["right_cm"])}[which])
-            return float({"left": ln.get("left_bottom_cm", ln["left_cm"]),
-                          "right": ln.get("right_bottom_cm", ln["right_cm"])}[which])
+            pts = _pts(ln, which)
+            return float(pts[0][0] if where == "top" else pts[-1][0])
         return side(model["lanes"][first - 1], "left"), side(model["lanes"][last - 1], "right")
 
     out, prev, cursor = [], None, 0.0
@@ -370,26 +416,20 @@ def _wb_for(model, png):
 def _slant_doc(sep_index, x_top, x_bottom, window=None):
     """Golden Workbench document with one separator re-drawn through two explicit points.
 
-    sep_index is 1-based over the lanes-layer separators, left to right. window = (top_cm, bottom_cm)
-    moves the two window lines too, so the separator can be drawn across a window narrower than the
-    gel (the read-back then has to extend it along its own line to y = 0 and y = H)."""
+    sep_index is 1-based over the lanes-layer separators, left to right. window = (top_cm,
+    bottom_cm) is the y range of the **drawn segment**: a separator that only spans part of the
+    gel is a legitimate polyline now (there is no window layer left to extend it to), so the
+    read-back has to keep exactly those two anchors."""
     g = _golden()
     doc = copy.deepcopy(g["wb_doc"])
     gx, gy = 14.0 + workbench.MARGIN_CM * PT, workbench.MARGIN_CM * PT
-    win = window or (g["model"]["window"]["top_cm"], g["model"]["window"]["bottom_cm"])
-    if window:
-        wl = vc_file.lay_children(vc_file.layer_by_name(doc, "window"))
-        for node, cm in zip(sorted(wl, key=lambda n: vc_file.line_ends(n)[0][1]), win):
-            (x0, _y0), (x1, _y1) = vc_file.line_ends(node)
-            node["kind"]["path"]["subpaths"][0]["anchors"] = [{"p": [x0, gy + cm * PT]},
-                                                             {"p": [x1, gy + cm * PT]}]
+    top, bottom = window or (0.0, float(g["model"]["gel"]["height_cm"]))
     nodes = sorted(vc_file.lay_children(vc_file.layer_by_name(doc, "lanes")),
-                   key=lambda n: vc_file.line_ends(n)[0][0])
+                   key=lambda n: vc_file.path_points(n)[0][0])
     node = nodes[sep_index - 1]
-    top, bottom = win
     node["kind"]["path"]["subpaths"][0]["anchors"] = [
         {"p": [gx + x_top * PT, gy + top * PT]}, {"p": [gx + x_bottom * PT, gy + bottom * PT]}]
-    return doc, (gx, gy), win
+    return doc, (gx, gy), (top, bottom)
 
 
 # ---------------------------------------------------------------- 1. read-back, rectangle
@@ -400,8 +440,13 @@ def check_rect_readback_is_unchanged():
     assert notes == [], notes
     assert model["lanes"] == g["model"]["lanes"], (model["lanes"], g["model"]["lanes"])
     for ln in model["lanes"]:
-        assert set(ln) == {"left_cm", "right_cm", "trimmed"}, \
-            "矩形泳道不该多出键：%r" % (ln,)
+        assert set(ln) == {"left_points", "right_points", "left_cm", "right_cm", "warped", "trimmed"}, \
+            "矩形泳道的键不对：%r" % (ln,)
+        assert ln["warped"] is False, "矩形泳道不该标 warped：%r" % (ln,)
+        assert len(ln["left_points"]) == 2 and len(ln["right_points"]) == 2, ln
+        assert _near(ln["left_cm"], ln["left_points"][0][0]) and \
+            _near(ln["right_cm"], ln["right_points"][0][0]), ln
+    assert "window" not in g["model"], "模型里还有全局 window：%r" % (g["model"].get("window"),)
     assert workbench.centres(model) == g["model"]["meta"]["prev_centres_cm"], \
         (workbench.centres(model), g["model"]["meta"]["prev_centres_cm"])
     assert workbench.validate(model) == [], workbench.validate(model)
@@ -422,17 +467,21 @@ def check_slant_readback_keeps_both_ends():
     H = model["gel"]["height_cm"]
     l2, l3 = model["lanes"][1], model["lanes"][2]
     for ln, lt, lb, rt, rb in ((l2, 1.25, 1.25, 2.30, 2.60), (l3, 2.30, 2.60, 3.35, 3.35)):
-        for key, want in (("left_top_cm", lt), ("left_bottom_cm", lb),
-                          ("right_top_cm", rt), ("right_bottom_cm", rb)):
-            assert key in ln, "斜线夹出的泳道缺 %s：%r" % (key, ln)
-            assert _near(ln[key], want), "%s = %r，应为 %r（%r）" % (key, ln[key], want, ln)
+        assert _near(_pts(ln, "left")[0][0], lt) and _near(_pts(ln, "left")[-1][0], lb), ln
+        assert _near(_pts(ln, "right")[0][0], rt) and _near(_pts(ln, "right")[-1][0], rb), ln
+        # the anchors are the drawn ends: top at y=0, bottom at y=H
+        assert _near(_pts(ln, "left")[0][1], 0.0) and _near(_pts(ln, "left")[-1][1], H), ln
         assert _near(ln["left_cm"], lt) and _near(ln["right_cm"], rt), \
             "left_cm/right_cm 应是胶顶（y=0）值：%r" % (ln,)
+        assert ln["warped"] is False, "平顶平底的 2 点梯形不该标 warped：%r" % (ln,)
     # both ends differ: the lane really is a trapezoid, not a constant width
-    assert not _near(l2["right_top_cm"], l2["right_bottom_cm"]), l2
-    # untouched neighbours keep the old three keys
+    assert not _near(_pts(l2, "right")[0][0], _pts(l2, "right")[-1][0]), l2
+    # untouched neighbours keep two vertical anchors
     for i in (0, 3):
-        assert set(model["lanes"][i]) == {"left_cm", "right_cm", "trimmed"}, model["lanes"][i]
+        ln = model["lanes"][i]
+        assert len(_pts(ln, "left")) == 2 and len(_pts(ln, "right")) == 2, ln
+        assert _near(_pts(ln, "left")[0][0], _pts(ln, "left")[-1][0]) and \
+            _near(_pts(ln, "right")[0][0], _pts(ln, "right")[-1][0]), ln
     # per-row bounds are the linear interpolation of the two ends
     for y in (0.0, 0.7, 1.25, H):
         lo, hi = workbench.lane_bounds(l3, y, H)
@@ -442,21 +491,32 @@ def check_slant_readback_keeps_both_ends():
         assert _near(workbench.lane_centre_at(l3, y, H), want), (y, workbench.lane_centre_at(l3, y, H), want)
 
 
-def check_window_only_separator_is_extended_along_its_line():
-    """A separator drawn only across a window inside the gel is extended along its own line."""
+def check_partial_separator_keeps_its_own_anchors():
+    """A separator drawn across part of the gel is kept as drawn: anchors are never invented.
+
+    The old model extended such a separator along its own line to the window's y = 0 / y = H.
+    There is no window any more: the polyline is the geometry, its lane span is the midpoint of
+    the two sides' first / last anchors, and rows outside the segment extrapolate along it."""
+    g = _golden()
     doc, (gx, gy), (top, bottom) = _slant_doc(3, 2.30, 2.60, window=(0.40, 2.60))
     model, notes = workbench.from_document(doc)
     assert notes == [], notes
     H = model["gel"]["height_cm"]
-    t = (top, 2.30), (bottom, 2.60)                    # the drawn segment's own two points
-    slope = (2.60 - 2.30) / (2.60 - 0.40)
-    want_top = 2.30 - slope * 0.40                     # extended to y = 0
-    want_bottom = 2.60 + slope * (H - 2.60)            # extended to y = H
-    l3 = model["lanes"][2]
-    assert _near(l3["left_top_cm"], want_top, 2e-3), (l3, want_top)
-    assert _near(l3["left_bottom_cm"], want_bottom, 2e-3), (l3, want_bottom)
-    l2 = model["lanes"][1]
-    assert _near(l2["right_top_cm"], want_top, 2e-3) and _near(l2["right_bottom_cm"], want_bottom, 2e-3), l2
+    l2, l3 = model["lanes"][1], model["lanes"][2]
+    for ln in (l2, l3):
+        assert len(_pts(ln, "left")) == 2 and len(_pts(ln, "right")) == 2, \
+            "读回给分隔线补了锚点：%r" % (ln,)
+    assert _pts(l3, "left") == [[2.30, top], [2.60, bottom]], _pts(l3, "left")
+    assert _pts(l2, "right") == _pts(l3, "left"), (l2, l3)
+    assert _near(l3["left_cm"], 2.30) and _near(l2["right_cm"], 2.30), (l3["left_cm"], l2["right_cm"])
+    # the analysis span is the midpoint of the two sides' first / last anchors (spec §3.3)
+    assert workbench.lane_span_cm(l3) == ((top + 0.0) / 2.0, (bottom + H) / 2.0), workbench.lane_span_cm(l3)
+    # rows outside the drawn segment extrapolate along that segment, without new anchors
+    slope = (2.60 - 2.30) / (bottom - top)
+    assert _near(workbench.lane_bounds(l3, 0.0)[0], 2.30 - slope * top, 2e-3), workbench.lane_bounds(l3, 0.0)
+    assert _near(workbench.lane_bounds(l3, H)[0], 2.60 + slope * (H - bottom), 2e-3), \
+        workbench.lane_bounds(l3, H)
+    assert workbench.validate(model) == [], workbench.validate(model)
 
 
 # ---------------------------------------------------------------- 3. per-row profile
@@ -473,9 +533,7 @@ def _discriminating_case():
     for y in range(int(math.ceil(0.30 * PPC)), int(math.floor(0.80 * PPC)) + 1):
         for x in range(int(math.ceil(2.40 * PPC)), int(math.floor(2.43 * PPC)) + 1):
             gray[y * w + x] = 25
-    lane = {"left_cm": 1.25, "right_cm": 2.30, "trimmed": False,
-            "left_top_cm": 1.25, "left_bottom_cm": 1.25,
-            "right_top_cm": 2.30, "right_bottom_cm": 2.58}
+    lane = _lane([[1.25, 0.0], [1.25, H]], [[2.30, 0.0], [2.58, H]])
     return gray, w, h, PPC, lane, W, H
 
 
@@ -494,8 +552,8 @@ def check_quad_profile_is_per_row():
     bad = [(ys[i], gs[i], want[i]) for i in range(len(gs)) if abs(gs[i] - want[i]) > 1e-9]
     assert not bad, "每行积分区间不是 L(y)..R(y)：%r" % (bad[:5],)
     # the fixture really is discriminating: the old midpoint rectangle would take the neighbour's ink
-    old_hi = (lane["right_top_cm"] + lane["right_bottom_cm"]) / 2.0      # 2.44, what the bug did
-    xa, xb = _row_span(lane["left_cm"], old_hi, w, ppc)
+    old_hi = (2.30 + 2.58) / 2.0                         # 2.44, what the bug did
+    xa, xb = _row_span(1.25, old_hi, w, ppc)
     worst = None
     for i, y in enumerate(ys):
         if not (0.30 <= y <= 0.80):
@@ -513,7 +571,7 @@ def check_quad_profile_is_per_row():
         [(ys[i], gs[i]) for i in inside if abs(gs[i] - 205.0) >= 1e-9][:3]
     # a constant-width (rectangle) lane still returns a constant width profile: the row spans are
     # identical at every y, i.e. the sampler did not turn every lane into a trapezoid
-    rect_lane = {"left_cm": 1.25, "right_cm": 2.44, "trimmed": False}
+    rect_lane = _lane([[1.25, 0.0], [1.25, H]], [[2.44, 0.0], [2.44, H]])
     ys_r, gs_r = profiles.sample_lane(gray, w, h, ppc, rect_lane, 0.0, H)
     xa, xb = _row_span(1.25, 2.44, w, ppc)
     want_r = [sum(gray[i * w + x] for x in range(xa, xb + 1)) / float(xb - xa + 1) for i in range(h)]
@@ -529,8 +587,8 @@ def check_lane_profile_scalars_still_work():
     want = [sum(gray[i * w + x] for x in range(xa, xb + 1)) / float(xb - xa + 1) for i in range(h)]
     assert all(_near(a, b, 1e-9) for a, b in zip(gs, want)), "标量入口的剖面变了"
     # a rectangle passed as a lane dict samples exactly like the scalars
-    ys2, gs2 = profiles.sample_lane(gray, w, h, ppc, {"left_cm": 1.25, "right_cm": 2.44, "trimmed": False},
-                                    0.0, H)
+    ys2, gs2 = profiles.sample_lane(
+        gray, w, h, ppc, _lane([[1.25, 0.0], [1.25, H]], [[2.44, 0.0], [2.44, H]]), 0.0, H)
     assert (ys2, gs2) == (ys, gs), "矩形泳道字典与标量入口的剖面不一致"
 
 
@@ -542,7 +600,7 @@ def _crossing_doc():
     doc = copy.deepcopy(g["wb_doc"])
     gx, gy = 14.0 + workbench.MARGIN_CM * PT, workbench.MARGIN_CM * PT
     nodes = sorted(vc_file.lay_children(vc_file.layer_by_name(doc, "lanes")),
-                   key=lambda n: vc_file.line_ends(n)[0][0])
+                   key=lambda n: vc_file.path_points(n)[0][0])
     for node, (x_top, x_bottom) in ((nodes[2], (2.30, 3.50)), (nodes[3], (3.35, 2.10))):
         node["kind"]["path"]["subpaths"][0]["anchors"] = [
             {"p": [gx + x_top * PT, gy]}, {"p": [gx + x_bottom * PT, gy + 3.0 * PT]}]
@@ -556,11 +614,12 @@ def check_crossing_separators_refuse_and_change_nothing():
     assert ("相交" in msg) or ("交叉" in msg) or ("交错" in msg), msg
     assert json.dumps(doc, sort_keys=True) == before, "报错时改了文档"
     # validate() on the equivalent model says the same thing (it returns the list, never raises)
-    model = _golden()["model"]
-    crossed = copy.deepcopy(model)
-    crossed["lanes"][2].update(left_top_cm=2.30, left_bottom_cm=3.50,
-                               right_top_cm=3.35, right_bottom_cm=2.10)
-    crossed["lanes"][3].update(left_top_cm=3.35, left_bottom_cm=2.10)
+    H = 3.0
+    crossed = copy.deepcopy(_model_rect())
+    crossed["lanes"][1]["right_points"] = [[2.30, 0.0], [3.50, H]]
+    crossed["lanes"][2]["left_points"] = [[2.30, 0.0], [3.50, H]]
+    crossed["lanes"][2]["right_points"] = [[3.35, 0.0], [2.10, H]]
+    crossed["lanes"][3]["left_points"] = [[3.35, 0.0], [2.10, H]]
     msg = _errors(crossed)
     assert "3" in msg and "4" in msg, msg
     assert ("相交" in msg) or ("交叉" in msg) or ("交错" in msg), msg
@@ -572,7 +631,7 @@ def check_non_crossing_slant_is_accepted():
     doc = copy.deepcopy(g["wb_doc"])
     gx, gy = 14.0 + workbench.MARGIN_CM * PT, workbench.MARGIN_CM * PT
     nodes = sorted(vc_file.lay_children(vc_file.layer_by_name(doc, "lanes")),
-                   key=lambda n: vc_file.line_ends(n)[0][0])
+                   key=lambda n: vc_file.path_points(n)[0][0])
     for node, (x_top, x_bottom) in ((nodes[2], (2.20, 2.55)), (nodes[3], (3.35, 3.60))):
         node["kind"]["path"]["subpaths"][0]["anchors"] = [
             {"p": [gx + x_top * PT, gy]}, {"p": [gx + x_bottom * PT, gy + 3.0 * PT]}]
@@ -580,8 +639,8 @@ def check_non_crossing_slant_is_accepted():
     assert notes == [], notes
     assert not workbench.validate(model), workbench.validate(model)
     l3 = model["lanes"][2]
-    assert _near(l3["left_top_cm"], 2.20) and _near(l3["left_bottom_cm"], 2.55), l3
-    assert _near(l3["right_top_cm"], 3.35) and _near(l3["right_bottom_cm"], 3.60), l3
+    assert _near(_pts(l3, "left")[0][0], 2.20) and _near(_pts(l3, "left")[-1][0], 2.55), l3
+    assert _near(_pts(l3, "right")[0][0], 3.35) and _near(_pts(l3, "right")[-1][0], 3.60), l3
 
 
 # ---------------------------------------------------------------- 5. validate rules
@@ -590,27 +649,38 @@ def check_validate_quad_rules():
     m = _model_quad()
     assert _errors(m) == "", _errors(m)
     narrow_top = copy.deepcopy(m)
-    narrow_top["lanes"][2].update(left_top_cm=3.34, left_cm=3.34)      # 3.34 → 3.35 at the top = 0.01 cm
+    # separator 3's top anchor moved right: the top edge of lane 3 is 3.34 → 3.35 = 0.01 cm
+    for i, side in ((1, "right"), (2, "left")):
+        narrow_top["lanes"][i][side + "_points"][0][0] = 3.34
+        narrow_top["lanes"][i][side + "_cm"] = 3.34
     msg = _errors(narrow_top)
     assert "泳道 3" in msg and "几乎重合" in msg, msg
     assert "上边" in msg or "胶顶" in msg, msg
     narrow_bottom = copy.deepcopy(m)
-    narrow_bottom["lanes"][1].update(right_bottom_cm=1.26)             # 1.25 → 1.26 at the bottom = 0.01 cm
+    # the bottom edge of lane 2 is 1.25 → 1.26 = 0.01 cm
+    for i, side in ((1, "right"), (2, "left")):
+        narrow_bottom["lanes"][i][side + "_points"][-1][0] = 1.26
     msg = _errors(narrow_bottom)
     assert "泳道 2" in msg and "几乎重合" in msg, msg
     assert "下边" in msg or "胶底" in msg, msg
     crossed = copy.deepcopy(m)
-    crossed["lanes"][2].update(left_top_cm=2.30, left_bottom_cm=3.50,
-                               right_top_cm=3.35, right_bottom_cm=2.10)
+    H = float(crossed["gel"]["height_cm"])
+    crossed["lanes"][1]["right_points"] = [[2.30, 0.0], [3.50, H]]
+    crossed["lanes"][2]["left_points"] = [[2.30, 0.0], [3.50, H]]
+    crossed["lanes"][2]["right_points"] = [[3.35, 0.0], [2.10, H]]
+    crossed["lanes"][3]["left_points"] = [[3.35, 0.0], [2.10, H]]
     msg = _errors(crossed)
     assert "3" in msg and "4" in msg, msg
     assert ("相交" in msg) or ("交叉" in msg) or ("交错" in msg), msg
-    # the old rectangle message stays exactly as it was (no 上边/下边 words)
+    # a collapsed rectangle is reported per row now (both anchor rows are named), and the old
+    # "delete the extra separator" advice stays
     rect = copy.deepcopy(_model_rect())
-    rect["lanes"][1]["right_cm"] = 1.26
+    for i, side in ((1, "right"), (2, "left")):
+        rect["lanes"][i][side + "_points"] = [[1.26, p[1]] for p in _pts(rect["lanes"][i], side)]
+        rect["lanes"][i][side + "_cm"] = 1.26
     msg = _errors(rect)
-    assert "泳道 2 的两条边线几乎重合" in msg and "删掉多出来的那条线" in msg, msg
-    assert "上边" not in msg and "下边" not in msg, msg
+    assert "泳道 2 的上边几乎重合" in msg and "泳道 2 的下边几乎重合" in msg, msg
+    assert "删掉多出来的那条线" in msg, msg
 
 
 # ---------------------------------------------------------------- 6/7. Figure
@@ -655,10 +725,10 @@ def check_quad_clip_and_seams():
     # the gel outside the lanes is dropped): 2.30 at the top, 2.60 at the bottom. Relative to the
     # Figure gel origin it sits at (2.30 − 0.20) = 2.10 and (2.60 − 0.20) = 2.40 cm, because the
     # strip starts at lane 1's left edge (0.20), not at the gel edge (0.0).
-    ct, cb = _centres(model, 0.0, model["gel"]["height_cm"]), \
-        _centres(model, model["gel"]["height_cm"], model["gel"]["height_cm"])
+    ct = _centres(model, 0.0, model["gel"]["height_cm"])
+    cb = _centres(model, model["gel"]["height_cm"], model["gel"]["height_cm"])
     assert _near((ct[1] + ct[2]) / 2.0, 2.30) and _near((cb[1] + cb[2]) / 2.0, 2.45), (ct, cb)
-    left_cm = float(model["lanes"][0].get("left_top_cm", model["lanes"][0]["left_cm"]))
+    left_cm = float(_pts(model["lanes"][0], "left")[0][0])
     assert _near(left_cm, 0.20), left_cm
     tl, tr, br, bl = _clip_anchors(segs[0])
     assert _near((tr[0] - gx) / PT, 2.30 - left_cm), (tr, left_cm)
@@ -689,11 +759,14 @@ def check_splice_gap_never_overlaps_trapezoid_strips():
 
 def _model_double_slant():
     """Separators 2 (1.25 → 1.05) and 3 (2.30 → 2.60) both slanted: lane 2's top centre is not the
-    average of its two ends, so a label anchored anywhere but the gel-top row lands elsewhere."""
+    average of its four corners, so a label anchored anywhere but the gel-top row lands elsewhere."""
     m = _model_quad()
-    m["lanes"][0] = dict(m["lanes"][0], right_top_cm=1.25, right_bottom_cm=1.05)
-    m["lanes"][1].update(left_top_cm=1.25, left_bottom_cm=1.05, left_cm=1.25)
-    return m
+    H = float(m["gel"]["height_cm"])
+    m["lanes"][0] = _lane([[0.20, 0.0], [0.20, H]], [[1.25, 0.0], [1.05, H]],
+                          trimmed=m["lanes"][0]["trimmed"])
+    m["lanes"][1] = _lane([[1.25, 0.0], [1.05, H]], [[2.30, 0.0], [2.60, H]],
+                          trimmed=m["lanes"][1]["trimmed"])
+    return _tops(m)
 
 
 def check_lane_label_sits_at_top_centre():
@@ -707,13 +780,13 @@ def check_lane_label_sits_at_top_centre():
               if n["kind"].get("type") == "text"}
     want, _w = _expected_segs(model, [1, 2, 4], figure.SPLICE_GAP_CM)
     ct = _centres(model, 0.0, model["gel"]["height_cm"])
-    average = [(ln.get("left_cm", ln.get("left_top_cm")) + ln.get("right_cm", ln.get("right_top_cm"))) / 2.0
-               for ln in model["lanes"]]
+    average = [(_pts(ln, "left")[0][0] + _pts(ln, "left")[-1][0]
+                + _pts(ln, "right")[0][0] + _pts(ln, "right")[-1][0]) / 4.0 for ln in model["lanes"]]
     for lane in (1, 2, 4):
         seg = [x for x in want if lane in x["lanes"]][0]
         want_x = gx + (seg["dst"] + (ct[lane - 1] - seg["t0"])) * PT
         got = labels["label lane %d" % lane]["x"]
-        assert _near(got, want_x, 0.02), "泳道 %d 标签 x = %r，应为胶顶中心 %r（中段中心 %r）" % (
+        assert _near(got, want_x, 0.02), "泳道 %d 标签 x = %r，应为胶顶中心 %r（四角中心 %r）" % (
             lane, got, want_x, gx + (seg["dst"] + (average[lane - 1] - seg["t0"])) * PT)
     # the trimmed lane keeps no label
     assert "label lane 3" not in labels, sorted(labels)
@@ -840,7 +913,7 @@ def check_spec_10_6_fifteen_lanes_trim_ends():
     assert sorted(labels) == list(range(2, 15)), "Figure 上的泳道号不对：%r" % (sorted(labels),)
     # the rendered gel is the kept lanes' own boundaries
     tl, tr, br, bl = _clip_anchors(segs[0])
-    want_cm = sum(ln["right_cm"] - ln["left_cm"] for ln in model["lanes"][1:14])
+    want_cm = sum(_pts(ln, "right")[0][0] - _pts(ln, "left")[0][0] for ln in model["lanes"][1:14])
     assert _near((tr[0] - tl[0]) / PT, want_cm, 1e-6), \
         "Figure 胶段宽 %.6f cm，应为 Σ 泳道宽 %.6f cm" % ((tr[0] - tl[0]) / PT, want_cm)
     assert _near((br[0] - bl[0]) / PT, want_cm, 1e-6)          # rectangular lanes: same at the bottom
@@ -888,7 +961,7 @@ def check_spec_10_6_internal_trim_keeps_gap():
     labels = _lane_labels(doc)
     assert sorted(labels) == [i for i in range(2, 15) if i != 8], "中间的 8 号没 trim 掉：%r" % (sorted(labels),)
     # output width = Σ kept lane widths + one 0.15 cm gap, within 1 px at the 300 dpi export
-    want_cm = sum(ln["right_cm"] - ln["left_cm"] for ln in model["lanes"][1:14]
+    want_cm = sum(_pts(ln, "right")[0][0] - _pts(ln, "left")[0][0] for ln in model["lanes"][1:14]
                   if not ln["trimmed"]) + figure.SPLICE_GAP_CM
     got_px = (b[1][0] - a[0][0]) / 72.0 * 300.0
     want_px = want_cm / 2.54 * 300.0
@@ -904,17 +977,16 @@ def check_rect_render_is_unchanged():
     implementation, which cut segments at the midpoints between neighbouring lane centres and so
     kept the gel margins left of lane 1 and right of the last lane. canvas-pipeline spec §7 drops
     that gel: a rectangular run is now exactly `left_cm(第 1 道) .. right_cm(最后一道)`. The stored
-    `fig_layers` fixture is therefore stale for the Figure — the Workbench writer (which this check
-    still guards byte for byte) did not change, and the new rule is re-derived from the model here.
-    """
+    `fig_layers` reduction is re-captured with the polyline model, so the whole Figure is compared
+    again (the Workbench writer was already guarded byte for byte by `wb_layers`)."""
     g = _golden()
     png = base64.b64decode(g["png1_b64"])
     model = _model_rect()
     doc, _doc = _fig_for(model, g["report"], png)
     keep = [i for i, ln in enumerate(model["lanes"], 1) if not ln["trimmed"]]
     want, gel_w = _expected_segs(model, keep, figure.SPLICE_GAP_CM)
-    first, last = model["lanes"][0], model["lanes"][-1]
-    assert _near(gel_w, sum(ln["right_cm"] - ln["left_cm"] for ln in model["lanes"] if not ln["trimmed"])
+    assert _near(gel_w, sum(_pts(ln, "right")[0][0] - _pts(ln, "left")[0][0]
+                            for ln in model["lanes"] if not ln["trimmed"])
                  + (len(want) - 1) * figure.SPLICE_GAP_CM), gel_w
     segs = _segs(doc)
     assert len(segs) == len(want), [n["name"] for n in segs]
@@ -933,9 +1005,10 @@ def check_rect_render_is_unchanged():
         clip = next(c for c in node["kind"]["children"] if c["kind"].get("clipping"))
         assert clip["kind"]["live"].get("shape") == "rectangle", \
             "矩形情况下的剪切路径成了普通路径：%r" % (clip["kind"].get("live"),)
-    # the Workbench writer is unchanged too
+    # the Workbench writer is captured too (and the whole Figure, re-captured for polyline lanes)
     wbdoc, _d = _wb_for(model, png)
     _compare_reduced(_reduced(wbdoc), g["wb_layers"], "Workbench")
+    _compare_reduced(_reduced(doc), g["fig_layers"], "Figure")
     # and re-planning the unchanged document does nothing
     ops, _meta = figure.plan_sync(doc, model, g["report"])
     assert ops == [], ops[:3]
@@ -976,28 +1049,33 @@ def check_sync_distinguishes_equal_bbox_trapezoids():
 
 # ---------------------------------------------------------------- 9. IO
 
-def check_io_backwards_compatible():
+def check_io_export_is_points_only_v2():
+    """The wire format is the polyline model: version 2, left_points / right_points, no window.
+
+    The old check pinned `version 1` plus the four `*_top_cm` keys and read a v1 payload as
+    rectangles. The clean break (spec §2.2 / §6.1) removes that shape, so the equivalent checks
+    are: the export carries the anchors and no aliases / window, the round trip is op-free, and a
+    v1 payload is refused by version instead of being silently reinterpreted."""
     g = _golden()
     model, _n = workbench.from_document(g["wb_doc"])
     ex = json.loads(json.dumps(workbench_io.build_export(g["wb_doc"], model)))
     assert ex == g["export"], "矩形导出的 JSON 变了：\n%r\n%r" % (ex, g["export"])
+    assert ex["version"] == 2, ex["version"]
+    assert "window" not in ex, sorted(ex)
     for ln in ex["lanes"]:
-        assert set(ln) == {"left_cm", "right_cm", "trimmed", "name"}, \
-            "矩形导出的泳道多了键：%r" % (ln,)
-    assert ex["version"] == 1, ex["version"]
+        assert set(ln) == {"left_points", "right_points", "trimmed", "name"}, \
+            "导出泳道多了键：%r" % (ln,)
+        assert len(ln["left_points"]) >= 2 and len(ln["right_points"]) >= 2, ln
     good = workbench_io.validate_export(ex, model)
-    assert set(good["lanes"][0]) >= {"left_cm", "right_cm", "trimmed"}, good["lanes"][0]
+    assert set(good["lanes"][0]) >= {"left_points", "right_points", "trimmed"}, good["lanes"][0]
     ops, _meta, _lines, _warns = workbench_io.plan_import(g["wb_doc"], model, good)
     assert ops == [], ops[:3]
-    # an old v1 payload (no quad keys at all) is read as rectangles against a quad model too
-    quad = _model_quad()
-    old = json.loads(json.dumps(g["export"]))
-    for ln in old["lanes"]:
-        for k in ("left_top_cm", "left_bottom_cm", "right_top_cm", "right_bottom_cm"):
-            ln.pop(k, None)
-    norm = workbench_io.validate_export(old, quad)
-    for ln in norm["lanes"]:
-        assert "left_top_cm" not in ln or ln["left_top_cm"] in (None, ln["left_cm"]), ln
+    # an old v1 payload (window + left_cm/right_cm lanes) is refused by name — no silent upgrade
+    old = json.loads(json.dumps(ex))
+    old["version"] = 1
+    old["window"] = {"top_cm": 0.0, "bottom_cm": 3.0}
+    msg = _expect(lambda: workbench_io.validate_export(old, model), "version", "2")
+    assert "window" in msg, msg
 
 
 def check_io_quad_round_trip():
@@ -1006,22 +1084,22 @@ def check_io_quad_round_trip():
     quad = _model_quad()
     wbdoc, _d = _wb_for(quad, png)
     ex = json.loads(json.dumps(workbench_io.build_export(wbdoc, quad)))
-    assert ex["version"] == 1, ex["version"]
+    assert ex["version"] == 2, ex["version"]
     l2, l3 = ex["lanes"][1], ex["lanes"][2]
     for ln in (l2, l3):
-        for k in ("left_top_cm", "left_bottom_cm", "right_top_cm", "right_bottom_cm"):
-            assert k in ln, "导出的梯形泳道缺 %s：%r" % (k, ln)
-    assert _near(l2["right_top_cm"], 2.30) and _near(l2["right_bottom_cm"], 2.60), l2
-    assert _near(l3["left_top_cm"], 2.30) and _near(l3["left_bottom_cm"], 2.60), l3
+        assert len(ln["left_points"]) == 2 and len(ln["right_points"]) == 2, ln
+    assert _near(l2["right_points"][0][0], 2.30) and _near(l2["right_points"][-1][0], 2.60), l2
+    assert _near(l3["left_points"][0][0], 2.30) and _near(l3["left_points"][-1][0], 2.60), l3
+    assert l2["right_points"] == l3["left_points"], (l2["right_points"], l3["left_points"])
     norm = workbench_io.validate_export(ex, quad)
     ops, _meta, _lines, _warns = workbench_io.plan_import(wbdoc, quad, norm)
     assert ops == [], "梯形导出原样导入却要改文档：%r" % (ops[:4],)
-    # the round trip through JSON keeps the numbers
+    # the round trip through JSON keeps the anchors
     again = workbench_io.validate_export(json.loads(json.dumps(ex)), quad)
     assert again["lanes"] == norm["lanes"], (again["lanes"], norm["lanes"])
 
 
-def check_io_rejects_bad_quads():
+def check_io_rejects_bad_polylines():
     g = _golden()
     quad = _model_quad()
     png = base64.b64decode(g["png1_b64"])
@@ -1029,25 +1107,32 @@ def check_io_rejects_bad_quads():
     good = json.loads(json.dumps(workbench_io.build_export(wbdoc, quad)))
     # a top edge narrower than the 0.02 cm minimum
     bad = copy.deepcopy(good)
-    bad["lanes"][2]["left_top_cm"] = 3.34
+    bad["lanes"][2]["left_points"][0][0] = 3.34
     _expect(lambda: workbench_io.validate_export(bad, quad), "几乎重合")
     # a top edge that does not meet the previous lane
     bad = copy.deepcopy(good)
-    bad["lanes"][2]["left_top_cm"] = 2.45
+    bad["lanes"][2]["left_points"][0][0] = 2.45
     _expect(lambda: workbench_io.validate_export(bad, quad), "不连续")
-    # a payload that gives only some of the four quad keys must be refused cleanly
+    # a lane without its right polyline must be refused cleanly
     bad = copy.deepcopy(good)
-    bad["lanes"][1].pop("right_bottom_cm")
-    msg = _expect(lambda: workbench_io.validate_export(bad, quad), "left_top_cm")
-    assert ("梯形" in msg) or ("四个" in msg) or ("要么" in msg), msg
-    assert "right_bottom_cm" in msg, msg
+    bad["lanes"][1].pop("right_points")
+    msg = _expect(lambda: workbench_io.validate_export(bad, quad), "right_points")
+    assert "缺少" in msg, msg
+    # a side with fewer than the two anchors a separator needs
+    bad = copy.deepcopy(good)
+    bad["lanes"][1]["right_points"] = bad["lanes"][1]["right_points"][:1]
+    _expect(lambda: workbench_io.validate_export(bad, quad), "至少要 2 个锚点")
+    # a folded side (y not strictly increasing) — the polyline is not a separator
+    bad = copy.deepcopy(good)
+    bad["lanes"][1]["right_points"] = [[2.30, 0.0], [2.60, 2.0], [2.45, 1.0]]
+    _expect(lambda: workbench_io.validate_export(bad, quad), "y 必须严格递增")
     # separators 3 and 4 cross inside the gel (continuity kept, so it is purely a crossing)
     bad = copy.deepcopy(good)
-    bad["lanes"][1]["right_bottom_cm"] = 3.50                        # sep 3: 2.30 → 3.50
-    bad["lanes"][2]["left_bottom_cm"] = 3.50
-    bad["lanes"][2]["right_bottom_cm"] = 2.10                        # sep 4: 3.35 → 2.10
-    bad["lanes"][3] = dict(bad["lanes"][3], left_top_cm=3.35, left_bottom_cm=2.10,
-                           right_top_cm=4.60, right_bottom_cm=4.60)
+    bad["lanes"][1]["right_points"] = [[2.30, 0.0], [3.50, 3.0]]
+    bad["lanes"][2]["left_points"] = [[2.30, 0.0], [3.50, 3.0]]
+    bad["lanes"][2]["right_points"] = [[3.35, 0.0], [2.10, 3.0]]
+    bad["lanes"][3]["left_points"] = [[3.35, 0.0], [2.10, 3.0]]
+    bad["lanes"][3]["right_points"] = [[4.60, 0.0], [4.60, 3.0]]
     msg = _expect(lambda: workbench_io.validate_export(bad, quad), "3", "4")
     assert ("相交" in msg) or ("交叉" in msg) or ("交错" in msg), msg
     # plan_import refuses the same payload before producing any op
@@ -1063,31 +1148,49 @@ def check_io_rejects_bad_quads():
 
 # ---------------------------------------------------------------- 10. report
 
-def check_report_carries_quads_and_notes():
+def check_report_carries_lane_geometry_and_notes():
+    """The report describes the lane geometry: span + top-row aliases, plus polylines when warped.
+
+    The old flat-trapezoid report carried the four `*_top_cm` / `*_bottom_cm` keys; in the
+    polyline model a flat trapezoid is not warped (spec §3.1), so what the report must state is
+    the analysis span (`top_cm` / `bottom_cm`), the gel-top x aliases, and `warped`. A lane with a
+    third anchor is warped and must hand the consumer both polylines plus the disclosure note."""
     g = _golden()
     png = base64.b64decode(g["png1_b64"])
     quad = _model_quad()
     rep = profiles.analyze(quad, png, ["M", "1", "2", "3"])
     l2, l3 = rep["lanes"][1], rep["lanes"][2]
-    for ln in (l2, l3):
-        for k in ("left_top_cm", "left_bottom_cm", "right_top_cm", "right_bottom_cm"):
-            assert k in ln, "报告里的梯形泳道缺 %s：%r" % (k, ln)
-    assert _near(l2["right_top_cm"], 2.30) and _near(l2["right_bottom_cm"], 2.60), l2
-    assert _near(l2["right_cm"], 2.30), "报告的 right_cm 应是胶顶值：%r" % (l2,)
-    assert _near(l3["left_cm"], 2.30), "报告的 left_cm 应是胶顶值：%r" % (l3,)
-    notes = [n for n in rep["notes"] if "梯形" in n]
-    assert len(notes) == 2, "每条梯形泳道应当各有一条梯形说明：%r" % (rep["notes"],)
-    for i in (2, 3):
-        hit = [n for n in notes if ("泳道 %d" % i) in n]
-        assert hit, "没有提到泳道 %d 的梯形说明：%r" % (i, notes)
-        nums = re.findall(r"\d+\.\d+", hit[0])
-        assert any(abs(float(x) - 2.30) < 1e-3 for x in nums) and \
-               any(abs(float(x) - 2.60) < 1e-3 for x in nums), "说明里没有两个端点的位置：%s" % hit[0]
-    # rectangles keep the old report, byte for byte
+    for ln, want in ((l2, quad["lanes"][1]), (l3, quad["lanes"][2])):
+        assert ln["warped"] is False, "平顶平底的 2 点梯形不该标 warped：%r" % (ln,)
+        assert _near(ln["top_cm"], 0.0) and _near(ln["bottom_cm"], 3.0), ln
+        assert _near(ln["right_cm"], _pts(want, "right")[0][0]), "报告的 right_cm 应是胶顶值：%r" % (ln,)
+        assert _near(ln["left_cm"], _pts(want, "left")[0][0]), "报告的 left_cm 应是胶顶值：%r" % (ln,)
+        # if the report does spell the trapezoid out, the numbers must be the model's anchors
+        if "right_top_cm" in ln:
+            assert _near(ln["right_top_cm"], _pts(want, "right")[0][0]) and \
+                _near(ln["right_bottom_cm"], _pts(want, "right")[-1][0]), ln
+        if "left_top_cm" in ln:
+            assert _near(ln["left_top_cm"], _pts(want, "left")[0][0]) and \
+                _near(ln["left_bottom_cm"], _pts(want, "left")[-1][0]), ln
+    assert not _near(_pts(quad["lanes"][1], "right")[0][0],
+                     _pts(quad["lanes"][1], "right")[-1][0]), "夹具不是斜的"
+    # a flat trapezoid is not warped, so it gets no 2D-rectification note
+    assert not [n for n in rep["notes"] if ("曲边" in n) or ("拉直" in n)], rep["notes"]
+    # a third anchor makes the lane warped: the report carries both polylines and says why
+    rep_w = profiles.analyze(_model_third_anchor(), png, ["M", "1", "2", "3"])
+    l3w = rep_w["lanes"][2]
+    assert l3w["warped"] is True, l3w
+    assert l3w["left_points"] == [[2.30, 0.0], [2.45, 1.5], [2.60, 3.0]], l3w["left_points"]
+    assert l3w["right_points"] == [[3.35, 0.0], [3.35, 3.0]], l3w["right_points"]
+    hit = [n for n in rep_w["notes"] if ("泳道 3" in n) and ("2D 拉直" in n)]
+    assert hit, "曲边泳道没有 2D 拉直说明：%r" % (rep_w["notes"],)
+    assert "（3 / 2 个锚点）" in hit[0], hit[0]
+    # rectangles keep the captured report (it only gained top_cm / bottom_cm / warped)
     rep_rect = profiles.analyze(_model_rect(), png, ["M", "1", "2", "3"])
     assert json.dumps(rep_rect, sort_keys=True) == json.dumps(g["report"], sort_keys=True), \
         "矩形输入的 report 变了"
     for ln in rep_rect["lanes"]:
+        assert ln["warped"] is False and _near(ln["top_cm"], 0.0) and _near(ln["bottom_cm"], 3.0), ln
         assert not any(k.endswith("_top_cm") or k.endswith("_bottom_cm") for k in ln), ln
 
 
@@ -1121,8 +1224,6 @@ def check_profiles_board_is_unaffected():
         assert len(pa) >= 2 and len(pb) >= 2
 
 
-
-
 # ---------------------------------------------------------------- 11. writer round trip
 
 def check_quad_survives_render_and_readback():
@@ -1131,6 +1232,10 @@ def check_quad_survives_render_and_readback():
     quad = _model_double_slant()          # two slanted separators → a true trapezoid in the middle
     doc, _d = _fig_for(quad, g["report"], png)
     lanes = vc_file.lay_children(vc_file.layer_by_name(doc, "lanes"))
+    assert len(lanes) == len(quad["lanes"]) + 1, [n.get("name") for n in lanes]
+    for n in lanes:
+        assert "live" not in n["kind"], "分隔线又带 live 了：%r" % (n["kind"].get("live"),)
+        assert len(vc_file.path_points(n)) == 2, vc_file.path_points(n)
     # the writer must draw slanted separators: some lane line has two different x values
     slanted = [n for n in lanes if abs(_anchors(n)[0][0] - _anchors(n)[1][0]) > 1.0]
     assert slanted, "render 把斜的分隔线画直了：没有一条两端 x 不同的分隔线"
@@ -1145,68 +1250,214 @@ def check_quad_survives_render_and_readback():
         assert _near((xb - gx) / PT, bottom, 1e-3), \
             "分隔线应当从 %.2f 斜到 %.2f，画出来是 %.4f → %.4f" % (
                 top, bottom, (xa - gx) / PT, (xb - gx) / PT)
-        assert _near((yb - ya) / PT, quad["window"]["bottom_cm"] - quad["window"]["top_cm"], 1e-3), \
-            "分隔线只画 window 那一段：%.4f cm" % ((yb - ya) / PT)
+        # the drawn line spans the lane's own anchor y range (the model has no window to clip to)
+        assert _near((yb - ya) / PT, quad["gel"]["height_cm"], 1e-3), \
+            "分隔线只画了 %.4f cm，应为整条锚点跨度" % ((yb - ya) / PT)
     # the Workbench document reads back as the same quad
     back, notes = workbench.from_document(doc)
     assert notes == [], notes
     assert len(back["lanes"]) == len(quad["lanes"])
     for i, (ln, want) in enumerate(zip(back["lanes"], quad["lanes"]), 1):
-        for k in ("left_cm", "right_cm", "trimmed"):
+        for side in ("left", "right"):
+            assert len(_pts(ln, side)) == len(_pts(want, side)), (i, side, ln, want)
+            assert all(_near(a, b, 1e-3) for p, q in zip(_pts(ln, side), _pts(want, side))
+                       for a, b in zip(p, q)), (i, side, _pts(ln, side), _pts(want, side))
+        for k in ("left_cm", "right_cm"):
             assert _near(ln[k], want[k], 1e-3), (i, k, ln[k], want[k])
-        quad_keys = ("left_top_cm", "left_bottom_cm", "right_top_cm", "right_bottom_cm")
-        for k in quad_keys:
-            if k in want:
-                assert _near(ln.get(k, -1), want[k], 1e-3), (i, k, ln, want)
-        if not any(k in want for k in quad_keys):
-            assert not any(kk in ln for kk in quad_keys), \
-                "矩形泳道在 render/读回之后就变成了梯形：%r" % (ln,)
+        assert ln["trimmed"] == want["trimmed"] and ln["warped"] == want["warped"], (i, ln, want)
     assert not workbench.validate(back), workbench.validate(back)
     ops, _m = figure.plan_sync(doc, quad, g["report"])
     assert ops == [], "刚 render 的梯形文档 re-plan 不幂等：%r" % (ops[:4],)
 
 
-# ---------------------------------------------------------------- 19. zero-slant regression
+# ---------------------------------------------------------------- 12. zero-slant regression
 
 def check_zero_slant_quad_renders_like_a_rectangle():
-    """Trapezoid degree 0 (four keys present but equal per row) must measure and render like a rectangle."""
+    """Trapezoid degree 0 is just a rectangle in the polyline model.
+
+    The old model could carry four `*_top_cm` / `*_bottom_cm` keys with both rows equal ("trapezoid
+    degree 0"). The polyline model has one shape only, so the equivalent check is: flattening the
+    trapezoid (setting each side's bottom anchor x to its top anchor x) leaves exactly the
+    rectangle's lanes, measurements and rendered bytes — no anchor-row bookkeeping leaks into the
+    rectangle path, and the clip stays a live rectangle."""
     g = _golden()
     png = base64.b64decode(g["png1_b64"])
     m_r = _model_rect()
     m_z = _model_quad()
     for ln in m_z["lanes"]:
         for side in ("left", "right"):
-            if side + "_top_cm" in ln:
-                ln[side + "_bottom_cm"] = ln[side + "_top_cm"]
-    _tops(m_z)
+            pts = _pts(ln, side)
+            for p in pts:
+                p[0] = pts[0][0]
+            ln[side + "_points"] = pts
+        ln["left_cm"] = _pts(ln, "left")[0][0]
+        ln["right_cm"] = _pts(ln, "right")[0][0]
+        ln["warped"] = False
+    assert m_z["lanes"] == m_r["lanes"], (m_z["lanes"], m_r["lanes"])
     rep_z = profiles.analyze(m_z, png, ["M", "1", "2", "3"])
     rep_r = profiles.analyze(m_r, png, ["M", "1", "2", "3"])
     # the only allowed report difference is the carried geometry itself: the measurements must match
     for a, b in zip(rep_z["lanes"], rep_r["lanes"]):
         assert a["profile"] == b["profile"], "零斜度的梯形采样结果与矩形不同（泳道 %d）" % a["lane"]
         assert a["noise"] == b["noise"] and a["bands"] == b["bands"], (a["lane"], a["noise"], b["noise"])
-    # the impl labels a zero-slant quad "梯形" too; that is a wording nit, not a geometry error
-    assert all("是梯形" in x for x in rep_z["notes"]), rep_z["notes"]
+        assert a["warped"] is False, a
     # rendering (which only looks at y/grey) must be byte-identical
     b_z = vc_file.dumps(figure.build_document(m_z, rep_z, png, "t27"))
     b_r = vc_file.dumps(figure.build_document(m_r, rep_r, png, "t27"))
     assert b_z == b_r, "零斜度的梯形模型导出与矩形不是逐字节一致（%d vs %d 字节）" % (len(b_z), len(b_r))
-    # a model with the keys removed is the same document again
-    m_plain = _model_rect()
-    b_p = vc_file.dumps(figure.build_document(m_plain, rep_r, png, "t27"))
-    assert b_p == b_r, "去掉四键的矩形模型导出变了（%d vs %d 字节）" % (len(b_p), len(b_r))
-    # and a rendered zero-slant model reads back as plain rectangles
+    # and the rectangle keeps the live-rectangle clip path when rendered from anchor polylines
     top, _blobs = vc_file.loads(b_z)
-    back, notes = workbench.from_document(top["document"])
+    rendered = top["document"]
+    for node in [n for n in vc_file.lay_children(vc_file.layer_by_name(rendered, "gel"))
+                 if (n.get("name") or "").startswith("gel seg ")]:
+        clip = next(c for c in node["kind"]["children"] if c["kind"].get("clipping"))
+        assert clip["kind"]["live"].get("shape") == "rectangle", \
+            "零斜度被当成四边形剪了：%r" % (clip["kind"].get("live"),)
+    # a rendered zero-slant model reads back as plain two-anchor rectangles
+    back, notes = workbench.from_document(rendered)
     assert notes == [], notes
     for ln in back["lanes"]:
-        assert not any(k.endswith("_top_cm") or k.endswith("_bottom_cm") for k in ln), ln
+        assert set(ln) == {"left_points", "right_points", "left_cm", "right_cm", "warped", "trimmed"}, ln
+        assert ln["warped"] is False, ln
+        assert len(ln["left_points"]) == 2 and len(ln["right_points"]) == 2, ln
+
+
+# ---------------------------------------------------------------- 13. new-model acceptance
+
+def check_writer_emits_live_free_polylines():
+    """Every separator is a plain anchor path (no `live`) and keeps its anchors across save/load.
+
+    Spec §2.1: `live.shape == "line"` would let VectorCraft drag / rotate the line but not insert an
+    intermediate anchor, so the writer must use `vc_file.polyline` and the saved file must carry the
+    anchors only."""
+    g = _golden()
+    png = base64.b64decode(g["png1_b64"])
+    model = _model_rect()
+    raw = vc_file.new_doc("t27-live")
+    key, w, h = vc_file.add_image(raw, png)
+    layers = workbench.make_layers(raw)
+    workbench.add_workbench(raw, layers, model, key, w, h, x0=14.0)
+    assert "lanes" in layers, "没有 lanes 图层"
+    assert '"live"' not in json.dumps(layers["lanes"]), "lanes 图层的 JSON 里还有 live"
+    # save → load: the file that reaches VectorCraft is what gets inspected
+    top, _blobs = vc_file.loads(vc_file.dumps(raw))
+    doc = top["document"]
+    lay = vc_file.layer_by_name(doc, "lanes")
+    nodes = vc_file.lay_children(lay)
+    assert len(nodes) == len(model["lanes"]) + 1, [n.get("name") for n in nodes]
+    assert '"live"' not in json.dumps(lay), "存盘后 lanes 图层又出现了 live"
+    for n in nodes:
+        assert "live" not in n["kind"], "分隔线带了 live：%r" % (n["kind"].get("live"),)
+        assert n["kind"]["path"]["subpaths"][0].get("closed") is False, n
+        assert len(vc_file.path_points(n)) >= 2, vc_file.path_points(n)
+    # geometry: n+1 separators, each the lane's own anchor line
+    gx, gy = 14.0 + workbench.MARGIN_CM * PT, workbench.MARGIN_CM * PT
+    got = sorted((vc_file.path_points(n) for n in nodes), key=lambda pts: pts[0][0])
+    for gp, wp in zip(got, workbench.lane_separators(model)):
+        assert len(gp) == len(wp), (gp, wp)
+        assert all(_near((a - gx) / PT, x) and _near((b - gy) / PT, y)
+                   for (a, b), (x, y) in zip(gp, wp)), (gp, wp)
+
+
+def check_third_anchor_reads_back_warped():
+    """A separator given a third anchor reads back with all three and the lane becomes warped."""
+    g = _golden()
+    png = base64.b64decode(g["png1_b64"])
+    doc = copy.deepcopy(g["wb_doc"])
+    gx, gy = 14.0 + workbench.MARGIN_CM * PT, workbench.MARGIN_CM * PT
+    nodes = sorted(vc_file.lay_children(vc_file.layer_by_name(doc, "lanes")),
+                   key=lambda n: vc_file.path_points(n)[0][0])
+    target = [(2.30, 0.0), (2.45, 1.5), (2.60, 3.0)]
+    nodes[2]["kind"]["path"]["subpaths"][0]["anchors"] = [
+        {"p": [gx + x * PT, gy + y * PT]} for x, y in target]
+    model, notes = workbench.from_document(doc)
+    assert notes == [], notes
+    l2, l3 = model["lanes"][1], model["lanes"][2]
+    assert len(_pts(l3, "left")) == 3 and len(_pts(l2, "right")) == 3, (l2["right_points"], l3["left_points"])
+    assert _pts(l3, "left") == [[2.30, 0.0], [2.45, 1.5], [2.60, 3.0]], _pts(l3, "left")
+    assert _pts(l2, "right") == _pts(l3, "left"), (l2["right_points"], l3["left_points"])
+    assert l2["warped"] is True and l3["warped"] is True, (l2["warped"], l3["warped"])
+    assert _near(l2["right_cm"], 2.30) and _near(l3["left_cm"], 2.30), (l2["right_cm"], l3["left_cm"])
+    assert workbench.validate(model) == [], workbench.validate(model)
+    assert _near(workbench.lane_bounds(l3, 1.5)[0], 2.45), workbench.lane_bounds(l3, 1.5)
+    assert workbench.lane_span_cm(l3) == (0.0, 3.0), workbench.lane_span_cm(l3)
+    # the writer keeps all three anchors too (round trip through a document)
+    wbdoc, _d = _wb_for(model, png)
+    back, n2 = workbench.from_document(wbdoc)
+    assert n2 == [], n2
+    assert _pts(back["lanes"][2], "left") == _pts(l3, "left"), (back["lanes"][2]["left_points"],
+                                                                l3["left_points"])
+    assert back["lanes"][2]["warped"] is True, back["lanes"][2]
+    assert workbench.validate(back) == [], workbench.validate(back)
+
+
+def check_folded_separator_is_refused():
+    """A separator whose anchors are not strictly top-to-bottom is refused, naming lane and side."""
+    g = _golden()
+    doc = copy.deepcopy(g["wb_doc"])
+    gx, gy = 14.0 + workbench.MARGIN_CM * PT, workbench.MARGIN_CM * PT
+    nodes = sorted(vc_file.lay_children(vc_file.layer_by_name(doc, "lanes")),
+                   key=lambda n: vc_file.path_points(n)[0][0])
+    folded = [(2.30, 0.0), (2.60, 2.0), (2.45, 1.0)]     # y goes down then back up: folded
+    nodes[2]["kind"]["path"]["subpaths"][0]["anchors"] = [
+        {"p": [gx + x * PT, gy + y * PT]} for x, y in folded]
+    before = json.dumps(doc, sort_keys=True)
+    msg = _expect(lambda: workbench.from_document(doc), "泳道 2", "右边界", "严格递增")
+    assert "锚点要自上而下排" in msg, msg
+    assert json.dumps(doc, sort_keys=True) == before, "报错时改了文档"
+    # validate() on the equivalent model says the same, for both lanes that share the separator
+    model = copy.deepcopy(_model_rect())
+    model["lanes"][1]["right_points"] = [list(p) for p in folded]
+    model["lanes"][2]["left_points"] = [list(p) for p in folded]
+    msg = _errors(model)
+    assert "泳道 2" in msg and "右边界" in msg and "严格递增" in msg, msg
+    assert "泳道 3" in msg and "左边界" in msg, msg
+
+
+def check_edge_specs_and_fresh_plan_sync():
+    """The `analysis` layer gets exactly two guide lines per lane, and a fresh document re-plans empty.
+
+    Spec §2.3: with the window layer gone, the top / bottom edge previews are what show the user
+    where a lane begins and ends, so the writer and `plan_sync` must agree on them exactly (any
+    drift would make the first sync after render non-idempotent)."""
+    g = _golden()
+    png = base64.b64decode(g["png1_b64"])
+    model = _model_rect()
+    specs = workbench.edge_specs(model, 0.0, 0.0)
+    assert len(specs) == 2 * len(model["lanes"]), len(specs)
+    assert all(sp["layer"] == "analysis" for sp in specs), specs[0]
+    assert [sp["name"] for sp in specs] == [n for i in range(1, len(model["lanes"]) + 1)
+                                            for n in ("edge %d.1" % i, "edge %d.2" % i)], specs
+    doc, _d = _fig_for(model, g["report"], png)
+    lay = vc_file.layer_by_name(doc, "analysis")
+    assert lay is not None, "Figure 文档没有 analysis 图层"
+    lines = [n for n in vc_file.lay_children(lay) if n["kind"].get("type") == "path"]
+    assert len(lines) == 2 * len(model["lanes"]), [n.get("name") for n in lines]
+    assert Counter(n.get("name") for n in lines) == Counter(
+        {"edge %d.%d" % (i, k): 1 for i in range(1, len(model["lanes"]) + 1)
+         for k in (1, 2)}), [n.get("name") for n in lines]
+    # each pair joins the first (or last) anchors of the lane's two sides, in the Workbench gel frame
+    wb_gel = [n for n in vc_file.lay_children(vc_file.layer_by_name(doc, "gel"))
+              if n["kind"].get("type") == "image" and n.get("name") == "gel"][0]
+    gx, gy = wb_gel["kind"]["xf"][4], wb_gel["kind"]["xf"][5]
+    for i, ln in enumerate(model["lanes"], 1):
+        pair = [n for n in lines if n.get("name") in ("edge %d.1" % i, "edge %d.2" % i)]
+        assert len(pair) == 2, (i, len(pair))
+        got = sorted((vc_file.line_ends(n) for n in pair), key=lambda e: e[0][1])
+        for row, idx in ((0, 0), (1, -1)):
+            lp, rp = _pts(ln, "left")[idx], _pts(ln, "right")[idx]
+            want = ((gx + lp[0] * PT, gy + lp[1] * PT), (gx + rp[0] * PT, gy + rp[1] * PT))
+            ga, gb = got[row]
+            assert _near(ga[0], want[0][0]) and _near(ga[1], want[0][1]) and \
+                _near(gb[0], want[1][0]) and _near(gb[1], want[1][1]), (i, row, (ga, gb), want)
+    ops, _m = figure.plan_sync(doc, model, g["report"])
+    assert ops == [], "刚 render 的文档 re-plan 不幂等：%r" % (ops[:3],)
 
 
 CHECKS = (
     check_rect_readback_is_unchanged,
     check_slant_readback_keeps_both_ends,
-    check_window_only_separator_is_extended_along_its_line,
+    check_partial_separator_keeps_its_own_anchors,
     check_quad_profile_is_per_row,
     check_lane_profile_scalars_still_work,
     check_crossing_separators_refuse_and_change_nothing,
@@ -1221,13 +1472,17 @@ CHECKS = (
     check_spec_10_6_internal_trim_keeps_gap,
     check_rect_render_is_unchanged,
     check_sync_distinguishes_equal_bbox_trapezoids,
-    check_io_backwards_compatible,
+    check_io_export_is_points_only_v2,
     check_io_quad_round_trip,
-    check_io_rejects_bad_quads,
-    check_report_carries_quads_and_notes,
+    check_io_rejects_bad_polylines,
+    check_report_carries_lane_geometry_and_notes,
     check_profiles_board_is_unaffected,
     check_quad_survives_render_and_readback,
     check_zero_slant_quad_renders_like_a_rectangle,
+    check_writer_emits_live_free_polylines,
+    check_third_anchor_reads_back_warped,
+    check_folded_separator_is_refused,
+    check_edge_specs_and_fresh_plan_sync,
 )
 
 

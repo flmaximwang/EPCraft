@@ -21,6 +21,7 @@ import os
 import tempfile
 
 from ..gfx.magick import read_ppm, to_gray
+from . import warp
 from .mw import build_cal, estimate
 
 
@@ -38,50 +39,94 @@ NOISE_FLOOR = 0.15       # 噪声估计的下限（灰度级）：合成纯色�
 
 # ---------------------------------------------------------------- 图像
 
-def gel_gray(png):
-    """PNG 字节 → (w, h, 灰度 bytearray)。经 magick 解码（PNG 的 5 种行滤波器都得会，不自己写）。"""
+def gel_rgb(png):
+    """PNG 字节 → (w, h, rgb bytes)。经 magick 解码（PNG 的 5 种行滤波器都得会，不自己写）。
+
+    2D 拉直要按原色重采样（`gel/warp.py`），所以这里额外给一份 RGB 通道。"""
     fd, path = tempfile.mkstemp(suffix=".png")
     try:
         with os.fdopen(fd, "wb") as f:
             f.write(png)
-        w, h, rgb = read_ppm(path, None)
+        return read_ppm(path, None)
     finally:
         os.unlink(path)
+
+
+def gel_gray(png):
+    """PNG 字节 → (w, h, 灰度 bytearray)。经 magick 解码（PNG 的 5 种行滤波器都得会，不自己写）。"""
+    w, h, rgb = gel_rgb(png)
     return w, h, to_gray(w, h, rgb)
 
 
 # ---------------------------------------------------------------- 剖面与条带
 
-QUAD_KEYS = ("left_top_cm", "left_bottom_cm", "right_top_cm", "right_bottom_cm")
+POINT_KEYS = ("left_points", "right_points")   # 泳道左右边界的锚点折线（cm，y 递增）
+QUAD_TOL_CM = 1e-4                             # 顶边 / 底边左右端点的高差超过它 = 斜边
+
+
+def side_points(lane, side):
+    """泳道某一侧的折线锚点 [(x, y), …]（cm，y 递增）。缺键 / 少于 2 点 → RuntimeError。"""
+    key = "left_points" if side == "left" else "right_points"
+    pts = lane.get(key)
+    if not pts or len(pts) < 2:
+        raise RuntimeError("泳道缺 %s（至少要 2 个锚点）" % key)
+    return [(float(p[0]), float(p[1])) for p in pts]
 
 
 def is_quad(lane):
-    """泳道是否把梯形几何带全了（四个端点都在；矩形泳道只有 left_cm / right_cm）。"""
-    return all(lane.get(k) is not None for k in QUAD_KEYS)
+    """泳道不是纯矩形：任一侧 ≥ 3 个锚点（曲边），或顶 / 底边左右端点不等高（斜边）。
+
+    纯矩形 / 平顶平底的 2 点梯形 → False。名字沿用旧接口（profiles.is_quad）。"""
+    left, right = side_points(lane, "left"), side_points(lane, "right")
+    if len(left) >= 3 or len(right) >= 3:
+        return True
+    return (abs(left[0][1] - right[0][1]) > QUAD_TOL_CM
+            or abs(left[-1][1] - right[-1][1]) > QUAD_TOL_CM)
 
 
-def lane_centre_cm(lane, y_cm=0.0, height_cm=None):
-    """泳道在 y 处的中点 x（cm）。矩形泳道 = (left+right)/2（与旧版逐位相同）；梯形按该行插值。"""
-    l, r = lane_bounds(lane, y_cm, height_cm)
-    return (l + r) / 2.0
+def lane_span_cm(lane):
+    """泳道的分析窗 (top_cm, bottom_cm)：顶边 / 底边各自的中点 y。"""
+    left, right = side_points(lane, "left"), side_points(lane, "right")
+    return ((left[0][1] + right[0][1]) / 2.0, (left[-1][1] + right[-1][1]) / 2.0)
+
+
+def lane_is_warped(lane):
+    """曲边 / 斜边 > 容差 → 需要 2D 像素拉直；纯 2 点矩形 / 平顶平底梯形 → False。"""
+    return bool(lane.get("warped")) or is_quad(lane)
+
+
+def _seg_x(a, b, y):
+    """线段 a→b 在 y 处的 x（y 可在两端之外 = 直线外推）。"""
+    (xa, ya), (xb, yb) = a, b
+    if abs(yb - ya) <= 1e-12:
+        return xa
+    return xa + (xb - xa) * (float(y) - ya) / (yb - ya)
+
+
+def _interp_x(points, y_cm):
+    """折线在 y 处的 x：分段线性，首 / 末锚点之外沿首 / 末段外推。"""
+    y = float(y_cm)
+    if y <= points[0][1]:
+        return _seg_x(points[0], points[1], y)
+    if y >= points[-1][1]:
+        return _seg_x(points[-2], points[-1], y)
+    for a, b in zip(points, points[1:]):
+        if a[1] <= y <= b[1]:
+            return _seg_x(a, b, y)
+    return points[-1][0]
 
 
 def lane_bounds(lane, y_cm=0.0, height_cm=None):
-    """泳道在 y 处的两条边界 x（cm）→ (L, R)。矩形泳道与 y 无关；梯形泳道按 y 线性插值。
+    """泳道在 y 处的两条边界 x（cm）→ (L, R)。折线按 y 分段线性插值。
 
-    lane 的 `*_top_cm` 是 y=0 处的端点、`*_bottom_cm` 是 y=height_cm 处的端点（与 from_document 同一口径）；
-    height_cm 省略时梯形泳道**必须**给出 y 用不到的高度 —— 这里退回 top 值并报错，免得悄悄算错。
-    """
-    left_t, right_t = float(lane["left_cm"]), float(lane["right_cm"])
-    if not is_quad(lane):
-        return left_t, right_t
-    if float(y_cm) == 0.0:                       # 胶顶那一行就是 top 值，不需要知道胶面高
-        return left_t, right_t
-    if height_cm is None or float(height_cm) <= 0:
-        raise RuntimeError("梯形泳道要么给 height_cm（胶面高，cm），要么用 sample_lane 的逐行采样")
-    t = min(1.0, max(0.0, float(y_cm) / float(height_cm)))
-    return (left_t + (float(lane["left_bottom_cm"]) - left_t) * t,
-            right_t + (float(lane["right_bottom_cm"]) - right_t) * t)
+    height_cm 只为旧签名兼容保留：折线自带 y，不再需要胶面高。"""
+    return _interp_x(side_points(lane, "left"), y_cm), _interp_x(side_points(lane, "right"), y_cm)
+
+
+def lane_centre_cm(lane, y_cm=0.0, height_cm=None):
+    """泳道在 y 处的中点 x（cm）。矩形泳道与 y 无关；曲边 / 斜边按该行插值。"""
+    l, r = lane_bounds(lane, y_cm, height_cm)
+    return (l + r) / 2.0
 
 
 def _span(a_cm, b_cm, n, px_per_cm):
@@ -97,13 +142,14 @@ def _span(a_cm, b_cm, n, px_per_cm):
 def sample_lane(gray, w, h, px_per_cm, lane, top_cm, bottom_cm, height_cm=None):
     """泳道在积分窗内的灰度剖面 → (y_cm 列表, 平均灰度列表)。**唯一的泳道采样入口**。
 
-    lane = 模型里的那条泳道（`left_cm`/`right_cm` = 矩形；梯形再加 `left_top_cm` 等四个端点）。
-    矩形泳道：一次算出列区间，逐行求和 —— 与旧版 lane_profile 逐位相同（回归保护）。
-    梯形泳道：每条分隔线 x(y) 线性插值，逐行取该行自己的 [L(y), R(y)]，列数随之变化。
+    lane 的左右边界是锚点折线（`left_points` / `right_points`，cm）：逐行按该行自己的
+    [L(y), R(y)] 求和，列数随宽度变化。2 点直线的矩形 / 梯形与旧版算术逐位相同。
     y 一律取像素中心 ((y+0.5)/px_per_cm)，与旧版一致。
     """
-    if not is_quad(lane):
-        xa, xb = _span(float(lane["left_cm"]), float(lane["right_cm"]), w, px_per_cm)
+    left, right = side_points(lane, "left"), side_points(lane, "right")
+    flat = len(left) == 2 and len(right) == 2 and not is_quad(lane)
+    if flat:
+        xa, xb = _span(left[0][0], right[0][0], w, px_per_cm)
         ya, yb = _span(top_cm, bottom_cm, h, px_per_cm)
         nx = float(xb - xa + 1)
         ys, gs = [], []
@@ -112,12 +158,11 @@ def sample_lane(gray, w, h, px_per_cm, lane, top_cm, bottom_cm, height_cm=None):
             ys.append((y + 0.5) / px_per_cm)
             gs.append(sum(gray[row + x] for x in range(xa, xb + 1)) / nx)
         return ys, gs
-    hg = float(height_cm) if height_cm is not None else float(h) / float(px_per_cm)
     ya, yb = _span(top_cm, bottom_cm, h, px_per_cm)
     ys, gs = [], []
     for y in range(ya, yb + 1):
         y_cm = (y + 0.5) / px_per_cm
-        l_cm, r_cm = lane_bounds(lane, y_cm, hg)
+        l_cm, r_cm = lane_bounds(lane, y_cm)
         xa, xb = _span(l_cm, r_cm, w, px_per_cm)
         ys.append(y_cm)
         gs.append(sum(gray[y * w + x] for x in range(xa, xb + 1)) / float(xb - xa + 1))
@@ -126,8 +171,10 @@ def sample_lane(gray, w, h, px_per_cm, lane, top_cm, bottom_cm, height_cm=None):
 
 def lane_profile(gray, w, h, px_per_cm, left_cm, right_cm, top_cm, bottom_cm, height_cm=None):
     """矩形泳道的剖面（标量口径，旧签名）：→ (y_cm 列表, 平均灰度列表)。sample_lane 的一层壳。"""
-    return sample_lane(gray, w, h, px_per_cm, {"left_cm": left_cm, "right_cm": right_cm},
-                        top_cm, bottom_cm, height_cm)
+    hg = h if height_cm is None else height_cm
+    lane = {"left_points": [[left_cm, top_cm], [left_cm, bottom_cm]],
+            "right_points": [[right_cm, top_cm], [right_cm, bottom_cm]]}
+    return sample_lane(gray, w, h, px_per_cm, lane, top_cm, bottom_cm, hg)
 
 
 def ink_trace(gs, px_per_cm):
@@ -394,8 +441,11 @@ def analyze(model, png, lane_names, overrides=None, raw=None):
     if abs(h / ppc - model["gel"]["height_cm"]) > max(0.02, 2.0 / ppc):
         raise RuntimeError("胶面图 %dx%d px 与胶面 %.3f×%.3f cm 不成比例"
                            % (w, h, model["gel"]["width_cm"], model["gel"]["height_cm"]))
-    top = max(0.0, model["window"]["top_cm"])
-    bottom = min(model["gel"]["height_cm"], model["window"]["bottom_cm"])
+    H = float(model["gel"]["height_cm"])
+    # 没有全局积分窗（spec §2.2）：每条泳道的起止边就是它左右折线的首 / 末锚点中点。
+    spans = [lane_span_cm(ln) for ln in model["lanes"]]
+    top = max(0.0, min(sp[0] for sp in spans)) if spans else 0.0
+    bottom = min(H, max(sp[1] for sp in spans)) if spans else H
     pairs = [(b["y_cm"], b["mw"]) for b in model["bands"]]
     # 标定点不足也照常出报告（票 ep-blz 验收）：2 条 = 只在两点之间插值；0/1 条 = 插不出值，
     # 样品带 mw_kda 给 None、calibration.points 如实写空/单点，**不补造带**。
@@ -405,7 +455,14 @@ def analyze(model, png, lane_names, overrides=None, raw=None):
     if len(pairs) < 2:
         notes.append("标定点不足 2 条（%d 条 band 线）：样品分子量无法估计" % len(pairs))
     for i, ln in enumerate(model["lanes"], 1):
-        ys, gs = sample_lane(gray, w, h, ppc, ln, top, bottom, model["gel"]["height_cm"])
+        l_top = max(0.0, min(H, spans[i - 1][0]))
+        l_bot = min(H, max(l_top + 1e-6, spans[i - 1][1]))
+        warped_ln = lane_is_warped(ln)
+        if warped_ln:                       # 曲边 / 斜边：在拉直后的图上按行取均值，并给逐行面积因子
+            ys, gs, af = warp.sample_warped_lane(gray, w, h, ppc, ln)
+        else:
+            ys, gs = sample_lane(gray, w, h, ppc, ln, l_top, l_bot, H)
+            af = None
         base, ink, sm = ink_trace(gs, ppc)
         marker = i == model["marker_lane"]
         if marker:            # 带由 band 线给（吸附最近的极小补量测），不在 marker 道上叫峰（spec ep-9ji D4）
@@ -428,7 +485,7 @@ def analyze(model, png, lane_names, overrides=None, raw=None):
             for bd, manual in merged:
                 # 分子量插值按**这条带所在那一行**的泳道中心取 x（梯形泳道斜着时中心随 y 移动）；
                 # 矩形泳道这一步就是 (left+right)/2，与旧版逐位相同。
-                cx = lane_centre_cm(ln, bd["y_cm"], model["gel"]["height_cm"])
+                cx = lane_centre_cm(ln, bd["y_cm"], H)
                 mw, ex = estimate(bd["y_cm"], cx, [(cx, cal)])
                 bands.append(dict(bd, mw_kda=None if mw is None else round(mw, 2),
                                   extrapolated=bool(ex), manual=manual))
@@ -437,18 +494,27 @@ def analyze(model, png, lane_names, overrides=None, raw=None):
         if bands:
             max(bands, key=lambda x: x["prominence"])["strongest"] = True
         name = lane_names[i - 1] if i - 1 < len(lane_names) else None
+        left_pts, right_pts = side_points(ln, "left"), side_points(ln, "right")
+        warped = warped_ln
         ld = {"lane": i, "label": name, "marker": marker, "trimmed": bool(ln["trimmed"]),
               "band_source": "lines" if marker else "called",
-              "left_cm": round(ln["left_cm"], 4), "right_cm": round(ln["right_cm"], 4)}
-        if is_quad(ln):                                    # 梯形泳道：四个端点都写（口径同 workbench）
-            ld.update(left_top_cm=round(ln["left_cm"], 4), left_bottom_cm=round(ln["left_bottom_cm"], 4),
-                      right_top_cm=round(ln["right_cm"], 4), right_bottom_cm=round(ln["right_bottom_cm"], 4))
-            notes.append("泳道 %d 是梯形：胶顶 %.3f–%.3f cm → 胶底 %.3f–%.3f cm"
-                         % (i, ln["left_cm"], ln["right_cm"], ln["left_bottom_cm"], ln["right_bottom_cm"]))
+              "left_cm": round(left_pts[0][0], 4), "right_cm": round(right_pts[0][0], 4),
+              "top_cm": round(l_top, 4), "bottom_cm": round(l_bot, 4), "warped": bool(warped)}
+        if warped:                                         # 曲边 / 斜边泳道：把边界折线原样写进报告
+            ld.update(left_points=[[round(x, 4), round(y, 4)] for x, y in left_pts],
+                      right_points=[[round(x, 4), round(y, 4)] for x, y in right_pts])
+            notes.append("泳道 %d 是曲边 / 斜边（%d / %d 个锚点）：Figure 走 2D 拉直，剖面按拉直图采样"
+                         % (i, len(left_pts), len(right_pts)))
+        elif is_quad(ln):                                  # 平顶平底梯形：四个端点都写（口径同 workbench）
+            ld.update(left_top_cm=round(left_pts[0][0], 4), left_bottom_cm=round(left_pts[-1][0], 4),
+                      right_top_cm=round(right_pts[0][0], 4), right_bottom_cm=round(right_pts[-1][0], 4))
+        prof = {"y_cm": [round(y, 4) for y in ys], "gray": [round(g, 2) for g in gs],
+                "baseline": [round(v, 2) for v in base], "ink": [round(v, 2) for v in ink]}
+        if af:                                              # 非刚性重采样：逐行面积因子（spec §4.2）
+            prof["area_factor"] = [round(float(v), 6) for v in af]
         lanes.append(dict(ld, **{
             "noise": round(noise, 3),
-            "profile": {"y_cm": [round(y, 4) for y in ys], "gray": [round(g, 2) for g in gs],
-                        "baseline": [round(v, 2) for v in base], "ink": [round(v, 2) for v in ink]},
+            "profile": prof,
             "bands": [dict(x, strongest=x.get("strongest", False)) for x in bands]}))
         if name is None:
             notes.append("泳道 %d 还没有名字" % i)

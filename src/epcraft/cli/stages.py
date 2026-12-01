@@ -9,8 +9,8 @@
     canvas init-canvas            workflow.canvases.cmd_init_canvas        （离线建四画板）
     canvas img-to-crop           workflow.canvases.cmd_img_to_crop        （要求文档已在标签页）
     canvas crop-to-workbench     workflow.workbench.cmd_crop_to_workbench （按 Crop 框裁胶并重播种）
+    canvas workbench-to-figure   workflow.transitions.cmd_workbench_to_figure （先出 Figure 让用户验证拉直）
     canvas workbench-to-profile  workflow.transitions.cmd_workbench_to_profile
-    canvas workbench-to-figure   workflow.transitions.cmd_workbench_to_figure
     crop detect                  workflow.detect.cmd_crop_detect           （离线放框）
     workbench lane-position      workflow.workbench.cmd_lane_position
     workbench lane-label         workflow.workbench.cmd_lane_label

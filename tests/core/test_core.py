@@ -804,7 +804,10 @@ def run():
     assert abs(mdl["lanes"][-1]["right_cm"] - (xs_r[-1] + rec["lanes"][-1]["width_cm"] / 2)) < 1e-3
     ys = [b["y_cm"] for b in rec["bands"]["1"]]
     assert [(b["mw"], b["y_cm"]) for b in mdl["bands"]] == list(zip([250.0, 100.0, 50.0], ys)), mdl["bands"]
-    assert mdl["window"] == {"top_cm": workbench.TOP_GUARD_CM, "bottom_cm": round(6.6 * 0.97, 4)}, mdl["window"]
+    for ln in mdl["lanes"]:                                   # 没有全局积分窗：每道自己的起止锚点就是窗
+        assert abs(ln["left_points"][0][1] - workbench.TOP_GUARD_CM) < 1e-6
+        assert abs(ln["right_points"][0][1] - workbench.TOP_GUARD_CM) < 1e-6
+        assert abs(ln["left_points"][-1][1] - round(6.6 * 0.97, 4)) < 1e-3, ln
     assert mdl["meta"]["lane_names"] == names and len(mdl["meta"]["prev_centres_cm"]) == 15
     pair = workbench.from_record(rec, names, ["250 kD", {"text": "21/20 kD", "rows": 2}], 1)
     assert [b["mw"] for b in pair["bands"]] == [250.0, 21.0, 20.0], pair["bands"]
@@ -866,46 +869,47 @@ def run():
     for a_ in n["kind"]["path"]["subpaths"][0]["anchors"]:
         a_["p"][0] = gx + x_new * vc_file.PT_PER_CM
     lane_lines.append(n)
-    wl = sorted(vc_file.lay_children(L["window"]), key=lambda n: vc_file.line_ends(n)[0][1])
-    for a_ in wl[0]["kind"]["path"]["subpaths"][0]["anchors"]:
-        a_["p"][1] += 0.5 * vc_file.PT_PER_CM
     got, notes = workbench.from_document(d)
     assert len(got["lanes"]) == 16, len(got["lanes"])
     assert [i for i, ln in enumerate(got["lanes"], 1) if ln["trimmed"]] == [2, 15, 16], got["lanes"]
-    c3 = (got["lanes"][2]["left_cm"] + got["lanes"][2]["right_cm"]) / 2   # 胶顶那行的中心
+    c3 = (got["lanes"][2]["left_cm"] + got["lanes"][2]["right_cm"]) / 2   # 顶锚点那一行的中心
     c3_0 = (mdl4["lanes"][2]["left_cm"] + mdl4["lanes"][2]["right_cm"]) / 2
-    want = c3_0 + 0.2                                    # 斜的是下端，胶顶那行不动（旧版读中点会多 0.3 pt）
+    want = c3_0 + 0.2                                    # 斜的是下端，顶行不动
     assert abs(c3 - want) < 2e-3, (c3, want)
-    # 下端斜了 0.6 pt，两端都留着 → 泳道是梯形：两条边各自沿自己的线延伸到胶底，
-    # 宽度不变（两条线平行平移），胶底边界比胶顶的多出同一个小量。
+    # 下端斜了 0.6 pt，两端都留着 → 泳道是平顶平底梯形：两条边各自沿自己的线走，
+    # 宽度不变（两条线平行平移），底边边界比顶边的多出同一个小量。
     l3 = got["lanes"][2]
-    assert l3["left_cm"] == l3["left_top_cm"] and l3["right_cm"] == l3["right_top_cm"]
-    assert l3["left_bottom_cm"] > l3["left_top_cm"] and l3["right_bottom_cm"] > l3["right_top_cm"]
-    assert abs((l3["right_bottom_cm"] - l3["left_bottom_cm"])
-               - (l3["right_top_cm"] - l3["left_top_cm"])) < 1e-3      # 平行斜线 → 上下同宽
-    assert got["lanes"][1]["right_bottom_cm"] == l3["left_bottom_cm"]   # 共用的那条线，胶底也共用
-    assert got["lanes"][1]["right_cm"] == got["lanes"][2]["left_cm"]           # 共用的那条线
+    assert abs(l3["left_points"][0][0] - l3["left_cm"]) < 1e-9
+    assert abs(l3["right_points"][0][0] - l3["right_cm"]) < 1e-9
+    assert l3["left_points"][-1][0] > l3["left_points"][0][0]
+    assert l3["right_points"][-1][0] > l3["right_points"][0][0]
+    assert abs((l3["right_points"][-1][0] - l3["left_points"][-1][0])
+               - (l3["right_points"][0][0] - l3["left_points"][0][0])) < 1e-3   # 平行斜线 → 上下同宽
+    assert l3["warped"] is False                        # 2 点直线 + 平顶平底 = 直边梯形，不用像素拉直
+    assert got["lanes"][1]["right_points"][-1][0] == l3["left_points"][-1][0]  # 共用那条线，底行也共用
+    assert got["lanes"][1]["right_cm"] == got["lanes"][2]["left_cm"]           # 共用那条线
     assert abs(got["lanes"][6]["right_cm"] - x_new) < 1e-3 and abs(got["lanes"][7]["left_cm"] - x_new) < 1e-3
     assert [b["mw"] for b in got["bands"]] == [250.0, 50.0, 10.0]
-    assert abs(got["window"]["top_cm"] - (workbench.TOP_GUARD_CM + 0.5)) < 1e-3, got["window"]
     ok += 1
 
     # 63) 校验（V3）：所有问题一次报完、什么都不读出来 —— 删掉最右的分隔线（泳道 15 的 trim 标记落空）、
-    #     window 三条线、band 名字不合规；trimmed 里放竖线（旧习惯：把线挪进去）；
+    #     一条分隔线的锚点 y 倒序（折线必须自上而下）、band 名字不合规；trimmed 里放竖线；
     #     另一份：条带线横跨两条泳道、MW 不单调、条带不足 3 条。
     bad = json.loads(json.dumps(top_wb["document"]))
     B = {l["name"]: l for l in bad["layers"]}
     lanes_b = vc_file.lay_children(B["lanes"])
     lanes_b.remove(max(lanes_b, key=lambda n: vc_file.line_ends(n)[0][0]))  # 最右那条
-    vc_file.lay_children(B["window"]).append(json.loads(json.dumps(vc_file.lay_children(B["window"])[0])))
+    fold = sorted(lanes_b, key=lambda n: vc_file.line_ends(n)[0][0])[4]
+    anch_ = fold["kind"]["path"]["subpaths"][0]["anchors"]
+    anch_.insert(1, {"p": [anch_[0]["p"][0], anch_[0]["p"][1] - 5.0]})   # 中间锚点跑到首锚点上方
     vc_file.lay_children(B["marker bands"])[0]["name"] = "250kD band"
     try:
         workbench.from_document(bad)
         raise AssertionError("坏 Workbench 没报错")
     except workbench.WorkbenchError as e:
         msg = str(e)
-        assert "有 3 处要改" in msg, msg                                     # 一次报完
-        for frag in ("不在任何泳道里", "window 图层应当恰好有两条横线", "band <分子量>"):
+        assert "处要改（什么都没动）" in msg, msg                             # 一次报完
+        for frag in ("不在任何泳道里", "y 不是严格递增", "band <分子量>"):
             assert frag in msg, (frag, msg)
     bad3 = json.loads(json.dumps(top_wb["document"]))
     B3 = {l["name"]: l for l in bad3["layers"]}
@@ -917,7 +921,7 @@ def run():
         workbench.from_document(bad3)
         raise AssertionError("trimmed 里的竖线没报错")
     except workbench.WorkbenchError as e:
-        assert "trimmed 图层里有竖线" in str(e), e
+        assert "trimmed 图层里有竖着画的线" in str(e), e
     bad2 = json.loads(json.dumps(top_wb["document"]))
     B2 = {l["name"]: l for l in bad2["layers"]}
     bl = sorted(vc_file.lay_children(B2["marker bands"]), key=lambda n: vc_file.line_ends(n)[0][1])
@@ -951,7 +955,7 @@ def run():
     assert workbench.match_lanes(prev, [0.5, 1.0, 2.0, 2.5]) == [0, 1, 2, 3]
     assert workbench.match_lanes(prev, [0.6, 1.1, 1.4, 2.0, 2.5]) == [0, 1, 2, 3, 4]
     assert workbench.match_lanes(prev, [0.5, 1.0, 1.5, 2.0, 3.4]) == [0, 1, 2, 3, 4]
-    fake = {"lanes": [{"left_cm": c - 0.1, "right_cm": c + 0.1} for c in (0.5, 1.0, 1.25, 1.5, 2.0, 2.5)]}
+    fake = {"lanes": [_lane(c - 0.1, c + 0.1) for c in (0.5, 1.0, 1.25, 1.5, 2.0, 2.5)]}
     assert workbench.lane_names_after(fake, prev, nm) == ["M", "A", "B", "C", "D", None]
     ok += 1
 
@@ -1108,10 +1112,7 @@ def run():
         _run([MAGICK, "-size", "860x625", "xc:gray(200)"] + draw + ["-depth", "8", gpath])
         png_b = open(gpath, "rb").read()
         mdl5 = {"gel": {"width_cm": 8.6, "height_cm": 6.25},
-                "window": {"top_cm": 0.0, "bottom_cm": 6.0},
-                "lanes": [{"left_cm": 0.35, "right_cm": 0.85, "trimmed": False},
-                          {"left_cm": 1.35, "right_cm": 1.85, "trimmed": False},
-                          {"left_cm": 2.35, "right_cm": 2.85, "trimmed": True}],
+                "lanes": [_lane(0.35, 0.85), _lane(1.35, 1.85), _lane(2.35, 2.85, trimmed=True)],
                 "bands": [{"mw": m, "y_cm": y} for m, y in zip(mws, rows_cm)],
                 "marker_lane": 1, "meta": {}}
         rep = profiles.analyze(mdl5, png_b, ["M", "S1", None])
@@ -1603,8 +1604,8 @@ def run():
     assert workbench.match_lanes([0.0, 1.0], []) == []
     assert workbench.match_lanes([0.0, 1.0], [0.90], tol=0.05) == [0]             # tol 不再起作用
     names15 = ["M"] + ["L%d" % i for i in range(1, 15)]
-    fake_m = {"lanes": [{"left_cm": 0.0, "right_cm": 0.7898, "trimmed": False}]
-                        + [{"left_cm": prev15[i] - 0.26, "right_cm": prev15[i] + 0.26, "trimmed": False}
+    fake_m = {"lanes": [_lane(0.0, 0.7898)]
+                        + [_lane(prev15[i] - 0.26, prev15[i] + 0.26)
                            for i in range(1, 15)]}
     assert workbench.lane_names_after(fake_m, prev15, names15) == names15, "拖边后名字没留住"
     ok += 1
@@ -1726,14 +1727,19 @@ def run():
 
     # 122) 样品带刻度（ep-xfu.2，spec §4.2/§4.4）：render 的刻度都在 sample bands 图层（紧挨 analysis 上面、
     #      解锁、不打印）、名字 peak n.k（k = 道内自上而下）、绿色 0.5 pt、仍以泳道中心 ±0.08 cm；marker 道
-    #      没有刻度；analysis 层只剩 tag n。add_workbench 的 peaks 入口同样按新图层与新名字写。
+    #      没有刻度；analysis 层 = tag n + 每道两条 edge n.k 起止边辅助线（没有 window 层了）。
+    #      add_workbench 的 peaks 入口同样按新图层与新名字写。
     L5 = {l["name"]: l for l in d5["layers"]}
     lay_names5 = [l["name"] for l in d5["layers"]]
     assert lay_names5.index("sample bands") == lay_names5.index("analysis") + 1, lay_names5
     assert vc_file.layer_flags(L5["sample bands"]) == (True, False, False)
     an5 = vc_file.lay_children(L5["analysis"])
-    assert [n["name"] for n in an5] == ["tag %d" % i for i in range(1, 16)], [n["name"] for n in an5]
-    assert all(n["kind"]["type"] == "text" for n in an5)
+    tags5 = [n for n in an5 if (n.get("name") or "").startswith("tag ")]
+    edges5 = [n for n in an5 if (n.get("name") or "").startswith("edge ")]
+    assert [n["name"] for n in tags5] == ["tag %d" % i for i in range(1, 16)], [n["name"] for n in tags5]
+    assert all(n["kind"]["type"] == "text" for n in tags5)
+    assert [n["name"] for n in edges5] == ["edge %d.%d" % (i, k) for i in range(1, 16) for k in (1, 2)]
+    assert len(an5) == len(tags5) + len(edges5)
     ticks5 = vc_file.lay_children(L5["sample bands"])
     assert all(re.match(r"^peak \d+\.\d+$", n["name"] or "") for n in ticks5), [n["name"] for n in ticks5]
     by5 = {}
@@ -1827,14 +1833,18 @@ def run():
     assert set(old_ids) <= {op["id"] for op in ops_old if op["op"] == "delete"}, "旧刻度没删"
     made = [op["spec"] for op in ops_old if op["op"] == "create" and op["layer"] == "sample bands"]
     assert made and all(re.match(r"^peak \d+\.\d+$", sp["name"]) for sp in made), [sp["name"] for sp in made]
-    assert all(op["spec"]["kind"] == "text" for op in ops_old if op["op"] == "create" and op["layer"] == "analysis")
+    made_an = [op["spec"] for op in ops_old if op["op"] == "create" and op["layer"] == "analysis"]
+    assert all((sp["kind"] == "text") == (sp["name"].startswith("tag ")) for sp in made_an), made_an
+    assert [sp["name"] for sp in made_an if sp["kind"] == "line"] == \
+        ["edge %d.%d" % (i, k) for i in range(1, 16) for k in (1, 2)]
     assert meta_old["peak_auto"] == pa5, meta_old.get("peak_auto")
     figure.apply_ops_json(top_old, ops_old)
     L_new = {l["name"]: l for l in d_old["layers"]}
     assert "sample bands" in L_new
     assert [n["name"] for n in vc_file.lay_children(L_new["sample bands"])] == [sp["name"] for sp in made]
     an_new = vc_file.lay_children(L_new["analysis"])
-    assert [n["name"] for n in an_new] == ["tag %d" % i for i in range(1, 16)] and \
+    assert [n["name"] for n in an_new if (n.get("name") or "").startswith("tag ")] == \
+        ["tag %d" % i for i in range(1, 16)] and \
         not ({n["id"] for n in an_new} & set(old_ids)), "analysis 里还有旧刻度"
     meta_old_txt = json.loads(vc_file.text_info(
         [n for n in vc_file.lay_children(L_new["ep-meta"]) if n["name"] == "ep-meta"][0])["text"])
@@ -1867,10 +1877,7 @@ def run():
         _run([MAGICK, "-size", "860x625", "xc:gray(200)"] + draw_ov + ["-depth", "8", gp_ov])
         png_ov = open(gp_ov, "rb").read()
         mdl_ov = {"gel": {"width_cm": 8.6, "height_cm": 6.25},
-                  "window": {"top_cm": 0.0, "bottom_cm": 6.0},
-                  "lanes": [{"left_cm": 0.35, "right_cm": 0.85, "trimmed": False},
-                            {"left_cm": 1.35, "right_cm": 1.85, "trimmed": False},
-                            {"left_cm": 2.35, "right_cm": 2.85, "trimmed": False}],
+                  "lanes": [_lane(0.35, 0.85), _lane(1.35, 1.85), _lane(2.35, 2.85)],
                   "bands": [{"mw": m, "y_cm": y} for m, y in zip((100.0, 50.0, 25.0, 12.5), rows_ov)],
                   "marker_lane": 1, "meta": {}}
         names_ov = ["M", "S", "X"]
@@ -2358,7 +2365,6 @@ def run():
         assert data_leg["low_confidence"] is True and "draft" not in data_leg, data_leg
         old_exp = {"schema": workbench_io.SCHEMA, "version": workbench_io.VERSION,
                    "gel": {"width_cm": 8.6, "height_cm": 6.25},
-                   "window": {"top_cm": 0.15, "bottom_cm": 6.06},
                    "marker_lane": 1, "lanes": data_leg["lanes"], "bands": data_leg["bands"], "draft": True}
         good_leg = workbench_io.validate_export(old_exp, mleg)
         assert good_leg["low_confidence"] is True and "draft" not in good_leg, good_leg
@@ -2437,11 +2443,10 @@ def _baseline_bands(model, png):
     """
     w, h, gray = profiles.gel_gray(png)
     ppc = w / float(model["gel"]["width_cm"])
-    top = max(0.0, model["window"]["top_cm"])
-    bottom = min(model["gel"]["height_cm"], model["window"]["bottom_cm"])
     cal = build_cal([(b["y_cm"], b["mw"]) for b in model["bands"]])
     out = []
     for ln in model["lanes"]:
+        top, bottom = profiles.lane_span_cm(ln)
         ys, gs = profiles.lane_profile(gray, w, h, ppc, ln["left_cm"], ln["right_cm"], top, bottom)
         _base, _ink, sm = profiles.ink_trace(gs, ppc)
         called, _noise = profiles.call_bands(ys, gs, sm, ppc)
@@ -2476,9 +2481,8 @@ def _peak_doc(td):
     p = os.path.join(td, "gel.png")
     _peak_gel(p)
     png = open(p, "rb").read()
-    lanes = [{"left_cm": a, "right_cm": a + 1.0, "trimmed": False} for a in PEAK_LANES_CM]
+    lanes = [_lane(a, a + 1.0) for a in PEAK_LANES_CM]
     mdl = {"gel": {"width_cm": 8.6, "height_cm": 6.25},
-           "window": {"top_cm": 0.0, "bottom_cm": 6.0},
            "lanes": lanes,
            "bands": [{"mw": mw, "y_cm": y}
                      for mw, y in zip((100.0, 50.0, 25.0, 12.5), (1.0, 2.0, 3.0, 4.0))],
@@ -2702,6 +2706,12 @@ def _write(path, data):
         f.write(data)
 
 
+def _lane(a, b, top=0.0, bottom=6.0, trimmed=False):
+    """测试用泳道：两条 2 锚点折线（等价于旧的 left_cm / right_cm + 积分窗）。"""
+    return {"left_points": [[a, top], [a, bottom]], "right_points": [[b, top], [b, bottom]],
+            "left_cm": a, "right_cm": b, "warped": False, "trimmed": trimmed}
+
+
 def _synth_wb_doc(model):
     """selftest：模型 → 只有 Workbench 的 vc_file 文档（胶面图是 _tiny_png，宽高比与胶面一致）。"""
     doc = vc_file.new_doc("wb")
@@ -2735,12 +2745,13 @@ def _assert_model_close(a, b, tol=1e-3):
     assert a["marker_lane"] == b["marker_lane"], (a["marker_lane"], b["marker_lane"])
     for k in ("width_cm", "height_cm"):
         assert abs(a["gel"][k] - b["gel"][k]) < tol, (k, a["gel"], b["gel"])
-    for k in ("top_cm", "bottom_cm"):
-        assert abs(a["window"][k] - b["window"][k]) < tol, (k, a["window"], b["window"])
     assert len(a["lanes"]) == len(b["lanes"]), (len(a["lanes"]), len(b["lanes"]))
     for x, y in zip(a["lanes"], b["lanes"]):
-        assert x["trimmed"] == y["trimmed"] and abs(x["left_cm"] - y["left_cm"]) < tol \
-            and abs(x["right_cm"] - y["right_cm"]) < tol, (x, y)
+        assert x["trimmed"] == y["trimmed"], (x, y)
+        for side in ("left_points", "right_points"):
+            assert len(x[side]) == len(y[side]), (side, x, y)
+            for p_, q_ in zip(x[side], y[side]):
+                assert abs(p_[0] - q_[0]) < tol and abs(p_[1] - q_[1]) < tol, (side, p_, q_, x, y)
     assert [x["mw"] for x in a["bands"]] == [y["mw"] for y in b["bands"]]
     assert all(abs(x["y_cm"] - y["y_cm"]) < tol for x, y in zip(a["bands"], b["bands"]))
 

@@ -76,9 +76,11 @@ def profile(model, png, lane):
     if abs(h / ppc - model["gel"]["height_cm"]) > max(0.02, 2.0 / ppc):
         raise RuntimeError("胶面图 %dx%d px 与胶面 %.3f×%.3f cm 不成比例"
                            % (w, h, model["gel"]["width_cm"], model["gel"]["height_cm"]))
-    top = max(0.0, model["window"]["top_cm"])
-    bottom = min(model["gel"]["height_cm"], model["window"]["bottom_cm"])
     ln = model["lanes"][int(lane) - 1]
+    # 没有全局积分窗：用这条道自己的起止边（左右折线首 / 末锚点的中点 y）
+    top, bottom = profiles.lane_span_cm(ln)
+    top = max(0.0, min(float(model["gel"]["height_cm"]), top))
+    bottom = min(float(model["gel"]["height_cm"]), max(top + 1e-6, bottom))
     if _SAMPLE is not None:
         ys, gs = _SAMPLE(gray, w, h, ppc, ln, top, bottom, model["gel"]["height_cm"])
     else:

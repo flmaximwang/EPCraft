@@ -30,7 +30,7 @@ The result is that a hand correction has no precise continuation point, and the 
 | Canvas | Editable state (owned by the user) | Written by | Read by |
 |---|---|---|---|
 | `Crop` | `crop` frame (move / rotate / uniform scale) over the `photo` preview | `canvas img-to-crop` (photo), `crop` (frame) | `canvas crop-to-workbench` |
-| `Workbench` | `lanes` separators, `trimmed` marks, `window`, `marker bands`, `sample bands` | `canvas crop-to-workbench`, `workbench lane-position` / `lane-label` / `marker-band-detect` / `sample-band-detect` | `canvas workbench-to-profile` / `-figure` |
+| `Workbench` | `lanes` separators (anchor polylines, no shared `window` layer), `trimmed` marks, `marker bands`, `sample bands` | `canvas crop-to-workbench`, `workbench lane-position` / `lane-label` / `marker-band-detect` / `sample-band-detect` | `canvas workbench-to-profile` / `-figure` |
 | `Profiles` | nothing (derived) | `canvas workbench-to-profile` | the user's eyes; `export` |
 | `Figure` | label text / size / angle / position (kept by `plan_sync`) | `canvas workbench-to-figure` | `export` |
 
@@ -113,15 +113,15 @@ Each row is the whole write set of that stage. Anything not listed is untouched,
 | `canvas init-canvas` | — (refuses an existing path) | document skeleton: artboards `Figure`/`Workbench`/`Profiles`/`Crop`, all `workbench.LAYERS`, empty `ep-meta` | any canvas content; the app (offline) |
 | `canvas img-to-crop` | photo; `--gel-size`, `--gel-lanes`, `--dpi` | `photo` layer, `Crop` artboard rect, `ep-meta` (`photo`, `photo_sha1`, `gel`, `preset`, `dpi`) | the `crop` frame; all other canvases |
 | `crop detect` | photo (stage 1 under the preset prior) | `crop` layer (one rectangle, preset aspect), `ep-meta.crop` (`frame_px`, `stage1`) | `photo` layer; Workbench and later |
-| `canvas crop-to-workbench` | `Crop` frame (live or saved), `ep-meta.photo` + sha1, marker + lane config | gel PNG on `Workbench`, `window`, `lanes`, `trimmed`, `analysis`, `marker bands`, `sample bands`, `ep-meta` (`crop.frame_px`, `dpi`, `profiles_layout`) | `Figure`, `Profiles`; the `Crop` frame |
-| `workbench lane-position` | gel PNG, `--mode`, `--lanes`/`--gel-size` prior, or `--positions`/`--move`/`--line` | `lanes` layer (n+1 separators, trapezoid endpoints allowed), `ep-meta` lane geometry | `analysis`, `trimmed`, `marker bands`, `sample bands`, `window` |
+| `canvas crop-to-workbench` | `Crop` frame (live or saved), `ep-meta.photo` + sha1, marker + lane config | gel PNG on `Workbench`, `lanes`, `trimmed`, `analysis`, `marker bands`, `sample bands`, `ep-meta` (`crop.frame_px`, `dpi`, `profiles_layout`) | `Figure`, `Profiles`; the `Crop` frame |
+| `workbench lane-position` | gel PNG, `--mode`, `--lanes`/`--gel-size` prior, or `--positions`/`--move`/`--line` | `lanes` layer (n+1 anchor polylines, any anchor count), `ep-meta` lane geometry | `analysis`, `trimmed`, `marker bands`, `sample bands` |
 | `workbench lane-label` | `lanes` separators, `--lanes` / `--trim-lanes` / `--label-angle` | `analysis` lane numbers, `trimmed` marks, `ep-meta` (`lane_names`, `lane_angles`, `label_angle`) | `lanes` separators |
 | `workbench marker-band-detect` | gel PNG, lane geometry, marker config (`--markers`/`--preset`/`--lane`, else `ep-meta`) | `marker bands` layer (`band <MW>`), `ep-meta.marker_lane` + `marker_confidence` | `lanes`, `trimmed`, `sample bands` |
-| `workbench sample-band-detect` | gel PNG, `lanes`, `window`, `marker bands`, `sample bands` (as overrides), `--reset-peaks` | `sample bands` layer (`peak n.k`), `ep-meta` (`peak_auto`, `peak_overrides`, `bands`) | `lanes`, `marker bands`, `window` |
+| `workbench sample-band-detect` | gel PNG, `lanes`, `marker bands`, `sample bands` (as overrides), `--reset-peaks` | `sample bands` layer (`peak n.k`), `ep-meta` (`peak_auto`, `peak_overrides`, `bands`) | `lanes`, `marker bands` |
 | `canvas workbench-to-profile` | Workbench + analysis | `Profiles` artboard `profiles` layer, `<stem>.mw.json` | `Workbench` layers, `Figure` |
 | `canvas workbench-to-figure` | Workbench + analysis + existing Figure labels | `Figure` `gel` (lane-interior `gel seg` clips), `labels`, artboard size, `<stem>.mw.json` | `Workbench` layers, `Profiles` |
 | `export --canvas …` | document (via the app) | PNG(s); `<stem>.mw.json` when `figure`/`all` | the document |
-| `import --canvas …` | JSON file | that canvas only (`crop` frame, or Workbench lanes/window/bands/ticks), then save | other canvases; no downstream stage |
+| `import --canvas …` | JSON file | that canvas only (`crop` frame, or Workbench lanes/bands/ticks), then save | other canvases; no downstream stage |
 
 `workbench-to-profile` and `workbench-to-figure` keep the existing derived-stage machinery: `plan_sync` produces an incremental plan (label text / size / angle / position survive), `_stage_filter` keeps only ops that belong to the target canvas and its layers, and `_canonical` + index remap make a reordered artboard list harmless. Both write `fig.mw.json` because both recompute the analysis.
 
@@ -145,7 +145,7 @@ Each row is the whole write set of that stage. Anything not listed is untouched,
 | `export DOC --canvas crop --format json [--out PATH]` | the Crop frame: `ep-meta.crop` plus the resolved `frame_px` corners and `dpi` |
 | `export DOC --canvas workbench --format json [--out PATH]` | the existing versioned Workbench snapshot (`schema: "ep-craft-workbench-lanes"`, `workbench_io`), now without its trailing `sync` |
 | `import DOC --canvas crop --input PATH` | validate, replace the `crop` layer + `ep-meta.crop`, save |
-| `import DOC --canvas workbench --input PATH` | validate, apply lanes / window / trim / names / marker lane / bands / ticks as one undo step, save |
+| `import DOC --canvas workbench --input PATH` | validate, apply lanes / trim / names / marker lane / bands / ticks as one undo step, save |
 
 Rules carried over unchanged: `--out` must not resolve to a file the command reads, the output directory must already exist (never created implicitly), and a `figure` PNG target may not be the document. `import` is strict all-or-nothing and never runs a downstream stage; the message tells the user which `epcraft canvas …` (or `pipeline --entry=…`) to run next. `export --dpi` defaults to `300` for `figure` and to `ep-meta.dpi` for the other canvases.
 

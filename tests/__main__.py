@@ -3,7 +3,7 @@
 from .cli import test_cli, test_pipeline, test_workflow
 from .core import test_core
 from .densitometry import test_ep4xa_acceptance
-from .gel import test_marker_redetect
+from .gel import test_lane_warp_acceptance, test_marker_redetect
 from .vc import test_workbench_io
 
 
@@ -15,6 +15,7 @@ def main():
     test_pipeline.run()
     test_ep4xa_acceptance.run()
     test_marker_redetect.selftest()
+    test_lane_warp_acceptance.run()
 
 
 if __name__ == "__main__":

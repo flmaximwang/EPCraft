@@ -199,8 +199,10 @@ def build_doc(path, marker=MARK_PASS, band_ys=None, confidence=None, marker_lane
             "prev_centres_cm": CENTRES,
             "marker_confidence": confidence if confidence is not None else gated(marker, ladder)}
     model = {"gel": {"width_cm": W_CM, "height_cm": H_CM},
-             "window": {"top_cm": WIN[0], "bottom_cm": WIN[1]},
-             "lanes": [{"left_cm": a, "right_cm": b, "trimmed": False} for a, b in LANES],
+             "lanes": [{"left_points": [[a, WIN[0]], [a, WIN[1]]],
+                        "right_points": [[b, WIN[0]], [b, WIN[1]]],
+                        "left_cm": a, "right_cm": b, "warped": False, "trimmed": False}
+                       for a, b in LANES],
              "bands": [{"mw": m, "y_cm": round(float(y), 4)} for (_t, m), y in zip(labels, band_ys)],
              "marker_lane": marker_lane, "meta": meta}
     raw = {}
@@ -254,8 +256,10 @@ def build_crop_doc(path, workdir, stale=STALE_SHIFT_CM, marker=MARK_PASS, sample
             "crop": {"photo_size": [pw, ph], "photo_sha1": crop.photo_sha1(photo),
                      "frame_px": [list(p) for p in frame_px], "stage1": {}}}
     model = {"gel": {"width_cm": W_CM, "height_cm": H_CM},
-             "window": {"top_cm": WIN[0], "bottom_cm": WIN[1]},
-             "lanes": [{"left_cm": a, "right_cm": b, "trimmed": False} for a, b in LANES],
+             "lanes": [{"left_points": [[a, WIN[0]], [a, WIN[1]]],
+                        "right_points": [[b, WIN[0]], [b, WIN[1]]],
+                        "left_cm": a, "right_cm": b, "warped": False, "trimmed": False}
+                       for a, b in LANES],
              "bands": [{"mw": m, "y_cm": round(float(y), 4)} for (_t, m), y in zip(LABELS, band_ys)],
              "marker_lane": 1, "meta": meta}
     raw = {}
@@ -834,6 +838,10 @@ def test_low_confidence_downstream(work):
     _check(conf.get("ok") is False and bool(conf.get("gate")), "低置信没写进 ep-meta：%r" % (conf,))
     rc2, out2, err2 = _to_figure(d, fake)
     _check(rc2 == 0, "workbench-to-figure 失败（rc=%r, stderr=%r）" % (rc2, err2[:500]))
+    # Figure 阶段不再跑剖面 / 不写报告（spec §5.2）：报告由 workbench-to-profile 写
+    _check(not os.path.exists(mw_out), "workbench-to-figure 不该写 fig.mw.json")
+    rc2b, _o2b, err2b = _to_profile(d, fake)
+    _check(rc2b == 0, "workbench-to-profile 失败（rc=%r, stderr=%r）" % (rc2b, err2b[:500]))
     _check(os.path.exists(mw_out), "没有写 fig.mw.json")
     mw = json.load(open(mw_out, encoding="utf-8")) if os.path.exists(mw_out) else {}
     _check(mw.get("calibration", {}).get("low_confidence") is True,
@@ -893,8 +901,8 @@ def test_lane_position_trapezoid_single_move(work):
     model, _meta = _readback(d)
     got = [(round(a, 4), round(b, 4)) for a, b in workbench.lane_edges(model)]
     _check(got == [(round(a, 4), round(b, 4)) for a, b in edges], "梯形端点没按 --positions 落：%r" % (got,))
-    _check(model["lanes"][0].get("left_bottom_cm") == 0.15,
-           "梯形泳道没写 left_bottom_cm：%r" % (model["lanes"][0],))
+    _check(abs(model["lanes"][0]["left_points"][-1][0] - 0.15) < 1e-6,
+           "梯形泳道底锚点没落在 0.15：%r" % (model["lanes"][0],))
     before = got
     rc, out, err = _lane_position(d, fake, "--mode", "manual", "--move", "2=+0.03")
     _check(rc == 0, "--move 2=+0.03 失败（rc=%r, stderr=%r）" % (rc, err[:400]))

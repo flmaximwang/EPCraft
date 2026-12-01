@@ -4,7 +4,7 @@
 
 每个命令**只写自己那一层**（spec `canvas-pipeline.md` §6 的 Write 列），所以从任何 `--entry` 续跑都安全：
 
-    canvas crop-to-workbench   Crop 框 → 胶面图、window、泳道分隔线种子、ep-meta
+    canvas crop-to-workbench   Crop 框 → 胶面图、泳道分隔线种子（纯锚点折线）、ep-meta
                                （不画泳道号 / trim / band 线 / 刻度 —— 它们归下面四条）
     workbench lane-position    只重建 lanes 图层（auto = 重新种子；manual = --positions/--move/--line）
     workbench lane-label       只重建 analysis（泳道号）与 trimmed（灰短线），+ ep-meta 的泳道名/角度
@@ -35,7 +35,7 @@ from . import document as wdoc
 
 
 PT = vc_file.PT_PER_CM
-_WB_LAYERS = ("gel", "window", "lanes", "trimmed", "analysis", "sample bands", "marker bands")
+_WB_LAYERS = ("gel", "lanes", "trimmed", "analysis", "sample bands", "marker bands")
 
 
 # ---------------------------------------------------------------- 线工具的共用小件
@@ -87,42 +87,40 @@ def _spec_pt(sp, gx, gy):
                 b=[gx + sp["b"][0] * PT, gy + sp["b"][1] * PT])
 
 
-def _edge_x(xt, xb, y_cm, height_cm):
-    """分隔线在 y 处的 x：edges 记的是胶顶（y=0）/ 胶底（y=H）两行的值。
-
-    线实际画在积分窗 top..bottom 之间，所以窗口端点要按同一条直线插值 —— 直接拿胶顶 / 胶底的
-    x 去画会把斜线画成另一条斜率，`from_document` 再延长回两行时值就偏了（梯形泳道尤其明显）。
-    """
-    if abs(float(xb) - float(xt)) <= 1e-12:
-        return float(xt)
-    y = min(float(height_cm), max(0.0, float(y_cm)))
-    return float(xt) + (float(xb) - float(xt)) * (y / float(height_cm))
+def _path_spec(layer, name, pts, rgb, width):
+    """文档 pt 的开放折线规格（不带 live，纯锚点路径；用户可在 VectorCraft 里继续加锚点）。"""
+    return {"kind": "polyline", "layer": layer, "name": name,
+            "points": [[float(x), float(y)] for x, y in pts],
+            "rgb": list(rgb), "width": float(width)}
 
 
-def _edges_ops(document, model, edges, top, bottom):
-    """把 lanes 图层的 n+1 条线摆成 edges=[(x_top, x_bottom)]（按 x 排序、多删少补）。
+def _node_points(node):
+    """文档里一条开放路径的全部锚点（pt）→ [(x, y), …]。"""
+    return vc_file.path_points(node)
 
-    edges 的两个 x 是**胶顶 / 胶底**两行的值；落笔时插值到 window 的 top / bottom。
-    """
-    gx, gy = vc_file.doc_origin(document)
-    H = float(model["gel"]["height_cm"])
 
-    def drawn(xt, xb):
-        return ((gx + _edge_x(xt, xb, top, H) * PT, gy + top * PT),
-                (gx + _edge_x(xt, xb, bottom, H) * PT, gy + bottom * PT))
+def _same_points(got, want, tol=0.01):
+    return (len(got) == len(want)
+            and all(_same_pt(tuple(g), tuple(w)) for g, w in zip(got, want)))
 
-    lnodes = sorted(_line_nodes(document, "lanes"), key=lambda n: _mid(n)[0])
-    targets = [drawn(xt, xb) for xt, xb in edges]
+
+def _separator_ops(document, seps, gx, gy):
+    """把 lanes 图层的 n+1 条分隔线摆成 seps（cm 折线，按从左到右排好；多删少补）。
+
+    折线保留全部锚点：只有条数变化或锚点真的挪了才动对象（跑两次 = 0 个改动）。"""
+    nodes = sorted(_line_nodes(document, "lanes"),
+                   key=lambda n: (_node_points(n) or [(0.0, 0.0)])[0][0])
+    targets = [[(gx + x * PT, gy + y * PT) for x, y in sep] for sep in seps]
     ops = []
-    for n, (a, b) in zip(lnodes, targets):
-        _reshape(n, a, b, ops)
-    for n in lnodes[len(targets):]:
+    for n, want in zip(nodes, targets):
+        if not _same_points(_node_points(n), want):
+            ops.append({"op": "reshape", "id": n["id"], "points": [list(p) for p in want], "closed": False})
+    for n in nodes[len(targets):]:
         ops.append({"op": "delete", "id": n["id"]})
-    for xt, xb in edges[len(lnodes):]:
-        a, b = drawn(xt, xb)
-        ops.append({"op": "create", "layer": "lanes", "spec": _line_spec(
-            "lanes", "lane", a, b, wb.RGB["lane"], wb.LINE_W)})
-    return ops, lnodes, targets
+    for want in targets[len(nodes):]:
+        ops.append({"op": "create", "layer": "lanes",
+                    "spec": _path_spec("lanes", "lane", want, wb.RGB["lane"], wb.LINE_W)})
+    return ops
 
 
 # ---------------------------------------------------------------- 活文档：读 → 计划 → 落 → 存
@@ -188,20 +186,22 @@ def _warning_lines(notes):
 
 # ---------------------------------------------------------------- canvas crop-to-workbench
 
-def _seed_geometry(png, preset, lane_count, pitch_cm):
+def _seed_geometry(png, preset, lane_count, pitch_cm, height_cm=None):
     """胶面图 → (泳道几何, 种子信息)：加样孔定相位 / 等距梳子（wells.seed）。"""
     w, h, gray = profiles.gel_gray(png)
     ppc = w / float(preset["width_cm"])
     sd = well_grid.seed(gray, w, h, ppc, lane_count, float(pitch_cm))
     centres = [sd["first_cm"] + k * sd["pitch_cm"] for k in range(lane_count)]
-    lanes = wb._cells(centres, float(preset["width_cm"]), (), sd["pitch_cm"] / 2.0, sd["pitch_cm"] / 2.0)
+    top = wb.TOP_GUARD_CM
+    bottom = height_cm * (1.0 - wb.BOTTOM_GUARD)
+    lanes = wb._cells(centres, float(preset["width_cm"]), (), sd["pitch_cm"] / 2.0, sd["pitch_cm"] / 2.0,
+                      top, bottom)
     return lanes, sd
 
 
 def _workbench_model(preset, lanes, marker_lane, marker_labels, meta, trim, lane_names, height_cm):
     """建一个「只有几何」的 Workbench 模型（0 条 band 线、0 个刻度）。"""
     width_cm = float(preset["width_cm"])
-    top, bottom = wb.TOP_GUARD_CM, height_cm * (1.0 - wb.BOTTOM_GUARD)
     for ln in lanes:
         ln["trimmed"] = ln["trimmed"] if "trimmed" in ln else False
     m = dict(meta)
@@ -211,7 +211,6 @@ def _workbench_model(preset, lanes, marker_lane, marker_labels, meta, trim, lane
     m["prev_centres_cm"] = [round((ln["left_cm"] + ln["right_cm"]) / 2.0, 4) for ln in lanes]
     m.pop("marker_confidence", None)                      # 这一阶段还没检 band 线，置信交给 marker-band-detect
     return {"gel": {"width_cm": width_cm, "height_cm": height_cm},
-            "window": {"top_cm": round(float(top), 4), "bottom_cm": round(float(bottom), 4)},
             "lanes": lanes, "bands": [], "marker_lane": int(marker_lane), "meta": m}
 
 
@@ -245,7 +244,7 @@ def _clear_workbench(builder, document):
 
 
 def _write_shell(builder, model, gel_key, w_px, h_px):
-    """把「几何 + 胶面图」写进 builder：Workbench 画板、gel 图、window 两线、n+1 条分隔线、ep-meta。"""
+    """把「几何 + 胶面图」写进 builder：Workbench 画板、gel 图、n+1 条**纯锚点折线**分隔线、ep-meta。"""
     document = builder["top"]["document"]
     fr = wb.frame(model, 0.0, 0.0)
     wdoc.set_board_rect(builder, "Workbench", fr["artboard"])
@@ -260,15 +259,9 @@ def _write_shell(builder, model, gel_key, w_px, h_px):
     kids = vc_file.lay_children
     kids(vc_file.layer_by_name(document, "gel")).append(
         vc_file.image(builder, "gel", gel_key, w_px, h_px, gx, gy, s))
-    win = model["window"]
-    for nm in ("top", "bottom"):
-        y = Y(win[nm + "_cm"])
-        kids(vc_file.layer_by_name(document, "window")).append(
-            vc_file.line(builder, nm, (X(-wb.GRAB_CM), y), (X(W + wb.GRAB_CM), y), wb.RGB["window"], wb.LINE_W))
-    for x_t, x_b in wb.lane_edges(model, win["top_cm"], win["bottom_cm"], H):
+    for sep in wb.lane_separators(model):
         kids(vc_file.layer_by_name(document, "lanes")).append(
-            vc_file.line(builder, "lane", (X(x_t), Y(win["top_cm"])), (X(x_b), Y(win["bottom_cm"])),
-                         wb.RGB["lane"], wb.LINE_W))
+            vc_file.polyline(builder, "lane", [(X(x), Y(y)) for x, y in sep], wb.RGB["lane"], wb.LINE_W))
     wdoc.set_meta(builder, model["meta"])
     return fr
 
@@ -392,7 +385,7 @@ def cmd_crop_to_workbench(args):
     height_cm = vc_file.png_size(png)[1] * width_cm / float(vc_file.png_size(png)[0])
     print("[i] 按 Crop 框重新裁切：转 %.3f°、%d×%d px（%d dpi）" % (ang, want_px[0], want_px[1], dpi))
     face = dict(preset, width_cm=width_cm)
-    lanes, sd = _seed_geometry(png, face, lane_count, pitch)
+    lanes, sd = _seed_geometry(png, face, lane_count, pitch, height_cm)
     for i, ln in enumerate(lanes):
         ln["trimmed"] = (i + 1) in set(trim)
     # 重裁 / 换几何后旧的检测缓存全部失效：sample-band-detect 若还拿着旧 peak_auto，会以为
@@ -403,7 +396,7 @@ def cmd_crop_to_workbench(args):
     model = _workbench_model(face, lanes, cand[0], mk_labels, meta, trim, lane_names, height_cm)
     model["meta"].update(patch)
 
-    # 4) 写盘：清空 Workbench 内容层 → 胶面图 + window + 泳道线 + ep-meta
+    # 4) 写盘：清空 Workbench 内容层 → 胶面图 + 泳道折线 + ep-meta
     key, w_px, h_px = vc_file.add_image(builder, png)
     _clear_workbench(builder, document)
     _write_shell(builder, model, key, w_px, h_px)
@@ -486,42 +479,40 @@ def _parse_line(value):
     raise RuntimeError("--line 要写 x 或 x_top,x_bottom（收到 %r）" % (rest,))
 
 
-def _validate_edges(edges, model):
-    """n+1 条分隔线：条数对、x 在 0..width_cm、胶顶与胶底的顺序一致、不相交。"""
+def _validate_seps(seps, model):
+    """n+1 条分隔线折线：条数对、锚点都在胶面里、顶行与底行严格从左到右、两两不相交。"""
     W = float(model["gel"]["width_cm"])
-    H = float(model["gel"]["height_cm"])
     n = len(model["lanes"])
-    if len(edges) != n + 1:
-        raise RuntimeError("要给 %d 条分隔线（%d 条泳道），收到 %d 条" % (n + 1, n, len(edges)))
-    for i, (xt, xb) in enumerate(edges, 1):
-        for where, x in (("胶顶", xt), ("胶底", xb)):
+    if len(seps) != n + 1:
+        raise RuntimeError("要给 %d 条分隔线（%d 条泳道），收到 %d 条" % (n + 1, n, len(seps)))
+    for i, sep in enumerate(seps, 1):
+        if len(sep) < 2:
+            raise RuntimeError("第 %d 条分隔线只有 %d 个锚点 —— 至少要两个" % (i, len(sep)))
+        for x, y in sep:
             if not (-1e-9 <= x <= W + 1e-9):
-                raise RuntimeError("第 %d 条分隔线在%s的 x = %.4f cm 出了胶面（0–%.3f cm）" % (i, where, x, W))
-    if any(edges[i + 1][0] <= edges[i][0] for i in range(len(edges) - 1)):
-        raise RuntimeError("分隔线在胶顶那一行没有严格从左到右排好 —— 检查顺序（第 1 条最左）")
-    if any(edges[i + 1][1] <= edges[i][1] for i in range(len(edges) - 1)):
-        raise RuntimeError("分隔线在胶底那一行没有严格从左到右排好 —— 检查顺序（第 1 条最左）")
-    crossings = wb._edge_crossings(edges, H)
+                raise RuntimeError("第 %d 条分隔线的锚点 x = %.4f cm 出了胶面（0–%.3f cm）" % (i, x, W))
+    for row, where in ((0, "顶"), (-1, "底")):
+        xs = [sep[row][0] for sep in seps]
+        if any(b <= a for a, b in zip(xs, xs[1:])):
+            raise RuntimeError("分隔线在胶%s那一行没有严格从左到右排好 —— 检查顺序（第 1 条最左）" % where)
+    crossings = wb._separator_crossings(seps)
     if crossings:
         raise RuntimeError("分隔线在胶面内相交（%s）—— 把它们摆直或删掉一条"
                            % "，".join("第 %d 与第 %d 条 y≈%.2f cm" % (a, b, y) for a, b, y in crossings[:5]))
-    return edges
+    return seps
 
 
-def _lanes_from_edges(edges, model):
-    """n+1 条分隔线 → 泳道 dict（相邻两条夹一道；两端 x 不同 = 梯形，写四个端点键）。"""
+def _lanes_from_seps(seps):
+    """n+1 条分隔线折线 → 泳道 dict（相邻两条夹一道，共用同一条线）。"""
     lanes = []
-    for i, (a, b) in enumerate(zip(edges, edges[1:])):
-        ln = {"left_cm": round(a[0], 4), "right_cm": round(b[0], 4), "trimmed": False}
-        if abs(a[1] - a[0]) > 1e-9 or abs(b[1] - b[0]) > 1e-9:
-            ln.update(left_top_cm=round(a[0], 4), left_bottom_cm=round(a[1], 4),
-                      right_top_cm=round(b[0], 4), right_bottom_cm=round(b[1], 4))
+    for a, b in zip(seps, seps[1:]):
+        ln = {"left_points": [[round(x, 4), round(y, 4)] for x, y in a],
+              "right_points": [[round(x, 4), round(y, 4)] for x, y in b],
+              "left_cm": round(a[0][0], 4), "right_cm": round(b[0][0], 4), "trimmed": False}
+        ln["warped"] = wb.lane_is_warped(ln)
         lanes.append(ln)
-    for j, old in enumerate(model["lanes"]):
-        if j < len(lanes):
-            lanes[j]["trimmed"] = bool(old.get("trimmed"))
-    if edges[1][0] - edges[0][0] < 0.02 or edges[-1][0] - edges[-2][0] < 0.02:
-        raise RuntimeError("首道或末道的胶顶边宽不足 0.02 cm —— 分隔线摆得太近了")
+    if seps[1][0][0] - seps[0][0][0] < 0.02 or seps[-1][0][0] - seps[-2][0][0] < 0.02:
+        raise RuntimeError("首道或末道的顶边宽不足 0.02 cm —— 分隔线摆得太近了")
     return lanes
 
 
@@ -533,7 +524,8 @@ def _auto_edges(name, model, png, args, meta):
                   or preset.get("lane_pitch_cm") or 0.0)
     if pitch <= 0:
         raise RuntimeError("ep-meta 里没有 lane_pitch_cm 也没有 --gel-size —— 给一个预设")
-    lanes, sd = _seed_geometry(png, {"width_cm": model["gel"]["width_cm"]}, lane_count, pitch)
+    lanes, sd = _seed_geometry(png, {"width_cm": model["gel"]["width_cm"]}, lane_count, pitch,
+                               float(model["gel"]["height_cm"]))
     edges = [(ln["left_cm"], ln["left_cm"]) for ln in lanes] + [(lanes[-1]["right_cm"], lanes[-1]["right_cm"])]
     print("[i] 泳道种子（auto）：%s，孔距 %.3f cm，首道中心 %.3f cm%s"
           % ({"wells": "按加样孔定相", "even": "看不清孔，预设间距居中"}.get(sd["source"], sd["source"]),
@@ -542,50 +534,60 @@ def _auto_edges(name, model, png, args, meta):
 
 
 def cmd_lane_position(args):
-    """`epcraft workbench lane-position DOC [--mode auto|manual]`：只重建 lanes 图层。"""
+    """`epcraft workbench lane-position DOC [--mode auto|manual]`：只重建 lanes 图层。
+
+    分隔线是**纯锚点折线**：`--move` 平移整条折线的全部锚点（保住用户已经拖弯的形状）；
+    `--positions` / `--line` / `--mode auto` 是明确要求「摆成直的」，会把对应分隔线重建为 2 锚点直线。
+    """
     path = wdoc.require_path(args.doc, "workbench lane-position")
     port = int(getattr(args, "port", vc_control.DEFAULT_PORT))
     ctx = live(path, port)
     model = ctx["model"]
     meta = model["meta"]
     _warning_lines(ctx["notes"])
-    H = float(model["gel"]["height_cm"])
     n = len(model["lanes"])
-    cur = wb.lane_edges(model)                       # 胶顶 / 胶底两行上的现行分隔线
+    seps = wb.lane_separators(model)                 # 现行 n+1 条折线（cm）
+    y0 = min(sep[0][1] for sep in seps)
+    y1 = max(sep[-1][1] for sep in seps)
     mode = getattr(args, "mode", "auto")
+    straight = [[(sep[0][0], y0), (sep[-1][0], y1)] for sep in seps]
     if mode == "manual":
-        edges = [(float(a), float(b)) for a, b in cur]
-        if getattr(args, "positions", None):
-            edges = _positions_spec(args.positions)
-        for value in getattr(args, "line", None) or []:
-            idx, xy = _parse_line(value)
-            if idx > n + 1:
-                raise RuntimeError("--line 的第 %d 条越界：本胶只有 1–%d 条分隔线" % (idx, n + 1))
-            edges[idx - 1] = xy
+        want_straight = bool(getattr(args, "positions", None)) or bool(getattr(args, "line", None))
+        if want_straight:
+            edges = [(sep[0][0], sep[-1][0]) for sep in seps]
+            if getattr(args, "positions", None):
+                edges = _positions_spec(args.positions)
+            for value in getattr(args, "line", None) or []:
+                idx, xy = _parse_line(value)
+                if idx > n + 1:
+                    raise RuntimeError("--line 的第 %d 条越界：本胶只有 1–%d 条分隔线" % (idx, n + 1))
+                edges[idx - 1] = xy
+            straight = [[(xt, y0), (xb, y1)] for xt, xb in edges]
+        seps = [list(sep) for sep in straight]
         for value in getattr(args, "move", None) or []:
             idx, dx = _parse_move(value)
             if idx > n + 1:
                 raise RuntimeError("--move 的第 %d 条越界：本胶只有 1–%d 条分隔线" % (idx, n + 1))
-            xt, xb = edges[idx - 1]
-            edges[idx - 1] = (xt + dx, xb + dx)
+            seps[idx - 1] = [(x + dx, y) for x, y in seps[idx - 1]]
     else:
         if getattr(args, "positions", None) or getattr(args, "move", None) or getattr(args, "line", None):
             raise RuntimeError("--positions / --move / --line 只配 --mode manual（现在 mode=auto）")
         edges = _auto_edges(path, model, ctx["png"], args, meta)
-    edges = _validate_edges(edges, model)
-    lanes = _lanes_from_edges(edges, model)
+        seps = [[(xt, y0), (xb, y1)] for xt, xb in edges]
+    _validate_seps(seps, model)
+    lanes = _lanes_from_seps(seps)
 
-    window = model["window"]
-    top, bottom = float(window["top_cm"]), float(window["bottom_cm"])
-    ops, lnodes, targets = _edges_ops(ctx["document"], model, edges, top, bottom)
-    summary = {"ops": len(ops), "changed": len([op for op in ops if op["op"] != "create"])}
+    gx, gy = vc_file.doc_origin(ctx["document"])
+    ops = _separator_ops(ctx["document"], seps, gx, gy)
+    for lane, old in zip(lanes, model["lanes"]):
+        lane["trimmed"] = bool(old.get("trimmed"))
     patch = {"prev_centres_cm": [round((ln["left_cm"] + ln["right_cm"]) / 2.0, 4) for ln in lanes],
-             "lane_geometry": {"edges": [[xt, xb] for xt, xb in edges]}}
+             "lane_geometry": {"edges": [[round(sep[0][0], 4), round(sep[-1][0], 4)] for sep in seps]}}
     ops += meta_patch(ctx, patch)
     if ops:
         commit(ctx, ops, path, "epcraft lane-position")
-        print("[i] 泳道分隔线：%d 条（%s）" % (len(edges),
-              "只剩竖线" if all(abs(a - b) < 1e-9 for a, b in edges) else "有梯形边（两端 x 不同）"))
+        print("[i] 泳道分隔线：%d 条（%s）" % (len(seps), "直边" if all(
+            len(sep) == 2 for sep in seps) else "有弯曲边（折线锚点已保留）"))
     else:
         print("[i] 泳道分隔线已经是这样了（0 个改动）")
     return 0
@@ -595,12 +597,14 @@ def cmd_lane_position(args):
 
 def _tag_specs(model, gx, gy):
     """analysis 层的 `tag <i>` 规格（胶顶上沿 4 pt）。"""
-    H = float(model["gel"]["height_cm"])
     out = []
     for i, ln in enumerate(model["lanes"], 1):
+        left, right = wb.side_points(ln, "left"), wb.side_points(ln, "right")
+        y_top = (left[0][1] + right[0][1]) / 2.0
         out.append({"kind": "text", "layer": "analysis", "name": "tag %d" % i, "text": str(i),
-                    "size": 6.0, "x": gx + wb.lane_centre_at(ln, 0.0, H) * PT, "y": gy - 4,
+                    "size": 6.0, "x": gx + wb.lane_centre_at(ln, y_top) * PT, "y": gy - 4,
                     "justify": "Center", "rgb": (0.35, 0.35, 0.35)})
+    out += wb.edge_specs(model, gx, gy)          # 每道顶 / 底起止边（没有 window 层了，spec §2.3）
     return out
 
 

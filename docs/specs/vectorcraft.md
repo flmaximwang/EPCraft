@@ -18,7 +18,7 @@ Automatic detection won't be perfect on phone photos. So the skill should **make
 ## 1. Goal
 
 - `render` writes **`fig.vectorcraft`** (the editable document), **`fig.png`** (the figure, exported by VectorCraft from that document) and **`fig.mw.json`** (MW report with the raw per-lane grey-scale profiles).
-- The detected lane boundaries, the shared integration window and the marker band rows are **editable objects** in the document.
+- The detected lane boundaries (anchor polylines) and the marker band rows are **editable objects** in the document.
 - A new **`sync`** command reads the user's edits from the live VectorCraft document. It recomputes profiles, bands and MW, updates the labels, curves and figure in place, saves, and re-exports `fig.png` and `fig.mw.json`.
 
 ## 2. Decisions
@@ -27,7 +27,7 @@ Automatic detection won't be perfect on phone photos. So the skill should **make
 2. **Python writes the `.vectorcraft` file directly** (§5). The app is not needed to create it.
 3. **The PNG always comes from VectorCraft's own export**, through the control port (§6). Then `fig.png` always matches what the user sees, both after `render` and after every `sync`. VectorCraft is a **hard requirement**: `doctor` checks for it, and `render` fails without it. It never writes a `.vectorcraft` without a PNG.
 4. **Sync is live.** The user keeps the document open in a VectorCraft instance started with `--control`. `sync` reads the live document, applies updates in place, saves and exports. The user never closes or reloads anything.
-5. **Lane model = lines, not rectangles.** All lanes share **one** integration window: one `top` and one `bottom` horizontal line. Lanes are separated by vertical lines: neighbouring lanes **share one line**, so n lanes need n+1 lines and every gap between two neighbouring lines (by x order) is a lane. (Amended 2026-10-23; before that each lane had its own left and right line.)
+5. **Lane model = anchor polylines, and there is no shared integration window.** Lanes are separated by open polylines: neighbouring lanes **share one polyline**, so n lanes need n+1 of them and every gap between two neighbouring polylines (by the x of their top anchors) is a lane. Each polyline carries **any number of anchors** (two = a straight line; three or more = a curved boundary), written as a plain anchor path with **no `live` shape**, so the Pen / Add Anchor Point tools work on it. A lane's analysis span is its own top and bottom edge: the y of the first anchors of its two separators and of their last anchors. Those spans may be slanted, and the two sides may have different anchor counts. (Amended 2026-12 by `curved-lane-rectification.md`; the shared `window` layer and the four-endpoint trapezoid keys are gone, with no backwards compatibility.)
 6. **Marker band lines carry their MW in their name** (e.g. `band 35`). Deleting a band line drops that calibration point, and renaming one changes its value. This replaces hand-rewritten marker label lists (the IMG_1497 case).
 7. **The marker lane is found from the geometry:** it is the lane whose [L, R] contains the marker band lines. It is not a stored index, so it survives added or deleted lanes.
 8. **Ownership on sync** (§4.4): the agent owns geometry (label x follows the lane centre, marker label y follows its band line, curves, figure crop). The user owns label **text, font, size and colour**, which are never overwritten.
@@ -53,7 +53,7 @@ Units: VectorCraft points. Origin top-left, y down (verified in 0.14). Non-print
 | # | Name | Content | Exported |
 |---|---|---|---|
 | 1 | `Figure` | Gel (cropped/spliced) + lane labels + marker labels, page margins per today's page rule | → `fig.png` |
-| 2 | `Workbench` | Whole straightened gel face, all lane lines, the window, marker band lines, detected-band ticks, lane number tags | no |
+| 2 | `Workbench` | Whole straightened gel face, all lane polylines, per-lane edge guides, marker band lines, detected-band ticks, lane number tags | no |
 | 3 | `Profiles` | One curve per lane, stacked, with a shared y axis in cm and MW ticks | no (the user can export it by hand) |
 
 Artboard 1 is `Figure` so that a plain "export" in the app also gives the figure.
@@ -65,8 +65,7 @@ Object names are the binding between the document and the analysis. The agent on
 | Layer | Artboard | Lock / print | Objects (name) | Edited by the user |
 |---|---|---|---|---|
 | `gel` | all | locked, printable | Workbench: one image `gel`. Figure: one clipped instance per kept segment `gel seg k`, splice lines `splice k` | no |
-| `lanes` | Workbench | unlocked, non-printing | vertical separator lines named `lane` (n+1 for n lanes); full window height | **move, add, delete** |
-| `window` | Workbench | unlocked, non-printing | two horizontal lines `top`, `bottom`, full gel width | **move** |
+| `lanes` | Workbench | unlocked, non-printing | open polylines named `lane` (n+1 for n lanes, any anchor count, y strictly increasing); spans each lane's own top→bottom edge | **move anchors, add anchors, add, delete** |
 | `marker bands` | Workbench | unlocked, non-printing | horizontal lines `band <MW>` over the marker lane | **move, delete, rename** |
 | `trimmed` | Workbench | unlocked, non-printing | trim marks: short lines whose midpoint lies inside a lane (§4.5) | **draw, delete** |
 | `analysis` | Workbench | locked, non-printing, agent-owned | lane number tags `tag n` | no (rebuilt every sync) |
@@ -75,7 +74,7 @@ Object names are the binding between the document and the analysis. The agent on
 | `profiles` | Profiles | locked, printable | `curve n`, axis, band markers, lane captions | no (rebuilt every sync) |
 | `ep-meta` | Workbench, off-page | hidden, locked, non-printing | one text object `ep-meta` holding the run metadata JSON (§4.6) | no |
 
-Line style: lanes cyan, window orange, marker bands magenta, sample band ticks green, 0.5 pt, so they are easy to grab and tell apart (it mirrors today's debug overlay).
+Line style: lanes cyan, per-lane top/bottom edge guides pale cyan, marker bands magenta, sample band ticks green, 0.5 pt, so they are easy to grab and tell apart (it mirrors today's debug overlay).
 
 ### 4.3 Reading the Workbench (validation)
 
@@ -147,7 +146,7 @@ Measured in V0; full details in `references/vectorcraft.md`. The writer emits th
 
 The same code runs in `render` (on detected geometry) and in `sync` (on the user's geometry):
 
-1. **Profile per lane:** for every row y between `top` and `bottom`, the mean grey over x ∈ [L, R] of the embedded gel image (the image used for the figure, not the photo). Also an `ink = baseline − gray` curve, where `baseline` is the stage-3 top-hat (a sliding mean, half-window 0.30 cm, expressed in cm so it doesn't depend on resolution). Store `gray`, `baseline` and `ink` raw. V4 tried a morphological closing instead and rejected it: it turned smooth texture into a sawtooth and called bands on flat lanes.
+1. **Profile per lane:** for every row y between that lane's own top and bottom edge, the mean grey over x ∈ [L, R] of the embedded gel image (the image used for the figure, not the photo). Also an `ink = baseline − gray` curve, where `baseline` is the stage-3 top-hat (a sliding mean, half-window 0.30 cm, expressed in cm so it doesn't depend on resolution). Store `gray`, `baseline` and `ink` raw. V4 tried a morphological closing instead and rejected it: it turned smooth texture into a sawtooth and called bands on flat lanes.
 2. **Bands per lane:** local darkenings of the lightly smoothed **raw grey** profile. **Local prominence** is how much darker the band is than the lighter of its two flanks within 0.15 cm. Not measured on `ink`: the sliding-mean baseline sags at strong bands, which leaves negative lobes beside them and turns the flat background between two strong bands into a ghost peak (a synthetic 4-band ladder gave 7 calls on `ink` and exactly 4 on raw grey). Not height above zero either: a faint band beside a strong one is negative on `ink`. A band is called when that prominence is ≥ 4 × the lane's **background** noise (MAD of the smoothed ink, iteratively excluding band rows and lobes). There is no absolute ink floor like `min_loose_ink=6`, so faint lanes still get their peaks. Each band reports prominence, SNR and width; the curve is the user's check. On IMG_1496 this calls 11/11 marker bands, finds the faint 3–4-grey-level sample bands, and calls nothing on empty lanes.
 3. **Calibration:** two-point interpolation only — inside the span between two neighbouring `band <MW>` lines, `log10(MW)` is linearly interpolated **between those two points**. A global fit (`log10(MW) = a + b·y` least squares) is forbidden: on Tris-Tricine gels it is systematically off (it pushes 250 kD down ~40 % and 10 kD up ~30 %) and it does not even pass through the marker values. The calibration stores the points only — no fit coefficients, no R².
 4. **MW per band**; a band whose y falls outside the marker span gets no number (`mw_kda: null`, `extrapolated: true`) — never extrapolate.
@@ -168,7 +167,6 @@ The same code runs in `render` (on detected geometry) and in `sync` (on the user
 
 ```json
 {"version": 2, "units": {"x": "cm from gel-face left", "y": "cm from gel-face top", "gray": "0-255 (lower = darker)", "ink": "baseline - gray"},
- "window": {"top_cm": 0.0, "bottom_cm": 5.9},
  "calibration": {"method": "interp", "marker_lane": 1, "points": [[0.42, 250], ...]},
  "lanes": [{"lane": 1, "label": "M", "trimmed": false, "left_cm": 0.31, "right_cm": 0.74,
             "profile": {"y_cm": [...], "gray": [...], "ink": [...]},

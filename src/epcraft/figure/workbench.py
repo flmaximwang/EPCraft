@@ -5,34 +5,40 @@
 模型是纯数据，单位 cm，原点 = 裁切后胶面左上角（与 record 同一口径，gel-prior §7）：
 
     {"gel":    {"width_cm", "height_cm"},
-     "window": {"top_cm", "bottom_cm"},                      全部泳道共用的积分窗
-     "lanes":  [{"left_cm", "right_cm", "trimmed",          按中心从左到右；第 i 条 = 泳道 i+1；
-                 ← 梯形才有的四个端点 →}],                   相邻泳道首尾相接（泳道 i 的 right = 泳道 i+1 的 left）
+     "lanes":  [{"left_points", "right_points",             按中心从左到右；第 i 条 = 泳道 i+1；
+                 "left_cm", "right_cm",                     left/right_points = 该道左/右边界折线（cm，y 递增）
+                 "warped", "trimmed"}],                     相邻泳道首尾相接（泳道 i 的 right = 泳道 i+1 的 left）
      "bands":  [{"mw", "y_cm"}],                             marker 条带线，自上而下
      "marker_lane": n,                                       1 起；由条带线落在哪条泳道里决定
                                                              （0 条线时取 ep-meta 记的那个）
      "meta":   {...}}                                        ep-meta 文字对象里的运行元数据
 
-`left_cm` / `right_cm` 是泳道在**胶顶那一行（y = 0）**的边界。泳道通常是矩形（两条边都是竖线），
-这时它们就是全窗常数，泳道字典与旧版逐键相同。分隔线画斜了（梯形泳道，凝胶 smile / 拍摄透视 /
-加样孔与胶底不平行）时，字典再加四个端点键（cm，同一口径）：
+**没有全局积分窗**（2026-12 起，spec `curved-lane-rectification.md` §2）：每条泳道的起止边由它左右
+两条分隔线的**首 / 末锚点**直接给出 —— 顶边 = left_points[0] → right_points[0]，底边 = 末锚点连线。
+用户想改某一道的分析范围就把那条分隔线的首 / 末锚点拖到新位置；相邻泳道共用的分隔线被拖动时，
+两边一起变（这正是胶面真实变形的样子）。`left_cm` / `right_cm` 只是 left/right_points[0] 的 x
+（版式、拼缝、标签都按胶顶那一行排），保留它们是为了让只关心顶行的调用方不必解包折线。
 
-    {..., "left_top_cm", "left_bottom_cm", "right_top_cm", "right_bottom_cm"}
+`left_points` / `right_points` 都是 **≥ 2 个锚点的开放折线**（y 严格递增），两侧锚点数**不必相等**。
+两个锚点 = 一条直线边（矩形或梯形）；三个及以上 = 弯曲边（凝胶 smile / 拍摄透视 / 边缘卷曲）。
+只要任一侧 ≥ 3 个锚点，或顶 / 底边左右端点不等高，这条泳道就标 `warped = True`：
 
-`*_top_cm` = y = 0 处的 x，`*_bottom_cm` = y = gel.height_cm 处的 x，且 left_cm == left_top_cm、
-right_cm == right_top_cm。两条边线不得在胶面内相交（validate 报「第 i 与第 j 条分隔线…相交」）；
-矩形泳道不写这四个键 —— 旧文件、旧测试与旧输出都按原样成立。剖面逐行取该行自己的 L(y)..R(y)
-（profiles.sample_lane），Figure 的泳道剪切按四边形裁（以胶顶那行定宽度与拼缝，下边跟着倾斜）。
+    warped=False  两条 2 点直线 + 顶底水平 → Figure 用 clip / clip_quad 直接剪原图，剖面走线性插值
+    warped=True   交给 gel/warp.py 做 2D 像素拉直（曲边 Coons 映射 + 逐行 Jacobian 面积因子）
+
+两侧锚点数不同也合法：`t ∈ [0, 1]` 先各自在左右折线上按**归一化纵向进度**取点，再按 `u` 线性混合
+（`P(u, t) = (1-u)·P_L(t) + u·P_R(t)`，见 `gel/warp.py`）。纵坐标取横截面中点守恒，让弯曲的 marker
+道与旁边直道在同一水平线上对齐（分子量标定靠它）。
 
 文档里的绑定靠**图层**，不靠对象名（用户新画的线没有名字也算）：
-    lanes 图层里的竖线 → 按 x 排序，相邻两条夹一条泳道（相邻泳道共用中间那条分隔线：n 道 = n+1 条线）；
+    lanes 图层里的开放折线 → 按**顶锚点 x** 排序，相邻两条夹一条泳道（相邻泳道共用中间那条分隔线：
+                             n 道 = n+1 条线）；折线上所有锚点都读，不只看首末两点；
     trimmed 图层里的短线 → 中点落在哪条泳道里，那条泳道就不进 Figure（trim 标记）；
-    window 图层里恰好两条横线 → 上、下；
     marker bands 图层里的横线 → 名字必须是 `band <MW>`；
     sample bands 图层里的线 → 样品带刻度（名字 `peak n.k`；读回时按中点 x 判泳道，名字不参与，spec §7.5）；
     gel 图层里顶层的 image `gel` → Workbench 上胶面的位置与比例（pt ↔ cm 就从它的 xf 来）。
-线不必完全横平竖直：竖线**保留两端**（两端 x 不同 = 梯形泳道的一条边，不是取中点压成竖线；
-只把线沿自身方向延长到胶顶 / 胶底两行），横线取两端 y 的中点。
+分隔线必须是**无 live 的纯锚点路径**（`vc.polyline` / 控制口 `path.create`）：带 `live.shape == "line"`
+的活直线在 VectorCraft 里只能沿直线拖端点 / 旋转，没法在中间加锚点。横线取两端 y 的中点。
 
 依赖 vc_file（文档读写）、mw_report（分子量数字与 MW 槽位展开）；from_image 另用 well_grid（泳道种子）与
 profiles（marker 行）。marker 带「出生即 MW」：第 k 条检出带 = 第 k 个 MW 槽（ep-bdt），没有配对步骤。
@@ -55,8 +61,7 @@ LAYERS = [
     ("gel", True, True, True, 0),
     ("analysis", False, True, True, 5),          # 只有泳道号 tag n（每次 sync 重建）
     ("sample bands", False, True, False, 5),     # 样品带刻度 peak n.k：用户可删 / 拖 / 补（spec §7.5）
-    ("window", False, True, False, 1),
-    ("lanes", False, True, False, 2),
+    ("lanes", False, True, False, 2),            # n+1 条纯锚点折线（无 live；y 递增；相邻泳道共用）
     ("trimmed", False, True, False, 6),
     ("marker bands", False, True, False, 3),
     ("labels", True, True, False, 4),
@@ -65,8 +70,8 @@ LAYERS = [
     ("photo", False, True, True, 0),             # Crop 画板（crop-artboard spec §3）：照片预览，锁定
     ("crop", False, True, False, 2),             # Crop 画板：裁切框，用户可移动 / 旋转 / 等比缩放
 ]
-RGB = {"lane": (0.0, 0.7, 1.0), "trimmed": (0.6, 0.6, 0.6), "window": (1.0, 0.55, 0.0),
-       "band": (0.9, 0.0, 0.6)}
+RGB = {"lane": (0.0, 0.7, 1.0), "trimmed": (0.6, 0.6, 0.6),
+       "band": (0.9, 0.0, 0.6), "edge": (0.55, 0.85, 0.95)}
 TRIM_Y_CM = 0.35                   # trim 标记画在胶面上沿之上多少 cm（泳道号在 0.14 cm 处）
 LINE_W = 0.5                       # pt
 MARGIN_CM = 0.6                    # Workbench 画板四周留白（放泳道号）
@@ -108,13 +113,14 @@ def from_record(rec, lane_names, marker_labels, marker_lane, marker_rows_cm=None
     if not 1 <= int(marker_lane) <= n:
         raise WorkbenchError("marker 泳道 %s 超出 1–%d" % (marker_lane, n))
     xs = [float(ln["x_cm"]) for ln in src]
-    lanes = _cells(xs, gel["width_cm"], trim, float(src[0]["width_cm"]) / 2.0, float(src[-1]["width_cm"]) / 2.0)
+    top, bottom = window if window else (TOP_GUARD_CM, gel["height_cm"] * (1.0 - BOTTOM_GUARD))
+    lanes = _cells(xs, gel["width_cm"], trim,
+                   float(src[0]["width_cm"]) / 2.0, float(src[-1]["width_cm"]) / 2.0, top, bottom)
 
     if marker_rows_cm is None:
         idx = src[int(marker_lane) - 1]["index"]
         marker_rows_cm = [b["y_cm"] for b in rec["bands"][str(idx)]]
-    return _assemble(gel, lanes, marker_rows_cm, lane_names, marker_labels, marker_lane, window, meta,
-                     "探到")
+    return _assemble(gel, lanes, marker_rows_cm, lane_names, marker_labels, marker_lane, meta, "探到")
 
 
 def from_image(png, gel_width_cm, gel_height_cm, lane_count, pitch_prior_cm, lane_names, marker_labels,
@@ -140,12 +146,12 @@ def from_image(png, gel_width_cm, gel_height_cm, lane_count, pitch_prior_cm, lan
     if not 1 <= int(marker_lane) <= lane_count:
         raise WorkbenchError("marker 泳道 %s 超出 1–%d" % (marker_lane, lane_count))
     sd = well_grid.seed(gray, w, h, ppc, lane_count, pitch_prior_cm)
-    lanes = _cells([sd["first_cm"] + k * sd["pitch_cm"] for k in range(lane_count)], float(gel_width_cm), trim,
-                   sd["pitch_cm"] / 2.0, sd["pitch_cm"] / 2.0)
     # 胶面高取**图本身**的宽高比（整像素）：预设高 6.25 cm 在 300 dpi 下是 738 px = 6.2469 cm。
     # 读回（from_document）只能从图量高，两边口径不一致时，刚 render 完的文档第一次 sync 就会「改」画板与剪切框。
     gel = {"width_cm": float(gel_width_cm), "height_cm": h * float(gel_width_cm) / w}
     top, bottom = window if window else (TOP_GUARD_CM, gel["height_cm"] * (1.0 - BOTTOM_GUARD))
+    lanes = _cells([sd["first_cm"] + k * sd["pitch_cm"] for k in range(lane_count)], float(gel_width_cm), trim,
+                   sd["pitch_cm"] / 2.0, sd["pitch_cm"] / 2.0, top, bottom)
     need = rows_needed(marker_labels)
     m = dict(meta or {})
     gate = None
@@ -156,84 +162,176 @@ def from_image(png, gel_width_cm, gel_height_cm, lane_count, pitch_prior_cm, lan
         marker_rows_cm = [r["y_cm"] for r in picked_rows]
         gate = info                                           # 断崖倍数 / 闸门结果 → meta.marker_confidence
     m["seed"] = {k: sd[k] for k in ("pitch_cm", "first_cm", "source", "depth")}
-    model = _assemble(gel, lanes, marker_rows_cm, lane_names, marker_labels, marker_lane, (top, bottom), m,
+    model = _assemble(gel, lanes, marker_rows_cm, lane_names, marker_labels, marker_lane, m,
                       "的剖面上叫出", gate)
     return model, sd
 
 
-def _cells(xs, width_cm, trim, half_first, half_last):
-    """泳道中心 → 首尾相接的矩形泳道：相邻两道的分隔线在两中心的中点；最外两条线在首/末道中心外 half_*。"""
+def _cells(xs, width_cm, trim, half_first, half_last, top_cm, bottom_cm):
+    """泳道中心 → 首尾相接的矩形泳道：相邻两道的分隔线在两中心的中点；最外两条线在首/末道中心外 half_*。
+
+    每条泳道写成两条 **2 锚点**折线（`[[x, top], [x, bottom]]`）：新文档的分隔线一律是纯锚点路径，
+    用户可以在 VectorCraft 里往中间加锚点把它折弯（spec `curved-lane-rectification.md` §2.1）。
+    """
     n = len(xs)
     cuts = ([max(0.0, xs[0] - half_first)] + [(a + b) / 2.0 for a, b in zip(xs, xs[1:])]
             + [min(width_cm, xs[-1] + half_last)])
-    return [{"left_cm": round(cuts[i], 4), "right_cm": round(cuts[i + 1], 4), "trimmed": (i + 1) in set(trim)}
-            for i in range(n)]
+    y0, y1 = round(float(top_cm), 4), round(float(bottom_cm), 4)
+    lanes = []
+    for i in range(n):
+        a, b = round(cuts[i], 4), round(cuts[i + 1], 4)
+        lanes.append({"left_points": [[a, y0], [a, y1]], "right_points": [[b, y0], [b, y1]],
+                      "left_cm": a, "right_cm": b, "warped": False,
+                      "trimmed": (i + 1) in set(trim)})
+    return lanes
 
 
-# ---------------------------------------------------------------- 梯形泳道的几何
+# ---------------------------------------------------------------- 折线泳道的几何
 
-def _edge_x(ln, side, y_cm, height_cm):
-    """泳道某一侧在 y 处的 x（cm）。矩形泳道 = 常数 `left_cm` / `right_cm`；梯形按 y 线性插值。"""
-    x_t = float(ln["left_cm"] if side == "left" else ln["right_cm"])
-    x_b = float(ln.get(side + "_bottom_cm", x_t))
-    if abs(x_b - x_t) <= 0 or not height_cm:
-        return x_t
-    t = min(1.0, max(0.0, float(y_cm) / float(height_cm)))
-    return x_t + (x_b - x_t) * t
+QUAD_TOL_CM = 1e-4          # 顶边 / 底边左右端点的高差超过它 = 斜边（触发 2D 拉直）
 
 
-def lane_bounds(ln, y_cm, height_cm=None):
-    """泳道在 y 处的两条边界 x（cm）→ (L, R)。矩形泳道与 y 无关；梯形按 `*_bottom_cm` 插值。
+def side_points(ln, side):
+    """泳道某一侧的折线锚点 [(x, y), …]（cm，y 递增）。缺键 / 少于 2 点 → WorkbenchError。"""
+    key = "left_points" if side == "left" else "right_points"
+    pts = ln.get(key)
+    if not pts or len(pts) < 2:
+        raise WorkbenchError("泳道缺 %s（至少要 2 个锚点）—— 重新 render" % key)
+    return [(float(p[0]), float(p[1])) for p in pts]
 
-    与 profiles.lane_bounds 同一口径；这里多一层是为了让建模 / 画线不依赖 profiles 的细节。
-    height_cm 省略时梯形泳道按 profiles 的口径报错（必须知道胶面高才能插值）。"""
-    return profiles.lane_bounds(ln, y_cm, height_cm)
+
+def _seg_x(a, b, y):
+    """线段 a→b 在 y 处的 x（y 可以在线段两端之外 = 直线外推）。"""
+    (xa, ya), (xb, yb) = a, b
+    if abs(yb - ya) <= 1e-12:
+        return xa
+    return xa + (xb - xa) * (float(y) - ya) / (yb - ya)
 
 
-def lane_centre_at(ln, y_cm, height_cm=None):
+def _interp_x(points, y_cm):
+    """折线在 y 处的 x：分段线性；y 在首锚点之上 / 末锚点之下时沿首 / 末段直线外推。
+
+    只取 2 点时退化成一条直线（矩形 / 梯形边），位置口径与旧版 `_edge_x` 相同。
+    """
+    y = float(y_cm)
+    if y <= points[0][1]:
+        return _seg_x(points[0], points[1], y)
+    if y >= points[-1][1]:
+        return _seg_x(points[-2], points[-1], y)
+    for a, b in zip(points, points[1:]):
+        if a[1] <= y <= b[1]:
+            return _seg_x(a, b, y)
+    return points[-1][0]                                   # 锚点 y 未严格递增时的兜底
+
+
+def lane_bounds(ln, y_cm=0.0, height_cm=None):
+    """泳道在 y 处的两条边界 x（cm）→ (L, R)。折线按 y 分段线性插值。
+
+    height_cm 只为旧签名兼容保留：折线自带 y，不再需要胶面高才能插值。"""
+    return _interp_x(side_points(ln, "left"), y_cm), _interp_x(side_points(ln, "right"), y_cm)
+
+
+def lane_centre_at(ln, y_cm=0.0, height_cm=None):
     """泳道在 y 处的中点 x（cm）；标签 / 刻度落位用（胶顶那行就是泳道中心）。"""
     l, r = lane_bounds(ln, y_cm, height_cm)
     return (l + r) / 2.0
 
 
-def lane_edges(model, y0_cm=0.0, y1_cm=None, height_cm=None):
-    """模型的 n+1 条分隔线 → [(y0 处的 x_cm, y1 处的 x_cm)]；下标 + 1 = 分隔线号。
-
-    y0 / y1 省略时是胶顶 / 胶底两行（相交检查用）。画线时传**积分类窗**的 top / bottom：
-    斜线仍是同一条直线，只是短一点，读回时沿它自己的方向延伸回两行，端点值不变；
-    而按胶面两行画会把线挪到窗外的位置，读回就偏一点。"""
-    lanes = model["lanes"]
-    if not lanes:
-        return []
-    H = height_cm if height_cm is not None else model.get("gel", {}).get("height_cm")
-    y1 = H if y1_cm is None else y1_cm
-    at = lambda ln, side: (_edge_x(ln, side, y0_cm, H), _edge_x(ln, side, y1, H))   # noqa: E731
-    return [at(lanes[0], "left")] + [at(ln, "right") for ln in lanes]
+def lane_span_cm(ln):
+    """泳道的分析窗 (top_cm, bottom_cm)：顶边 / 底边各自的中点 y（横截面中点守恒）。"""
+    left, right = side_points(ln, "left"), side_points(ln, "right")
+    return ((left[0][1] + right[0][1]) / 2.0, (left[-1][1] + right[-1][1]) / 2.0)
 
 
-def _edge_crossings(edges, height_cm):
-    """分隔线两两在胶面**内部**相交 → [(i, j, y_cm)]（i、j 是 1 起的线号，i < j；y 是交点所在的胶面行）。
+def lane_is_warped(ln):
+    """这条泳道要不要 2D 像素拉直：任一侧 ≥ 3 个锚点，或顶 / 底边左右端点不等高。
 
-    两条线都是 x(y) 的线性函数，所以看它们在胶顶 / 胶底两行的差 d(0)、d(H) 就够了：
-    符号严格相反 = 在 (0, H) 之间穿过。端点处相碰（宽度趋 0）不算相交 —— 那是「边线几乎重合」的
-    宽度检查管的事，两条线在胶顶/胶底并到一起时逐条报，不会漏。"""
-    out = []
-    eps = 1e-9
-    for i in range(len(edges)):
-        for j in range(i + 1, len(edges)):
-            a0, a1 = edges[i]
-            b0, b1 = edges[j]
-            d0, d1 = b0 - a0, b1 - a1
-            if not ((d0 > eps and d1 < -eps) or (d0 < -eps and d1 > eps)):
-                continue
-            t = -d0 / (d1 - d0)
-            out.append((i + 1, j + 1, max(0.0, min(1.0, t)) * float(height_cm)))
-    return out
+    纯 2 点直线 + 水平顶底（矩形、平顶平底梯形）→ False：Figure 继续用 clip / clip_quad。"""
+    left, right = side_points(ln, "left"), side_points(ln, "right")
+    if len(left) >= 3 or len(right) >= 3:
+        return True
+    return (abs(left[0][1] - right[0][1]) > QUAD_TOL_CM
+            or abs(left[-1][1] - right[-1][1]) > QUAD_TOL_CM)
 
 
 def lane_is_quad(ln):
-    """这条泳道是不是梯形（带全了四个端点键）。"""
-    return profiles.is_quad(ln)
+    """旧名字（版式调用方用）：这条泳道不是纯矩形 —— 顶底两行边界不同，或已标 warped。"""
+    if ln.get("warped") or lane_is_warped(ln):
+        return True
+    left, right = side_points(ln, "left"), side_points(ln, "right")
+    return abs(left[0][0] - left[-1][0]) > 1e-9 or abs(right[0][0] - right[-1][0]) > 1e-9
+
+
+def lane_corners(ln):
+    """泳道四角 [TL, TR, BR, BL]（cm）：左 / 右折线的首末锚点。"""
+    left, right = side_points(ln, "left"), side_points(ln, "right")
+    return [left[0], right[0], right[-1], left[-1]]
+
+
+def lane_separators(model):
+    """模型的 n+1 条分隔线 → 折线锚点列表 [[(x, y), …], …]（下标 + 1 = 分隔线号）。
+
+    相邻泳道共用一条：泳道 i 的右边界就是泳道 i+1 的左边界（validate 校验两者逐点相等）。"""
+    lanes = model["lanes"]
+    if not lanes:
+        return []
+    return [side_points(lanes[0], "left")] + [side_points(ln, "right") for ln in lanes]
+
+
+def lane_edges(model, y0_cm=None, y1_cm=None, height_cm=None):
+    """旧接口（只取分隔线在两条横线上的 x）→ [(x_at_y0, x_at_y1)]。
+
+    新版几何请用 `lane_separators`（保留全部锚点）。这里只为还按「两行 x」取值的调用方保留，
+    默认 y0 / y1 = 各条线自己的首 / 末锚点 y。"""
+    seps = lane_separators(model)
+    if not seps:
+        return []
+    y0 = seps[0][0][1] if y0_cm is None else float(y0_cm)
+    y1 = seps[0][-1][1] if y1_cm is None else float(y1_cm)
+    return [(_interp_x(sep, y0), _interp_x(sep, y1)) for sep in seps]
+
+
+def _seg_intersect(a, b, c, d):
+    """线段 ab 与 cd 是否相交 → 交点在线段 ab 上的参数 t（0..1），否则 None。"""
+    (x1, y1), (x2, y2) = a, b
+    (x3, y3), (x4, y4) = c, d
+    den = (x2 - x1) * (y4 - y3) - (y2 - y1) * (x4 - x3)
+    if abs(den) < 1e-12:
+        return None
+    t = ((x3 - x1) * (y4 - y3) - (y3 - y1) * (x4 - x3)) / den
+    u = ((x3 - x1) * (y2 - y1) - (y3 - y1) * (x2 - x1)) / den
+    if -1e-9 <= t <= 1 + 1e-9 and -1e-9 <= u <= 1 + 1e-9:
+        return max(0.0, min(1.0, t))
+    return None
+
+
+def _separator_crossings(seps, height_cm=None):
+    """分隔线两两相交 → [(i, j, y_cm)]（i、j 是 1 起的线号，i < j；y 是交点所在的胶面行）。
+
+    每条线都是分段折线，所以逐段两两求交。只报**两条线 y 范围重叠**那段里的交点（相邻分隔线在
+    泳道顶 / 底之外本来就不会同时存在）。端点处相碰不算（那是「边宽几乎为 0」那条检查的事）。"""
+    out, seen = [], set()
+    for i in range(len(seps)):
+        for j in range(i + 1, len(seps)):
+            a, b = seps[i], seps[j]
+            lo, hi = max(a[0][1], b[0][1]), min(a[-1][1], b[-1][1])
+            if hi - lo <= 1e-9:
+                continue
+            for p, q in zip(a, a[1:]):
+                for r, s in zip(b, b[1:]):
+                    t = _seg_intersect(p, q, r, s)
+                    if t is None:
+                        continue
+                    y = p[1] + (q[1] - p[1]) * t
+                    if not (lo + 1e-9 < y < hi - 1e-9):
+                        continue
+                    key = (i + 1, j + 1, round(y, 3))
+                    if key not in seen:
+                        seen.add(key)
+                        out.append(key)
+    return sorted(out)
+
+
 
 
 def marker_mws(marker_labels):
@@ -290,12 +388,13 @@ def fit_bands(marker_rows_cm, marker_labels, marker_lane, how, gate=None):
     return bands_from_rows(marker_rows_cm, mws, marker_lane, how, gate, notes)
 
 
-def _assemble(gel, lanes, marker_rows_cm, lane_names, marker_labels, marker_lane, window, meta, how, gate=None):
-    """两个建模入口的共同后半段：MW 槽按序直挂、置信信息、积分窗、元数据、校验。"""
+def _assemble(gel, lanes, marker_rows_cm, lane_names, marker_labels, marker_lane, meta, how, gate=None):
+    """两个建模入口的共同后半段：MW 槽按序直挂、置信信息、元数据、校验。
+
+    积分窗不再是模型级的一个值：每条泳道的起止边就是它左右折线的首 / 末锚点（spec §2.2）。"""
     entries = [as_entry(e, {}) for e in marker_labels]
     bands, notes, conf = fit_bands(marker_rows_cm, entries, marker_lane, how, gate)
 
-    top, bottom = window if window else (TOP_GUARD_CM, gel["height_cm"] * (1.0 - BOTTOM_GUARD))
     m = dict(meta or {})
     marker_angle = float((m.get("label_angle") or {}).get("marker", 0.0) or 0.0)
 
@@ -315,8 +414,8 @@ def _assemble(gel, lanes, marker_rows_cm, lane_names, marker_labels, marker_lane
              # ep-meta 记一份 marker 泳道：0 条 band 线时文档里没有线可量，读回只能靠它
              marker_lane=int(marker_lane))
     m["marker_confidence"] = conf
-    model = {"gel": gel, "window": {"top_cm": round(float(top), 4), "bottom_cm": round(float(bottom), 4)},
-             "lanes": lanes, "bands": bands, "marker_lane": int(marker_lane), "meta": m}
+    model = {"gel": gel, "lanes": lanes, "bands": bands,
+             "marker_lane": int(marker_lane), "meta": m}
     errs = validate(model)
     if errs:
         raise WorkbenchError("探测结果建出的 Workbench 不合法：\n- " + "\n- ".join(errs))
@@ -376,6 +475,22 @@ def band_spec(band, lane, gx, gy, layer="marker bands", height_cm=None):
             "a": [x0, y], "b": [x1, y], "rgb": list(RGB["band"]), "width": LINE_W}
 
 
+def edge_specs(model, gx, gy, layer="analysis"):
+    """每道顶 / 底起止边的浅色辅助线规格（pt）。
+
+    没有全局 `window` 层之后，这四条线就是用户看清「这一道从哪开始、到哪结束」的东西（spec §2.3）。
+    Workbench 的 render / lane-label 与 Figure 的 analysis 层都从这里取，几何只此一份。"""
+    out = []
+    for i, ln in enumerate(model["lanes"], 1):
+        left, right = side_points(ln, "left"), side_points(ln, "right")
+        for k, (a, b) in enumerate(((left[0], right[0]), (left[-1], right[-1])), 1):
+            out.append({"kind": "line", "layer": layer, "name": "edge %d.%d" % (i, k),
+                        "a": [gx + a[0] * PT, gy + a[1] * PT],
+                        "b": [gx + b[0] * PT, gy + b[1] * PT],
+                        "rgb": list(RGB["edge"]), "width": LINE_W})
+    return out
+
+
 def add_workbench(doc, layers, model, gel_key, gel_w_px, gel_h_px, x0, y0=0.0, peaks=(), tags=True):
     """把模型画到 doc 上：Workbench 画板、整胶图、线、泳道号、ep-meta。返回 frame()。
 
@@ -397,17 +512,20 @@ def add_workbench(doc, layers, model, gel_key, gel_w_px, gel_h_px, x0, y0=0.0, p
     kids = vc_file.lay_children
     kids(layers["gel"]).append(vc_file.image(doc, "gel", gel_key, gel_w_px, gel_h_px, gx, gy, s))
 
-    win = model["window"]
-    for nm in ("top", "bottom"):
-        y = Y(win[nm + "_cm"])
-        kids(layers["window"]).append(vc_file.line(doc, nm, (X(-GRAB_CM), y), (X(W + GRAB_CM), y),
-                                                   RGB["window"], LINE_W))
     lanes = model["lanes"]
-    edges = lane_edges(model, win["top_cm"], win["bottom_cm"], H)   # n+1 条分隔线（相邻泳道共用一条）
-    for x_t, x_b in edges:                             # 竖线照旧；斜线按两端画（梯形泳道的边）
-        kids(layers["lanes"]).append(vc_file.line(doc, "lane", (X(x_t), Y(win["top_cm"])),
-                                                  (X(x_b), Y(win["bottom_cm"])), RGB["lane"], LINE_W))
+    # n+1 条分隔线（相邻泳道共用一条）：每条都是**纯锚点开放折线**（无 live），用户可以在
+    # VectorCraft 里直接往线上加锚点把它折弯（spec §2.1）。
+    for sep in lane_separators(model):
+        kids(layers["lanes"]).append(vc_file.polyline(
+            doc, "lane", [(X(x), Y(y)) for x, y in sep], RGB["lane"], LINE_W))
+    # 每道顶 / 底起止边：没有 window 层之后，这四条浅色辅助线就是用户看清「这道从哪开始、到哪结束」的东西。
+    # tags=False（figure.build_document）时 analysis 层整体归 targets() 画，这里不能重复写。
+    if tags:
+        for sp in edge_specs(model, gx, gy):
+            kids(layers["analysis"]).append(vc_file.line(doc, sp["name"], tuple(sp["a"]), tuple(sp["b"]),
+                                                         tuple(sp["rgb"]), sp["width"]))
     for i, ln in enumerate(lanes, 1):
+        left = side_points(ln, "left")
         if ln["trimmed"]:                              # trim 标记落在胶顶那一行的边宽上（斜道也对齐）
             a, b = ln["left_cm"], ln["right_cm"]
             q = (b - a) / 4.0
@@ -415,7 +533,7 @@ def add_workbench(doc, layers, model, gel_key, gel_w_px, gel_h_px, x0, y0=0.0, p
                                                         RGB["trimmed"], 1.5))
         if tags:
             kids(layers["analysis"]).append(vc_file.text(
-                doc, "tag %d" % i, X(lane_centre_at(ln, 0.0, H)), gy - 4, str(i), size=6,
+                doc, "tag %d" % i, X(lane_centre_at(ln, left[0][1], H)), gy - 4, str(i), size=6,
                 rgb=(0.35, 0.35, 0.35)))
     mk = model["lanes"][model["marker_lane"] - 1]
     for b in model["bands"]:
@@ -459,40 +577,32 @@ def from_document(document):
     cx = lambda pt: (pt - gx) / PT
     cy = lambda pt: (pt - gy) / PT
 
-    def lines(name):
-        """该图层里的线 → [(x0, y0, x1, y1, 是否竖, 节点)]，坐标是胶面 cm。
+    def paths(name):
+        """该图层里的开放路径 → [(点列表 [(x, y)] cm, 节点)]。**保留全部锚点**。
 
-        两端都保留：泳道分隔线画斜了就是梯形泳道的一条边（x 随 y 线性变化），不能压成中点。
-        竖/横按「沿哪个轴更长」判（与旧版同一口径）；非线对象记提示后跳过。"""
+        泳道分隔线可以是多段折线（弯曲泳道），不能只看首末两点；闭合路径 / 非路径对象记提示后跳过。"""
         l = vc_file.layer_by_name(document, name)
         out = []
         for _top, n in vc_file.walk({"layers": [l]} if l else {"layers": []}):
             k = n.get("kind", {})
-            if k.get("type") != "path" or len(k["path"]["subpaths"]) != 1 or k["path"]["subpaths"][0]["closed"]:
+            subs = (k.get("path") or {}).get("subpaths") or []
+            if k.get("type") != "path" or len(subs) != 1 or subs[0].get("closed"):
                 if k.get("type") not in ("group",):
-                    notes.append("%s 图层里有一个不是直线的对象（id %s），忽略" % (name, n.get("id")))
+                    notes.append("%s 图层里有一个不是开放路径的对象（id %s），忽略" % (name, n.get("id")))
                 continue
-            (x0, y0), (x1, y1) = vc_file.line_ends(n)
-            out.append((cx(x0), cy(y0), cx(x1), cy(y1), abs(x1 - x0) <= abs(y1 - y0), n))
+            pts = [(cx(p["p"][0]), cy(p["p"][1])) for p in subs[0].get("anchors") or []]
+            if len(pts) < 2:
+                notes.append("%s 图层里有一条只有 %d 个锚点的路径（id %s），忽略"
+                             % (name, len(pts), n.get("id")))
+                continue
+            out.append((pts, n))
         return out
 
-    def mid(t):
-        """一条线（lines() 的元组）的中点 x、y（cm）。"""
-        return (t[0] + t[2]) / 2.0, (t[1] + t[3]) / 2.0
-
-    # 积分窗
-    wl = lines("window")
-    if len(wl) != 2 or any(t[4] for t in wl):
-        errs.append("window 图层应当恰好有两条横线（top、bottom），现在是 %d 条线%s"
-                    % (len(wl), "，其中有竖线" if any(t[4] for t in wl) else ""))
-        top = bottom = None
-    else:
-        top, bottom = sorted(mid(t)[1] for t in wl)
-        if bottom - top < 0.05:
-            errs.append("window 的 top 与 bottom 几乎重合（%.3f cm）—— 拉开它们" % (bottom - top))
-        if top < 0 or bottom > H:
-            notes.append("window 超出胶面（%.2f–%.2f cm，胶高 %.2f）—— 分析时裁到胶面内" % (top, bottom, H))
-            top, bottom = max(0.0, top), min(H, bottom)
+    def lines(name):
+        """路径 → [(x0, y0, x1, y1, 是否竖, 节点)]（首末两点口径；band / trim 这种横线用）。"""
+        return [(pts[0][0], pts[0][1], pts[-1][0], pts[-1][1],
+                 abs(pts[-1][0] - pts[0][0]) <= abs(pts[-1][1] - pts[0][1]), n)
+                for pts, n in paths(name)]
 
     meta = {}
     node, parsed = vc_file.doc_meta(document)
@@ -518,8 +628,8 @@ def from_document(document):
                                          "gate": gate, "notes": []}
     meta.pop("draft", None)
 
-    # 泳道
-    lanes = _shared_lanes(lines, H, errs)
+    # 泳道（n+1 条折线；相邻两条夹一道）
+    lanes = _shared_lanes(paths("lanes"), paths("trimmed"), errs)
 
     # marker 条带线
     bands, band_x, band_y, band_nm = [], [], [], []
@@ -539,8 +649,6 @@ def from_document(document):
     bands.sort(key=lambda b: b["y_cm"])
 
     model = {"gel": {"width_cm": round(W, 4), "height_cm": round(H, 4)},
-             "window": {"top_cm": round(top, 4) if top is not None else None,
-                        "bottom_cm": round(bottom, 4) if bottom is not None else None},
              "lanes": lanes, "bands": bands, "marker_lane": None, "meta": meta}
     if not errs and band_x:
         where = [next((i for i, ln in enumerate(lanes, 1)
@@ -570,48 +678,40 @@ def from_document(document):
     return model, notes
 
 
-def _shared_lanes(lines, H, errs):
-    """lanes 层的竖线 → 泳道：**相邻两条线夹一道**，两条线的两端决定这条泳道的四个角。
+def _ordered(pts):
+    """分隔线锚点规范化：按 y 升序（用户可能从胶底往上画），x / y 取 6 位小数。"""
+    seq = [(round(float(x), 6), round(float(y), 6)) for x, y in pts]
+    return list(reversed(seq)) if seq[-1][1] < seq[0][1] else seq
 
-    排序按**胶顶那一行**的 x（梯形泳道在胶顶的左右顺序就是用户看到的顺序）。线只沿自身方向延长到
-    y = 0 / y = H 两行（用户通常画在积分窗之间，延长后才是整条边）；两端 x 不同的线写进四个端点键，
-    两端相同的线（竖线）照旧只写 left_cm / right_cm —— 矩形泳道的字典与旧版逐键相同。
-    trim 标记按它所在那一行（不是中点平均后的 x）判道，梯形泳道斜着也一样落对。
+
+def _shared_lanes(seps_raw, trims_raw, errs):
+    """lanes 层的开放折线 → 泳道：**相邻两条线夹一道**。
+
+    排序按**顶锚点 x**（用户在胶顶看到的左右顺序就是泳道号顺序）。每条线保留**全部锚点**：
+    两侧锚点数不必相等，各自按 y 递增即可；两条 2 点线 = 矩形泳道，把线中段拖弯就是曲边泳道。
+    trim 标记（横着画的短线）按它所在那一行判道：折线按 y 插值，斜边 / 弯边也一样落对。
     """
-    ls = lines("lanes")
-    horiz = [t for t in ls if not t[4]]
-    if horiz:
-        errs.append("lanes 图层里有 %d 条横线（id %s）—— 泳道分隔线应是竖线"
-                    % (len(horiz), [t[5]["id"] for t in horiz]))
-    edges = []
-    for t in ls:
-        if not t[4]:
-            continue
-        x0, y0, x1, y1 = t[0], t[1], t[2], t[3]
-        if abs(y1 - y0) <= 1e-12:                       # 退化成一个点的线：当竖线用它的 x
-            edges.append((x0, x0))
-            continue
-        k = (x1 - x0) / (y1 - y0)                        # x 随 y 的变化率（胶面 cm / cm）
-        edges.append((x0 - k * y0, x0 + k * (H - y0)))    # y = 0 / y = H 两行上的 x
-    if len(edges) < 2:
-        errs.append("lanes 图层里只有 %d 条竖线 —— 至少两条才夹得出一条泳道" % len(edges))
+    seps = [(_ordered(pts), n) for pts, n in seps_raw]
+    if len(seps) < 2:
+        errs.append("lanes 图层里只有 %d 条分隔线 —— 至少两条才夹得出一条泳道" % len(seps))
         return []
-    seps = sorted(((round(a, 4), round(b, 4)) for a, b in edges), key=lambda e: (e[0], e[1]))
+    seps.sort(key=lambda e: (e[0][0][0], e[0][0][1]))
     lanes = []
-    for a, b in zip(seps, seps[1:]):
-        ln = {"left_cm": a[0], "right_cm": b[0], "trimmed": False}
-        if a[1] != a[0] or b[1] != b[0]:                 # 至少一条边是斜的 → 梯形泳道
-            ln.update(left_top_cm=a[0], left_bottom_cm=a[1],
-                      right_top_cm=b[0], right_bottom_cm=b[1])
+    for (a, _na), (b, _nb) in zip(seps, seps[1:]):
+        ln = {"left_points": [list(pt) for pt in a], "right_points": [list(pt) for pt in b],
+              "left_cm": round(a[0][0], 4), "right_cm": round(b[0][0], 4), "trimmed": False}
+        ln["warped"] = lane_is_warped(ln)
         lanes.append(ln)
-    for t in lines("trimmed"):
-        x0, y0, x1, y1, vert, n = t
-        if vert:
-            errs.append("trimmed 图层里有竖线（id %s）—— 泳道分隔线都留在 lanes 里；要拿掉一条泳道，"
+    for pts, n in trims_raw:
+        pp = _ordered(pts)
+        (x0, y0), (x1, y1) = pp[0], pp[-1]
+        if abs(x1 - x0) <= abs(y1 - y0):
+            errs.append("trimmed 图层里有竖着画的线（id %s）—— 泳道分隔线都留在 lanes 里；要拿掉一条泳道，"
                         "在 trimmed 里画一条短横线落在那条泳道里" % n.get("id"))
             continue
         xm, ym = (x0 + x1) / 2.0, (y0 + y1) / 2.0
-        hit = next((ln for ln in lanes if lane_bounds(ln, ym, H)[0] < xm < lane_bounds(ln, ym, H)[1]), None)
+        hit = next((ln for ln in lanes
+                    if lane_bounds(ln, ym)[0] < xm < lane_bounds(ln, ym)[1]), None)
         if hit is None:
             errs.append("trimmed 图层里的线（id %s）中点不在任何泳道里 —— 把它拖进要拿掉的那条泳道上方"
                         % n.get("id"))
@@ -653,69 +753,90 @@ def sample_ticks(document):
 
 
 def _quad_w(ln, where):
-    """泳道在胶顶 / 胶底那一行（where = 上 / 下）的宽度 cm。矩形泳道两行相同。"""
-    if not lane_is_quad(ln):
-        return ln["right_cm"] - ln["left_cm"]
+    """泳道在顶边 / 底边（where = "上" / "下"）的宽度 cm：左右两个端点的 x 差。"""
+    left, right = side_points(ln, "left"), side_points(ln, "right")
     if where == "上":
-        return ln["right_cm"] - ln["left_cm"]
-    return float(ln["right_bottom_cm"]) - float(ln["left_bottom_cm"])
+        return right[0][0] - left[0][0]
+    return right[-1][0] - left[-1][0]
+
+
+def _monotonic_y(points):
+    """折线的 y 是否严格递增（空 / 单点视为不合法）。"""
+    return len(points) >= 2 and all(b[1] - a[1] > 1e-9 for a, b in zip(points, points[1:]))
+
+
+def _station_ys(ln):
+    """一条泳道要检查宽度的那些行：顶边、底边，以及左右折线的每个中间锚点（落在跨度内时）。"""
+    left, right = side_points(ln, "left"), side_points(ln, "right")
+    y0, y1 = min(left[0][1], right[0][1]), max(left[-1][1], right[-1][1])
+    ys = {y0, y1}
+    for pts in (left, right):
+        for _x, y in pts[1:-1]:
+            if y0 < y < y1:
+                ys.add(y)
+    return sorted(ys)
 
 
 def validate(model, structural_only=False):
-    """模型的不变式（spec §4.3）→ 错误列表；空 = 合法。structural_only 时跳过依赖 marker 泳道的检查。
+    """模型的不变式 → 错误列表；空 = 合法。structural_only 时跳过依赖 marker 泳道的检查。
 
-    泳道可以是矩形（两条边竖）也可以是梯形（边斜，四个端点键）。检查顺序：
-    每条泳道的上/下边宽度、整条在胶面外；分隔线两两相交（最多列 5 对）；相邻泳道胶顶、胶底边连续。
-    矩形泳道的消息与旧版逐字相同（旧测试与用户的报错记忆都不变）。"""
+    泳道由左右两条折线界定（锚点数可以不同，各自 y 严格递增）。检查顺序：
+    两侧折线合法性（≥2 锚点、y 递增）→ 顶 / 底边宽度 → 整条在胶面外 → 各锚点行上的最小宽度 →
+    分隔线两两相交（最多列 5 对）→ 相邻泳道边界逐点连续（共用同一条分隔线）。
+    矩形 / 梯形泳道的消息尽量与旧版一致（用户的报错记忆不变）。"""
     errs = []
     lanes = model["lanes"]
     if not lanes:
         errs.append("一条泳道都没有")
+        return errs
     W = model["gel"]["width_cm"]
-    H = model["gel"]["height_cm"]
     for i, ln in enumerate(lanes, 1):
-        if not lane_is_quad(ln):
-            w_top = ln["right_cm"] - ln["left_cm"]
-            if w_top < 0.02:
-                errs.append("泳道 %d 的两条边线几乎重合（%.3f cm）—— 删掉多出来的那条线" % (i, w_top))
-            if ln["right_cm"] <= 0 or ln["left_cm"] >= W:
-                errs.append("泳道 %d（%.2f–%.2f cm）整个在胶面外" % (i, ln["left_cm"], ln["right_cm"]))
+        try:
+            left, right = side_points(ln, "left"), side_points(ln, "right")
+        except WorkbenchError as e:
+            errs.append("泳道 %d：%s" % (i, e))
             continue
-        l_top, r_top = ln["left_cm"], ln["right_cm"]
-        l_bot, r_bot = ln["left_bottom_cm"], ln["right_bottom_cm"]
-        for where, w in (("上", r_top - l_top), ("下", r_bot - l_bot)):
+        for name, pts in (("左", left), ("右", right)):
+            if not _monotonic_y(pts):
+                errs.append("泳道 %d 的%s边界折线 y 不是严格递增（%s）—— 锚点要自上而下排"
+                            % (i, name, " → ".join("%.3f" % p[1] for p in pts)))
+        try:
+            w_top, w_bot = _quad_w(ln, "上"), _quad_w(ln, "下")
+            ys = _station_ys(ln)
+            widths = [(y, lane_bounds(ln, y)[1] - lane_bounds(ln, y)[0]) for y in ys]
+        except WorkbenchError as e:
+            errs.append("泳道 %d：%s" % (i, e))
+            continue
+        for where, w in (("上", w_top), ("下", w_bot)):
             if w < 0.02:
                 errs.append("泳道 %d 的%s边几乎重合（%.3f cm）—— 删掉多出来的那条线" % (i, where, w))
-        if max(r_top, r_bot) <= 0 or min(l_top, l_bot) >= W:
-            errs.append("泳道 %d（胶顶 %.2f–%.2f cm，胶底 %.2f–%.2f cm）整个在胶面外"
-                        % (i, l_top, r_top, l_bot, r_bot))
-    for a, b, y in _edge_crossings(lane_edges(model), H)[:5]:
+        narrow = [(y, w) for y, w in widths if w < 0.02]
+        if narrow and (w_top >= 0.02 and w_bot >= 0.02):   # 上下边够宽、中间窄：折线拐进去夹住了
+            y, w = min(narrow, key=lambda p: p[1])
+            errs.append("泳道 %d 在 y≈%.2f cm 处宽度只有 %.3f cm —— 两条边界折线靠太近了" % (i, y, w))
+        xs = [p[0] for p in left + right]
+        if max(xs) <= 0 or min(xs) >= W:
+            errs.append("泳道 %d 整个在胶面外（x %.2f–%.2f cm）" % (i, min(xs), max(xs)))
+    cross = _separator_crossings(lane_separators(model))
+    for a, b, y in cross[:5]:
         if b == a + 1:
             errs.append("泳道 %d 的两条边线在胶面内相交（第 %d 与第 %d 条分隔线，y≈%.2f cm）—— "
                         "删掉多出来的那条线" % (a, a, b, y))
         else:
             errs.append("第 %d 与第 %d 条分隔线在胶面内相交（y≈%.2f cm）—— 它们框住的泳道交错了：拖直或删掉其中一条"
                         % (a, b, y))
-    extra = len(_edge_crossings(lane_edges(model), H)) - 5
-    if extra > 0:
-        errs.append("分隔线相交的地方还有 %d 对，只列前 5 对" % extra)
+    if len(cross) > 5:
+        errs.append("分隔线相交的地方还有 %d 对，只列前 5 对" % (len(cross) - 5))
     for i in range(1, len(lanes)):
         a, b = lanes[i - 1], lanes[i]
-        if not (lane_is_quad(a) or lane_is_quad(b)):
-            if b["left_cm"] < a["right_cm"] - 1e-6:
-                errs.append("泳道 %d 与泳道 %d 重叠（%.2f > %.2f cm）—— 两条泳道的边线交错了"
-                            % (i, i + 1, a["right_cm"], b["left_cm"]))
-            continue
-        for key, pkey, where in (("left_top_cm", "right_top_cm", "胶顶"),
-                                 ("left_bottom_cm", "right_bottom_cm", "胶底")):
-            prev = float(a.get(pkey, a["right_cm"]))
-            cur = float(b.get(key, b["left_cm"]))
-            if abs(cur - prev) > 1e-6:
-                errs.append("泳道 %d 与泳道 %d 的%s边界不连续：%s %.4f != 上一道的 %s %.4f"
-                            % (i, i + 1, where, key, cur, pkey, prev))
-    win = model["window"]
-    if win.get("top_cm") is not None and win["top_cm"] >= win["bottom_cm"]:
-        errs.append("window 的 top 在 bottom 下面")
+        prev = side_points(a, "right")
+        cur = side_points(b, "left")
+        same = (len(prev) == len(cur)
+                and all(abs(p[0] - q[0]) <= 1e-6 and abs(p[1] - q[1]) <= 1e-6 for p, q in zip(prev, cur)))
+        if not same:
+            errs.append("泳道 %d 与泳道 %d 的公共边界不一致：相邻泳道必须共用同一条分隔线"
+                        "（上一道右边 %d 个锚点，这一道左边 %d 个）—— 删掉多余的那条线"
+                        % (i, i + 1, len(prev), len(cur)))
     if structural_only:
         return errs
     bands = model["bands"]

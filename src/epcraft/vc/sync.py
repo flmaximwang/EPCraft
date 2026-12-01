@@ -253,6 +253,18 @@ def _create(client, sp, document):
     """在当前层新建一条规格（figure.node 的控制口版），返回新对象 id（剪切组 = 组的 id）。"""
     ex = client.execute
     k = sp["kind"]
+    if k == "clip_image":
+        # 曲边泳道的拉直段：PNG 本身已经是最终形状（透明边缘就是窗外），直接放成一张图，不用剪切组。
+        x, y, w, h = sp["rect"]
+        data = base64.b64encode(sp["png"]).decode("ascii")
+        r = ex("file.place", {"name": sp["name"] + ".png", "dataBase64": data,
+                              "rect": [float(x), float(y), float(w), float(h)]})
+        nid = r["ids"][0]
+        want = [float(w) / float(sp["px"][0]), 0.0, 0.0, float(h) / float(sp["px"][1]), float(x), float(y)]
+        xf = _node(client, nid)["kind"]["xf"]
+        if any(abs(a - b) > 1e-9 for a, b in zip(xf, want)):
+            ex("object.transform", {"ids": [nid], "matrix": list(_compose(want, _invert(xf)))})
+        return nid
     if k == "text":
         r = ex("text.create", {"x": sp["x"], "y": sp["y"], "text": sp["text"], "size": sp["size"],
                                "font": "Arial", "justify": sp["justify"].lower(), "color": list(sp["rgb"]),

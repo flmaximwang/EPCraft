@@ -71,6 +71,14 @@ def _measure_lane(lane, flank_cm, min_ink, smooth_cm, notes):
     half = max(1, int(round(smooth_cm / dy))) if dy > 0 else 1
     ink_g = [base[k] - gray[k] for k in range(len(y))]
     sm_g = smooth(ink_g, half)
+    # 非刚性拉直过的泳道带逐行面积因子 J（spec §4.2）：窗口行走仍用未加权的 smoothed ink
+    # （min_ink 的灰度级语义不变），**积分**才乘 J，保证二维墨量守恒。
+    af = [float(v) for v in (prof.get("area_factor") or [])]
+    if af and len(af) != len(y):
+        raise RuntimeError("泳道 %d 的 profile.area_factor 长度 %d 与 y_cm %d 不一致"
+                           % (no, len(af), len(y)))
+    warped = bool(af)
+    w_ink_g = [ink_g[k] * af[k] for k in range(len(y))] if af else ink_g
 
     raw_bands = lane.get("bands") or []
     if not isinstance(raw_bands, list):
@@ -102,14 +110,15 @@ def _measure_lane(lane, flank_cm, min_ink, smooth_cm, notes):
         else:
             i0g, i1g, up_g, dn_g = _walk(y, sm_g, i, y_up, y_dn, min_ink)
             y0g, y1g = y[i0g], y[i1g]
-        area_g = area_of(y, ink_g, y0g, y1g)
-        peak_g = _peak_in(y, ink_g, y0g, y1g)
+        area_g = area_of(y, w_ink_g, y0g, y1g)
+        peak_g = _peak_in(y, w_ink_g, y0g, y1g)
 
         # (2) flank ramp from the global window, then its own walk on ink_flank (§4.3)
         left, right = _flank_levels(y, gray, y0g, y1g, y_up, y_dn, flank_cm, base)
         ramp = _ramp_dict(left, right)
         ink_f = [_ramp_at(ramp, value) - gray[k] for k, value in enumerate(y)]
         sm_f = smooth(ink_f, half)
+        w_ink_f = [ink_f[k] * af[k] for k in range(len(y))] if af else ink_f
         if sm_f[i] <= min_ink:
             y0f, y1f = y_band - width / 2.0, y_band + width / 2.0
             up_f = dn_f = None
@@ -117,11 +126,11 @@ def _measure_lane(lane, flank_cm, min_ink, smooth_cm, notes):
         else:
             i0f, i1f, up_f, dn_f = _walk(y, sm_f, i, y_up, y_dn, min_ink)
             y0f, y1f = y[i0f], y[i1f]
-        area_f = area_of(y, ink_f, y0f, y1f)
-        peak_f = _peak_in(y, ink_f, y0f, y1f)
+        area_f = area_of(y, w_ink_f, y0f, y1f)
+        peak_f = _peak_in(y, w_ink_f, y0f, y1f)
 
         # (3) tags (fixed ASCII vocabulary, R7) and their Chinese sentences
-        tags = []
+        tags = ["warped"] if warped else []
         if inv:
             tags.append("invisible")
             notes.append(_invisible_note(no, index, inv, min_ink))
@@ -174,11 +183,15 @@ def _measure_lane(lane, flank_cm, min_ink, smooth_cm, notes):
         total_f += area_f
 
     label = lane.get("label")
+    if warped:
+        notes.append("泳道 %d 经过 2D 非刚性拉直重采样，峰面积已按逐行 Jacobian 面积因子补偿"
+                     % no)
     return {
         "lane": no,
         "label": label,
         "marker": bool(lane.get("marker")),
         "trimmed": bool(lane.get("trimmed")),
+        "warped": warped,
         "noise": lane.get("noise"),
         "profile": {"y_cm": list(prof.get("y_cm") or []),
                     "gray": list(prof.get("gray") or []),

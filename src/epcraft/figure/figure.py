@@ -27,6 +27,8 @@ import copy
 import json
 
 from ..gel import crop as crop_geom
+from ..gel import profiles
+from ..gel import warp
 from ..vc import file as vc_file
 from . import workbench
 from ..gel.lanes import layout as strips_layout, strips as lane_strips
@@ -66,7 +68,30 @@ def measure(text, size_pt):
 
 # ---------------------------------------------------------------- 目标
 
-def targets(model, report, gel_key, gel_px, wb, labels=None, layout=None, measure_fn=None):
+def _rectify_strip(png, model, lane_nos, out_px_per_cm):
+    """曲边 / 斜边泳道组成的连续段 → 拉直后的 PNG 字节与像素尺寸（spec §5.2）。
+
+    每道各自重采样成矩形（宽度 = 它自己的顶边宽度），再横向拼成一段；段内只要有一条 warped 泳道
+    整段都走这里（同段的直道也按同一套折线映射采样，结果与直接裁原图逐像素一致）。"""
+    w, h, rgb = profiles.gel_rgb(png)
+    ppc = w / float(model["gel"]["width_cm"])
+    H = float(model["gel"]["height_cm"])
+    parts = [warp.rectify_lane_rgb(rgb, w, h, ppc, model["lanes"][k - 1], out_px_per_cm, H)
+             for k in lane_nos]
+    out_h = max(p[1] for p in parts)
+    out_w = sum(p[0] for p in parts)
+    buf = bytearray(out_w * out_h * 4)
+    x0 = 0
+    for pw, _ph, rgba in parts:
+        for y in range(out_h):
+            off = (y * pw) * 4
+            dst = (y * out_w + x0) * 4
+            buf[dst:dst + pw * 4] = rgba[off:off + pw * 4]
+        x0 += pw
+    return warp.rgba_to_png(bytes(buf), out_w, out_h), out_w, out_h
+
+
+def targets(model, report, gel_key, gel_px, wb, labels=None, layout=None, measure_fn=None, png=None):
     """→ {"artboards": {"Figure": rect, "Profiles": rect}, "specs": [对象规格…]}。
 
     model  = workbench 模型（cm）；report = profiles.analyze 的报告（曲线、叫出的带、标定）；
@@ -74,6 +99,8 @@ def targets(model, report, gel_key, gel_px, wb, labels=None, layout=None, measur
         {"artboard": (x, y, w, h), "gel_x", "gel_y"}（render 用 workbench.frame，sync 从文档读）；
     labels = 现有标签的文字与字号 {名字: (text, size)}：页边距按**当前**文字量（用户改长了，页就长）；
         省略 = 用默认文字（render）。
+    png   = 胶面图字节：含曲边泳道的段要在这里重采样出拉直后的图（spec §5.2）。省略时退回剪切组
+        （只有全是矩形 / 直边梯形的文档才允许省略）。
     """
     measure_fn = measure_fn or measure
     layout = layout or PROFILE_LAYOUT
@@ -206,6 +233,18 @@ def targets(model, report, gel_key, gel_px, wb, labels=None, layout=None, measur
         t0, t1 = sg["src_x0_cm"], sg["src_x1_cm"]
         b0, b1 = sg.get("src_x0_bottom_cm", t0), sg.get("src_x1_bottom_cm", t1)
         wcm = t1 - t0
+        run = list(sg["lanes"])
+        warped_run = any(workbench.lane_is_warped(lanes[k2 - 1]) for k2 in run)
+        if warped_run:
+            if png is None:
+                raise ValueError("Figure 段 %d 含曲边 / 斜边泳道（%s），但没把胶面图字节传进来 —— "
+                                 "拉直后的段图没法生成" % (k, run))
+            seg_png, seg_w, seg_h = _rectify_strip(png, model, run, gel_px[0] / float(W))
+            specs.append({"kind": "clip_image", "layer": "gel", "name": "gel seg %d" % k,
+                          "rect": (x, gy, seg_w / (gel_px[0] / float(W)) * PT, H * PT),
+                          "png": seg_png, "px": (seg_w, seg_h),
+                          "key": vc_file.blob_key(seg_png)})
+            continue
         sp = {"kind": "clip", "layer": "gel", "name": "gel seg %d" % k,
               "rect": (x, gy, wcm * PT, H * PT), "image": (x - t0 * PT, gy, s), "key": gel_key,
               "px": tuple(gel_px)}
@@ -227,6 +266,7 @@ def targets(model, report, gel_key, gel_px, wb, labels=None, layout=None, measur
     for i, c in enumerate(cs, 1):
         specs.append({"kind": "text", "layer": "analysis", "name": "tag %d" % i, "text": str(i), "size": 6.0,
                       "x": wgx + c * PT, "y": wgy - 4, "justify": "Center", "rgb": (0.35, 0.35, 0.35)})
+    specs.extend(workbench.edge_specs(model, wgx, wgy))      # 每道顶 / 底起止边（没有 window 层了）
     for ln in report["lanes"]:
         if ln["marker"]:
             continue
@@ -408,6 +448,10 @@ def node(doc, spec):
         return vc_file.line(doc, spec["name"], spec["a"], spec["b"], spec["rgb"], spec["width"])
     if k == "polyline":
         return vc_file.polyline(doc, spec["name"], spec["points"], spec["rgb"], spec["width"])
+    if k == "clip_image":
+        x, y, w, h = spec["rect"]
+        key2, pw, ph = vc_file.add_image(doc, spec["png"])
+        return vc_file.image(doc, spec["name"], key2, pw, ph, x, y, w / float(spec["px"][0]))
     if k == "clip":
         ix, iy, s = spec["image"]
         img = vc_file.image(doc, "gel", spec["key"], spec["px"][0], spec["px"][1], ix, iy, s)
@@ -470,7 +514,7 @@ def build_document(model, report, png, title="fig", layout=None, crop=None):
     doc = vc_file.new_doc(title)
     key, w, h = vc_file.add_image(doc, png)
     wb = workbench.frame(model, 0.0, 0.0)
-    tg = targets(model, report, key, (w, h), wb, layout=layout)
+    tg = targets(model, report, key, (w, h), wb, layout=layout, png=png)
     _meta_angles(model, tg)                              # ep-meta 与标签角度一起写（sync 幂等的前提）
     vc_file.add_artboard(doc, "Figure", *tg["artboards"]["Figure"])
     layers = workbench.make_layers(doc, skip=() if crop else ("photo", "crop"))
@@ -550,7 +594,7 @@ def _foreign_tick_ids(document, model):
     return out
 
 
-def plan_sync(document, model, report, layout=None, measure_fn=None, tol=0.01):
+def plan_sync(document, model, report, layout=None, measure_fn=None, tol=0.01, png=None):
     """活文档 + 用户改过之后读回的新模型 + 新报告 → (ops, 新 meta)。
 
     ops 只含必要的改动；在一份已经同步过的文档上再跑一次 → 空列表（幂等）。
@@ -594,7 +638,7 @@ def plan_sync(document, model, report, layout=None, measure_fn=None, tol=0.01):
     model["meta"]["lane_angles"] = lane_angles
     model["meta"]["prev_centres_cm"] = new_c
     report = dict(report, lanes=[dict(ln, label=lane_names[ln["lane"] - 1]) for ln in report["lanes"]])
-    tg = targets(model, report, key, px, wb, labels=labels, layout=layout, measure_fn=measure_fn)
+    tg = targets(model, report, key, px, wb, labels=labels, layout=layout, measure_fn=measure_fn, png=png)
 
     # ---- 角度回写进 ep-meta：标签的角度以文档为准（用户在 app 里转过的就记下来），
     #      新建标签下次仍按它；没有标签的泳道（trimmed）保留原来的角度。0 不写（旧文档 sync 后不变）。
@@ -633,6 +677,21 @@ def plan_sync(document, model, report, layout=None, measure_fn=None, tol=0.01):
         cur = segs.pop(sp["name"], None)
         if cur is None:
             ops.append({"op": "create", "layer": "gel", "spec": sp})
+            continue
+        if sp["kind"] == "clip_image":                    # 拉直段：图片字节或位置 / 尺寸变了就整段重建
+            img = next((c for c in cur["kind"].get("children") or []
+                        if c["kind"].get("type") == "image"), None)
+            node = cur if cur["kind"].get("type") == "image" else img
+            x_r, y_r, w_r, h_r = sp["rect"]
+            same = False
+            if node is not None and node["kind"].get("key") == sp["key"]:
+                xf = node["kind"]["xf"]
+                same = (abs(xf[0] * node["kind"]["width"] - w_r) <= tol
+                        and abs(xf[3] * node["kind"]["height"] - h_r) <= tol
+                        and abs(xf[4] - x_r) <= tol and abs(xf[5] - y_r) <= tol)
+            if not same:
+                ops.append({"op": "delete", "id": cur["id"]})
+                ops.append({"op": "create", "layer": "gel", "spec": sp})
             continue
         rect_node = next(c for c in cur["kind"]["children"] if c["kind"].get("clipping"))
         img_node = next(c for c in cur["kind"]["children"] if c["kind"]["type"] == "image")

@@ -40,8 +40,8 @@ _STAGE_LAYERS = {"profile": {"profiles"}, "figure": {"gel", "labels"}}
 
 # ---------------------------------------------------------------- 读回
 
-def _common(port, path):
-    """读活文档 → (client, document, model, report, layout)。"""
+def _load(port, path):
+    """读活文档 → (client, document, model, png, layout)。**不跑剖面分析**，Figure 阶段用。"""
     client, document, blobs = wdoc.live_document(port, path)
     _gel, png = wdoc.gel_png(document, blobs)
     model, notes = wdoc.model_from(document)
@@ -51,6 +51,24 @@ def _common(port, path):
     layout = meta.get("profiles_layout") or figure.PROFILE_LAYOUT
     if layout not in ("stack", "strips"):
         layout = figure.PROFILE_LAYOUT
+    return client, document, model, png, layout
+
+
+def _stub_report(model):
+    """只给 Figure 用的最小报告：Figure 的胶段与标签不依赖剖面。
+
+    `report.lanes` 为空 —— Workbench 的刻度层 / Profiles 本来就不归 Figure 阶段落地（`_stage_filter`），
+    所以这里省掉整条 `profiles.analyze`，用户改完分隔线能立刻看到拉直后的 Figure（spec §5.2）。"""
+    spans = [profiles.lane_span_cm(ln) for ln in model["lanes"]] or [(0.0, model["gel"]["height_cm"])]
+    return {"lanes": [], "notes": [],
+            "window": {"top_cm": min(sp[0] for sp in spans), "bottom_cm": max(sp[1] for sp in spans)},
+            "calibration": {"points": [], "marker_lane": model["marker_lane"]}}
+
+
+def _common(port, path):
+    """读活文档 → (client, document, model, report, layout)。"""
+    client, document, model, png, layout = _load(port, path)
+    meta = model["meta"]
     raw = {}
     report = gel_session.mark_low_confidence(
         model, profiles.analyze(model, png, [None] * len(model["lanes"]),
@@ -59,7 +77,7 @@ def _common(port, path):
     names = meta.get("lane_names") or []
     report = dict(report, lanes=[dict(ln, label=names[ln["lane"] - 1] if ln["lane"] - 1 < len(names) else None)
                                  for ln in report["lanes"]])
-    return client, document, model, report, layout
+    return client, document, model, report, layout, png
 
 
 # ---------------------------------------------------------------- 计划
@@ -93,6 +111,8 @@ def _stale_gel_segs(document):
     for n in (vc_file.lay_children(lay) if lay else []):
         if not (n.get("name") or "").startswith("gel seg "):
             continue
+        if n["kind"].get("type") == "image":        # 拉直段的图（clip_image）：新鲜度由 plan_sync 按 key 比
+            continue
         img = next((c for c in n["kind"].get("children") or [] if c["kind"].get("type") == "image"), None)
         if img is None:
             out.append((n["id"], n.get("name")))
@@ -108,8 +128,10 @@ def _stale_gel_segs(document):
     return out
 
 
-def _plan(document, model, report, layout, rebuild_stale_gel=False):
-    """→ (ops, meta)：plan_sync 的计划，artboard 下标已换成活文档里的名字下标。"""
+def _plan(document, model, report, layout, rebuild_stale_gel=False, png=None):
+    """→ (ops, meta)：plan_sync 的计划，artboard 下标已换成活文档里的名字下标。
+
+    png = 胶面图字节：含曲边泳道的段要在 Figure 里重采样成拉直图（spec §5.2）。"""
     base = _canonical(document)
     deletes = []
     if rebuild_stale_gel:
@@ -169,23 +191,38 @@ def _stage_filter(ops, document, stage):
 
 # ---------------------------------------------------------------- 命令
 
+def _apply(client, document, ops, path, label, title):
+    """落地 + 存盘（一个撤销步）。返回是否真有改动。"""
+    if not ops:
+        print("[i] %s 已经是最新的（0 个改动）" % title)
+        return False
+    done = sync_exec.apply_ops_live(client, ops, document, label=label)
+    print("[i] %s：%s（一个撤销步「%s」，⌘Z 可撤回）" % (title, sync_exec.describe(done), label))
+    client.save(path)
+    return True
+
+
+def _run_figure(path, port):
+    """Figure 阶段：只重画 Figure 的胶段 / 标签，**不跑剖面分析、不写报告**（spec §5.2）。"""
+    client, document, model, png, layout = _load(port, path)
+    report = _stub_report(model)
+    ops, _meta = _plan(document, model, report, layout, rebuild_stale_gel=True, png=png)
+    ops = _stage_filter(ops, document, "figure")
+    _apply(client, document, ops, path, "epcraft figure", "Figure")
+    kept = [i for i, ln in enumerate(model["lanes"], 1) if not ln["trimmed"]]
+    if any(right - left > 1 for left, right in zip(kept, kept[1:])):
+        print("[i] Figure 拼接了不相邻的泳道，请在图注中披露 %.2f cm 拼缝。" % figure.SPLICE_GAP_CM)
+    print("[i] 确认拉直效果后跑 `epcraft canvas workbench-to-profile %s` 出剖面与 MW 报告" % path)
+    return 0
+
+
 def _run(path, port, stage, title):
-    client, document, model, report, layout = _common(port, path)
+    client, document, model, report, layout, png = _common(port, path)
     report_path = os.path.splitext(path)[0] + ".mw.json"
     wdoc.check_outputs([report_path], [path, model["meta"].get("photo")])
-    ops, _meta = _plan(document, model, report, layout, rebuild_stale_gel=(stage == "figure"))
+    ops, _meta = _plan(document, model, report, layout, rebuild_stale_gel=False, png=png)
     ops = _stage_filter(ops, document, stage)
-    if ops:
-        done = sync_exec.apply_ops_live(client, ops, document, label="epcraft %s" % stage)
-        print("[i] %s：%s（一个撤销步「epcraft %s」，⌘Z 可撤回）"
-              % (title, sync_exec.describe(done), stage))
-        client.save(path)
-    else:
-        print("[i] %s 已经是最新的（0 个改动）" % title)
-    if stage == "figure":
-        kept = [lane["lane"] for lane in report["lanes"] if not lane["trimmed"]]
-        if any(right - left > 1 for left, right in zip(kept, kept[1:])):
-            print("[i] Figure 拼接了不相邻的泳道，请在图注中披露 %.2f cm 拼缝。" % figure.SPLICE_GAP_CM)
+    _apply(client, document, ops, path, "epcraft %s" % stage, title)
     write_v2(report, report_path)
     print("[i] MW 报告：%s。导出 PNG：`epcraft export %s --canvas figure`"
           % (report_path, os.path.basename(path)))
@@ -199,6 +236,6 @@ def cmd_workbench_to_profile(args):
 
 
 def cmd_workbench_to_figure(args):
-    """`epcraft canvas workbench-to-figure DOC`：只重建 Figure 画板（泳道内部，+ 报告）。"""
+    """`epcraft canvas workbench-to-figure DOC`：只重建 Figure 画板（不跑剖面、不写 MW 报告）。"""
     path = wdoc.require_path(args.doc, "workbench-to-figure")
-    return _run(path, int(getattr(args, "port", vc_control.DEFAULT_PORT)), "figure", "Figure")
+    return _run_figure(path, int(getattr(args, "port", vc_control.DEFAULT_PORT)))

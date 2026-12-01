@@ -5,31 +5,36 @@
 导出（JSON，版本化）只含**用户在 Workbench 上改得动的那组几何**，单位 cm、原点 = 胶面左上角
 （与 workbench.from_document / figure.plan_sync 同一口径）：
 
-    {"schema": "ep-craft-workbench-lanes", "version": 1,
+    {"schema": "ep-craft-workbench-lanes", "version": 2,
      "doc": "/abs/fig.vectorcraft",                  # 只作说明，import 不拿它做绑定
      "gel": {"width_cm", "height_cm"},
-     "window": {"top_cm", "bottom_cm"},
-     "lanes": [{"left_cm", "right_cm", "trimmed", "name"}],   # 从左到右；相邻泳道首尾相接
-                                                              # 梯形泳道另带 left_top_cm / left_bottom_cm /
-                                                              # right_top_cm / right_bottom_cm（胶顶 / 胶底两行的 x）
+     "lanes": [{"left_points": [[x, y], …],          # 左边界折线（cm，y 严格递增，≥ 2 个锚点）
+                "right_points": [[x, y], …],         # 右边界折线；相邻泳道共用同一条分隔线
+                                                     # （泳道 i 的 right_points 逐点 = 泳道 i+1 的
+                                                     # left_points），两侧锚点数不必相等
+                "trimmed": false,
+                "name": "M" | null}],               # 从左到右；name 取 label lane n 的当前文字
      "marker_lane": n,
      "bands": [{"mw", "y_cm"}],                      # marker 条带线，y 升序、MW 严格降序
      "low_confidence": bool,                         # 当前 ep-meta 的低置信标记（marker_confidence.ok = false）
      "sample_bands": [{"lane": n, "y_cm"}]}          # 有 sample bands 图层时才出现
 
+**没有全局积分窗**（version 2 起，spec `curved-lane-rectification.md` §2.2）：每条泳道的分析范围由它
+左右折线的**首 / 末锚点**自己给出 —— 顶边 = 左 / 右首锚点的连线，底边 = 末锚点连线。折线保留**全部**
+锚点：2 个锚点 = 一条直边（矩形 / 梯形），3 个及以上 = 曲边（凝胶 smile / 边缘卷曲）；两侧锚点数
+可以不同（各按 y 递增取值，再按归一化纵向进度配对）。
+
 导出读**活文档**（VectorCraft 里没存的改动也算），泳道名取 label lane n 的当前文字
 （doc_edit.current_names；占位 "?" 导出为 null）。不导出胶面图/画板/Figure/Profiles、
 ep-meta 的 photo/dpi/preset/crop、peak_auto 等内部状态 —— import 只动上面这些键，其余原样保留。
 
-`left_cm` / `right_cm` 是**胶顶那一行**（y = 0）的边界；梯形泳道把胶底那一行另存为 `*_bottom_cm`
-（四个键要么都给、要么都不给，矩形泳道就是不给），于是泳道是 left_top/left_bottom/right_top/right_bottom
-围成的四边形；两行的宽度各自 ≥ 0.02 cm，相邻泳道的胶顶边与胶底边各自连续，任何两条分隔线在胶面内相交
-都直接拒绝。
-
-导入先校验（schema/version、所有数字有限、胶面尺寸与目标文档一致、泳道连续、window、带序、
-sample 道号、分隔线不相交）—— 任何一处不对就**什么都不改**。通过后：
-- 按导入数据重建 lanes / window / marker band 线（数量变化时增删线），trim 标记、sample band 刻度；
-  全部包在一个撤销组 `epcraft workbench import` 里（sync_exec）；
+导入先校验（schema/version、所有数字有限、胶面尺寸与目标文档一致、每条折线 ≥ 2 个锚点且 y 严格
+递增、锚点在胶面内、相邻泳道逐点共用同一条分隔线、顶 / 底边宽 ≥ 0.02 cm、分隔线不相交、带序、
+sample 道号）—— 任何一处不对就**什么都不改**。通过后：
+- 按导入数据重建 lanes 层：每条分隔线都是**纯锚点折线**（无 live；2 个锚点 = 直边，N 个锚点原样
+  保留）；旧文档里的活直线（`live.shape = "line"`，改不了锚点数）删掉重建成折线；
+  trim 标记、marker band 线、sample band 刻度一并就位；全部包在一个撤销组
+  `epcraft workbench import` 里（sync_exec）；
 - 把 ep-meta 的 lane_names / prev_centres_cm / bands 重定到导入后的泳道（现有 label lane n 直接改文字），
   这样随后的 sync 不会用旧映射覆盖导入的名字；
 - 源导出 low_confidence=true 会把低置信标记带到目标文档；导入本身永远不“证明”标定，也不会清掉已有的低置信标记；
@@ -45,13 +50,12 @@ import sys
 
 from ..vc import doc_edit
 from . import figure
-from ..gel import profiles
 from ..gel import session as gel_session
 from ..vc import file as vc_file
 from . import workbench
 
 SCHEMA = "ep-craft-workbench-lanes"
-VERSION = 1
+VERSION = 2                           # v2：lanes 自带 left_points / right_points，没有 window
 GEL_TOL_CM = 0.01                     # 导出与目标文档的胶面尺寸容差（from_document 两位/四位小数口径）
 CM_TOL = 0.0005                       # 几何比较容差（0.5 µm，远小于任何可画出来的移动）
 MIN_LANE_CM = 0.02                    # 与 workbench.validate 同一条：两边界几乎重合 = 不是泳道
@@ -95,6 +99,11 @@ def _low_confidence(meta):
     return bool(isinstance(mc, dict) and not mc.get("ok", True))
 
 
+def _export_points(ln, side):
+    """泳道某一侧的折线 → JSON 锚点：[[x, y], …]，4 位小数（与胶面尺寸同一口径）。"""
+    return [[round(x, 4), round(y, 4)] for x, y in workbench.side_points(ln, side)]
+
+
 def build_export(document, model=None):
     """活文档 → 导出 dict（纯数据，不摸文件）。"""
     if model is None:
@@ -102,14 +111,12 @@ def build_export(document, model=None):
     names = doc_edit.current_names(document, model)
     lanes = []
     for i, ln in enumerate(model["lanes"]):
-        d = {"left_cm": round(float(ln["left_cm"]), 4),          # 胶顶那一行（y = 0）
-             "right_cm": round(float(ln["right_cm"]), 4),
-             "trimmed": bool(ln["trimmed"]),
-             "name": _json_name(names[i] if i < len(names) else "")}
-        if workbench.lane_is_quad(ln):                            # 梯形泳道：再带四个端点（可选键）
-            for k in profiles.QUAD_KEYS:
-                d[k] = round(float(ln[k]), 4)
-        lanes.append(d)
+        lanes.append({
+            "left_points": _export_points(ln, "left"),
+            "right_points": _export_points(ln, "right"),
+            "trimmed": bool(ln["trimmed"]),
+            "name": _json_name(names[i] if i < len(names) else ""),
+        })
     meta = model.get("meta") or {}
     data = {
         "schema": SCHEMA,
@@ -117,8 +124,6 @@ def build_export(document, model=None):
         "doc": os.path.abspath(document.get("path") or "") if document.get("path") else "",
         "gel": {"width_cm": round(float(model["gel"]["width_cm"]), 4),
                 "height_cm": round(float(model["gel"]["height_cm"]), 4)},
-        "window": {"top_cm": round(float(model["window"]["top_cm"]), 4),
-                   "bottom_cm": round(float(model["window"]["bottom_cm"]), 4)},
         "lanes": lanes,
         "marker_lane": int(model["marker_lane"]),
         "bands": [{"mw": float(b["mw"]), "y_cm": round(float(b["y_cm"]), 4)} for b in model["bands"]],
@@ -202,18 +207,57 @@ def _raise(errors, what="Workbench 导出数据不合法（什么都没改）"):
     raise RuntimeError("%s：\n- %s" % (what, "\n- ".join(errors)))
 
 
-def _export_edges(lanes, y0_cm=0.0, y1_cm=None, height_cm=None):
-    """导出 lanes → n+1 条分隔线 [(y0 处的 x, y1 处的 x)]（相邻泳道共用一条；矩形泳道处处相同）。
+def _point(value, where, errors):
+    """JSON 里的一个锚点 [x, y] → [x, y]（float）；不是两个有限数字 → None（错误已记）。"""
+    if not isinstance(value, (list, tuple)) or len(value) != 2:
+        errors.append("%s 必须是 [x, y] 两个数字（收到 %r）" % (where, value))
+        return None
+    out = []
+    for k, v in zip(("x", "y"), value):
+        n = _num(v, "%s.%s" % (where, k), errors)
+        out.append(n)
+    if any(n is None for n in out):
+        return None
+    return [out[0], out[1]]
 
-    y0 / y1 省略 = 胶顶 / 胶底两行（相交检查用）；画线时传积分窗的 top / bottom —— 斜线仍落在同一条
-    直线上，只是短一点，读回沿它自己的方向延伸回两行后端点值不变。"""
-    if not lanes:
-        return []
-    H = height_cm
-    y1 = (H if H is not None else 0.0) if y1_cm is None else y1_cm
-    def at(ln, k):
-        return (profiles.lane_bounds(ln, y0_cm, H)[k], profiles.lane_bounds(ln, y1, H)[k])
-    return [at(lanes[0], 0)] + [at(ln, 1) for ln in lanes]
+
+def _points(value, where, errors, width_cm, height_cm):
+    """一条边界折线 → [[x, y], …]：≥ 2 个锚点、y 严格递增、锚点都在胶面内（容差 CM_TOL）。
+
+    不合法 → None（错误已逐条记下）。返回 None 的泳道不再参与相邻泳道 / 相交检查 —— 错误已经够多了。"""
+    if not isinstance(value, list):
+        errors.append("%s 必须是 [[x, y], …] 数组（收到 %r）" % (where, value))
+        return None
+    if len(value) < 2:
+        errors.append("%s 至少要 2 个锚点（收到 %d）" % (where, len(value)))
+        return None
+    pts, ok = [], True
+    for k, raw in enumerate(value, 1):
+        p = _point(raw, "%s[%d]" % (where, k), errors)
+        if p is None:
+            ok = False
+        else:
+            pts.append(p)
+    if not ok:
+        return None
+    for k in range(1, len(pts)):
+        if pts[k][1] - pts[k - 1][1] <= 1e-9:
+            errors.append("%s 的 y 必须严格递增（第 %d 个锚点 y=%.4f 不大于上一个 %.4f）"
+                          % (where, k + 1, pts[k][1], pts[k - 1][1]))
+            ok = False
+    for k, (x, y) in enumerate(pts, 1):
+        if x < -CM_TOL or x > width_cm + CM_TOL:
+            errors.append("%s[%d] 的 x %.4f cm 超出胶面 0–%.4f cm" % (where, k, x, width_cm))
+            ok = False
+        if y < -CM_TOL or y > height_cm + CM_TOL:
+            errors.append("%s[%d] 的 y %.4f cm 超出胶面 0–%.4f cm" % (where, k, y, height_cm))
+            ok = False
+    return pts if ok else None
+
+
+def _lane_widths(left, right):
+    """折线泳道在胶顶 / 胶底两行的宽度 cm → (上, 下)；左右首 / 末锚点 x 差。"""
+    return right[0][0] - left[0][0], right[-1][0] - left[-1][0]
 
 
 def _valid_peak_auto(meta):
@@ -228,10 +272,11 @@ def validate_export(data, target_model):
         raise RuntimeError("不是 epcraft Workbench 导出：schema = %r，要 %r" % (data.get("schema"), SCHEMA))
     version = data.get("version")
     if isinstance(version, bool) or version != VERSION:
-        raise RuntimeError("不支持的 Workbench 导出版本 %r；这个脚本只认 version %d" % (version, VERSION))
+        raise RuntimeError("不支持的 Workbench 导出版本 %r；这个脚本只认 version %d"
+                           "（lanes 自带 left_points / right_points，没有 window）" % (version, VERSION))
 
     errs = []
-    for key in ("gel", "window", "lanes", "bands", "marker_lane"):
+    for key in ("gel", "lanes", "bands", "marker_lane"):
         _require(data, key, "导出", errs)
     if errs:
         _raise(errs)
@@ -250,89 +295,74 @@ def validate_export(data, target_model):
     if gh is not None and abs(gh - float(target["height_cm"])) > GEL_TOL_CM:
         errs.append("导出的胶面高 %.4f cm 与目标文档的 %.4f cm 不同 —— 这份导出是另一块胶做的，"
                     "先从目标文档 export" % (gh, float(target["height_cm"])))
-
-    window = data.get("window")
-    if not isinstance(window, dict):
-        errs.append("window 必须是对象（top_cm / bottom_cm）")
-        top = bottom = None
-    else:
-        top = _num(_require(window, "top_cm", "window", errs), "window.top_cm", errs)
-        bottom = _num(_require(window, "bottom_cm", "window", errs), "window.bottom_cm", errs)
-        if top is not None and bottom is not None:
-            if top >= bottom:
-                errs.append("window.top_cm 必须小于 bottom_cm（%.4f >= %.4f）" % (top, bottom))
-            if gh is not None and (top < -CM_TOL or bottom > gh + CM_TOL):
-                errs.append("window 超出胶面：%.4f–%.4f cm，胶高 %.4f cm" % (top, bottom, gh))
+    w_chk = gw if gw is not None else 1e9                      # gel 不合法时错误已经记了，范围检查只求不炸
+    h_chk = gh if gh is not None else 1e9
 
     raw_lanes = data.get("lanes")
     lanes = []
+    geom_ok = True
     if not isinstance(raw_lanes, list) or not raw_lanes:
         errs.append("lanes 必须是非空数组")
+        geom_ok = False
     else:
         for i, raw in enumerate(raw_lanes, 1):
+            where = "lanes[%d]" % i
             if not isinstance(raw, dict):
-                errs.append("lanes[%d] 必须是对象" % i)
+                errs.append("%s 必须是对象" % where)
+                geom_ok = False
                 continue
-            left = _num(_require(raw, "left_cm", "lanes[%d]" % i, errs), "lanes[%d].left_cm" % i, errs)
-            right = _num(_require(raw, "right_cm", "lanes[%d]" % i, errs), "lanes[%d].right_cm" % i, errs)
-            quad = {}
-            given = [k for k in profiles.QUAD_KEYS if k in raw]
-            if given and len(given) != len(profiles.QUAD_KEYS):
-                errs.append("lanes[%d] 的梯形端点要么四个都给（%s），要么都不给（矩形泳道）；现在给了 %s"
-                            % (i, " / ".join(profiles.QUAD_KEYS), " / ".join(given)))
-            for k in given:
-                quad[k] = _num(raw[k], "lanes[%d].%s" % (i, k), errs)
-            if len(given) == len(profiles.QUAD_KEYS) and all(quad[k] is not None for k in profiles.QUAD_KEYS):
-                for where, a, b in (("胶顶", quad["left_top_cm"], quad["right_top_cm"]),
-                                    ("胶底", quad["left_bottom_cm"], quad["right_bottom_cm"])):
-                    if b - a < MIN_LANE_CM:
-                        errs.append("泳道 %d 的%s边几乎重合（%.4f cm < %.4f）" % (i, where, b - a, MIN_LANE_CM))
-                if abs(quad["left_top_cm"] - left) > 1e-6 or abs(quad["right_top_cm"] - right) > 1e-6:
-                    errs.append("lanes[%d] 的 left_top_cm / right_top_cm 与 left_cm / right_cm 不一致"
-                                "（%.4f/%.4f vs %.4f/%.4f）" % (i, quad["left_top_cm"], quad["right_top_cm"],
-                                                               left, right))
+            left_raw = _require(raw, "left_points", where, errs)
+            right_raw = _require(raw, "right_points", where, errs)
+            left = None if left_raw is _MISSING else _points(
+                left_raw, where + ".left_points", errs, w_chk, h_chk)
+            right = None if right_raw is _MISSING else _points(
+                right_raw, where + ".right_points", errs, w_chk, h_chk)
+            if left is None or right is None:
+                geom_ok = False
+            if left is not None and right is not None:
+                for side, w in zip(("上", "下"), _lane_widths(left, right)):
+                    if w < MIN_LANE_CM:
+                        errs.append("泳道 %d 的%s边几乎重合（%.4f cm < %.4f）" % (i, side, w, MIN_LANE_CM))
             trimmed = raw.get("trimmed")
             if not isinstance(trimmed, bool):
-                errs.append("lanes[%d].trimmed 必须是 true/false（收到 %r）" % (i, trimmed))
+                errs.append("%s.trimmed 必须是 true/false（收到 %r）" % (where, trimmed))
                 trimmed = False
             name = raw.get("name", _MISSING)
             if name is not _MISSING and name is not None and not isinstance(name, str):
-                errs.append("lanes[%d].name 必须是字符串或 null（收到 %r）" % (i, name))
+                errs.append("%s.name 必须是字符串或 null（收到 %r）" % (where, name))
                 name = None
-            if not given and left is not None and right is not None and right - left < MIN_LANE_CM:
-                errs.append("泳道 %d 的两条边线几乎重合（%.4f cm < %.4f）" % (i, right - left, MIN_LANE_CM))
-            lanes.append(dict({"left_cm": left, "right_cm": right, "trimmed": trimmed,
-                               "name": None if name is _MISSING or name is None else name,
-                               "name_given": name is not _MISSING},
-                              **({k: v for k, v in quad.items() if v is not None} if quad else {})))
+            lanes.append({"left_points": left, "right_points": right, "trimmed": trimmed,
+                          "name": None if name is _MISSING or name is None else name,
+                          "name_given": name is not _MISSING})
         if lanes and all(ln["trimmed"] for ln in lanes):
             errs.append("所有泳道都在 trimmed 里 —— Figure 至少要留一条")
-        for i in range(1, len(lanes)):
-            a, b = lanes[i - 1], lanes[i]
-            quad_side = any(k in a or k in b for k in profiles.QUAD_KEYS)
-            if not quad_side:
-                if a["right_cm"] is not None and b["left_cm"] is not None \
-                        and abs(b["left_cm"] - a["right_cm"]) > 1e-4:
-                    errs.append("泳道 %d 与泳道 %d 不连续：left %.4f != 上一道的 right %.4f"
-                                % (i, i + 1, b["left_cm"], a["right_cm"]))
-                continue
-            for key, pkey, where in (("left_top_cm", "right_top_cm", "胶顶"),
-                                     ("left_bottom_cm", "right_bottom_cm", "胶底")):
-                cur = b.get(key, b["left_cm"])
-                prev = a.get(pkey, a["right_cm"])
-                if cur is not None and prev is not None and abs(cur - prev) > 1e-4:
-                    errs.append("泳道 %d 与泳道 %d 的%s边界不连续：%s %.4f != 上一道的 %s %.4f"
-                                % (i, i + 1, where, key, cur, pkey, prev))
-        if any(k in ln for ln in lanes for k in profiles.QUAD_KEYS):
-            # 分隔线相交：胶顶与胶底两行的排序不一致 = 某两条线在胶面内穿过去了
-            edges = _export_edges(lanes, height_cm=gh)      # 必须带胶面高：梯形泳道两行 x 不同
-            for i, j, y in workbench._edge_crossings(edges, gh if gh is not None else 0.0)[:5]:
-                if j == i + 1:
-                    errs.append("泳道 %d 的两条边线在胶面内相交（第 %d 与第 %d 条分隔线，y≈%.2f cm）"
-                                % (i, i, j, y))
-                else:
-                    errs.append("第 %d 与第 %d 条分隔线在胶面内相交（y≈%.2f cm）—— 它们框住的泳道交错了"
-                                % (i, j, y))
+
+    # 相邻泳道共用同一条分隔线：泳道 i 的 right_points 必须逐点等于泳道 i+1 的 left_points
+    for i in range(1, len(lanes)):
+        prev, cur = lanes[i - 1]["right_points"], lanes[i]["left_points"]
+        if prev is None or cur is None:
+            continue
+        if len(prev) != len(cur):
+            errs.append("泳道 %d 与泳道 %d 的公共边界不连续：相邻泳道必须逐点共用同一条分隔线"
+                        "（上一道右边 %d 个锚点，这一道左边 %d 个）" % (i, i + 1, len(prev), len(cur)))
+            continue
+        for k, (p, q) in enumerate(zip(prev, cur), 1):
+            if abs(p[0] - q[0]) > CM_TOL or abs(p[1] - q[1]) > CM_TOL:
+                errs.append("泳道 %d 与泳道 %d 的公共边界不连续：第 %d 个锚点差 (%.4f, %.4f) cm，"
+                            "超过容差 %.4f cm（相邻泳道必须共用同一条分隔线）"
+                            % (i, i + 1, k, p[0] - q[0], p[1] - q[1], CM_TOL))
+                break
+
+    if geom_ok and lanes:
+        # 分隔线相交：整条折线两两求交，不只比顶 / 底两行
+        seps = [lanes[0]["left_points"]] + [ln["right_points"] for ln in lanes]
+        for a, b, y in workbench._separator_crossings(seps)[:5]:
+            if b == a + 1:
+                errs.append("泳道 %d 的两条边线在胶面内相交（第 %d 与第 %d 条分隔线，y≈%.2f cm）"
+                            % (a, a, b, y))
+            else:
+                errs.append("第 %d 与第 %d 条分隔线在胶面内相交（y≈%.2f cm）—— 它们框住的泳道交错了"
+                            % (a, b, y))
 
     marker_lane = _int(_require(data, "marker_lane", "导出", errs), "marker_lane", errs)
     if marker_lane is not None and not 1 <= marker_lane <= len(raw_lanes if isinstance(raw_lanes, list) else []):
@@ -399,7 +429,6 @@ def validate_export(data, target_model):
         _raise(errs)
     return {"schema": SCHEMA, "version": VERSION,
             "gel": {"width_cm": gw, "height_cm": gh},
-            "window": {"top_cm": round(top, 4), "bottom_cm": round(bottom, 4)},
             "lanes": lanes, "marker_lane": marker_lane,
             "bands": [{"mw": float(b["mw"]), "y_cm": round(float(b["y_cm"]), 4)} for b in bands],
             "low_confidence": bool(low), "sample_bands": sample_out}
@@ -407,8 +436,10 @@ def validate_export(data, target_model):
 
 # ---------------------------------------------------------------- 计划导入（纯函数）
 
-def _line_nodes(document, layer_name):
-    """图层里能当直线读的对象（与 workbench.from_document 的 lines() 同口径，含组内对象）。"""
+def _path_nodes(document, layer_name):
+    """图层里能当折线读的对象（开放、单子路径；与 workbench.from_document 的 paths() 同口径，含组内对象）。
+
+    泳道分隔线可以是任意锚点数的折线（曲边泳道），所以这里不按「两条线」筛。"""
     lay = vc_file.layer_by_name(document, layer_name)
     if lay is None:
         return []
@@ -416,9 +447,15 @@ def _line_nodes(document, layer_name):
     for _top, n in vc_file.walk({"layers": [lay]}):
         k = n.get("kind") or {}
         subs = (k.get("path") or {}).get("subpaths") or []
-        if k.get("type") == "path" and len(subs) == 1 and not subs[0].get("closed"):
+        if k.get("type") == "path" and len(subs) == 1 and not subs[0].get("closed") and subs[0].get("anchors"):
             out.append(n)
     return out
+
+
+def _top_x(node):
+    """折线节点的顶锚点 x（pt）：泳道分隔线按胶顶从左往右排，与 workbench._shared_lanes 同一键。"""
+    pts = vc_file.path_points(node)
+    return pts[0][0] if pts else 0.0
 
 
 def _mid(n):
@@ -430,11 +467,14 @@ def _same_pt(a, b, tol=CM_TOL * PT):
     return abs(a[0] - b[0]) <= tol and abs(a[1] - b[1]) <= tol
 
 
-def _reshape(node, a, b, ops):
-    got = list(vc_file.line_ends(node))
-    if _same_pt(tuple(got[0]), a) and _same_pt(tuple(got[1]), b):
+def _reshape_path(node, points, ops):
+    """折线节点 → 目标锚点（pt）；逐点相同就什么都不做。锚点数可以变（2 → N → 2 都行）。"""
+    got = [tuple(p) for p in vc_file.path_points(node)]
+    want = [(float(x), float(y)) for x, y in points]
+    if len(got) == len(want) and all(_same_pt(a, b) for a, b in zip(got, want)):
         return False
-    ops.append({"op": "reshape", "id": node["id"], "points": [list(a), list(b)], "closed": False})
+    ops.append({"op": "reshape", "id": node["id"], "points": [[p[0], p[1]] for p in want],
+                "closed": False})
     return True
 
 
@@ -443,11 +483,21 @@ def _line_spec(layer, name, a, b, rgb, width):
             "rgb": list(rgb), "width": float(width)}
 
 
+def _path_spec(layer, name, points, rgb, width):
+    """折线对象的建对象规格（纯锚点路径，没有 live）：points = 胶面 cm。"""
+    return {"kind": "polyline", "layer": layer, "name": name,
+            "points": [[float(x), float(y)] for x, y in points],
+            "rgb": list(rgb), "width": float(width)}
+
+
 def _valid_ticks(document, model):
-    """文档里归 agent 管的 sample band 刻度 → [(lane, y_cm, x_cm)]（marker / 道外的由 foreign 保留）。"""
+    """文档里归 agent 管的 sample band 刻度 → [(lane, y_cm, x_cm)]（marker / 道外的由 foreign 保留）。
+
+    按刻度**自己那一行**的边界归道（与 build_export / workbench.lane_at 的 y_cm 口径一致）：
+    斜边 / 曲边泳道在胶面下半的道号不会因顶行的位置判错。"""
     out = []
     for x, y, _node in workbench.sample_ticks(document):
-        lane = workbench.lane_at(model, x)
+        lane = workbench.lane_at(model, x, y)
         if lane is not None and lane != model["marker_lane"]:
             out.append((lane, round(float(y), 4), round(float(x), 4)))
     return sorted(out)
@@ -472,7 +522,9 @@ def _trim_specs(lanes, height_cm=None):
     for i, ln in enumerate(lanes, 1):
         if not ln["trimmed"]:
             continue
-        a, b = workbench.lane_bounds(ln, 0.0, height_cm)          # trim 标记画在胶顶那行
+        # trim 标记画在胶顶那一行：取左右折线的首锚点（与 add_workbench 同一几何，不按 y=0 外推）
+        a = workbench.side_points(ln, "left")[0][0]
+        b = workbench.side_points(ln, "right")[0][0]
         q = (b - a) / 4.0
         specs.append(_line_spec("trimmed", "trim", (a + q, -workbench.TRIM_Y_CM),
                                 (b - q, -workbench.TRIM_Y_CM), workbench.RGB["trimmed"], 1.5))
@@ -503,58 +555,63 @@ def _band_specs(lanes, marker_lane, bands, height_cm=None):
     return out
 
 
+def _lane_separators(lanes):
+    """导入的泳道 → n+1 条分隔线（相邻泳道共用一条：第 i 条 = lanes[i-1].right）。"""
+    if not lanes:
+        return []
+    return [lanes[0]["left_points"]] + [ln["right_points"] for ln in lanes]
+
+
 def plan_import(document, model, data):
     """(ops, 新 ep-meta, 摘要行, 警告行)。纯函数；planning 完之后才允许碰文档。"""
     ops, lines, warns = [], [], []
     # 分隔线相交 = 没法画成泳道：导出的数据先自检一次，错误的话在产生任何 op 之前就抛（什么都不改）
-    gh_import = data["gel"]["height_cm"]
-    crossings = workbench._edge_crossings(_export_edges(data["lanes"], height_cm=gh_import), gh_import)
+    seps = _lane_separators(data["lanes"])
+    crossings = workbench._separator_crossings(seps)
     if crossings:
         raise RuntimeError("导入的泳道分隔线在胶面内相交（%s）—— 什么都没改；把这几条线拖直或删掉再来"
                            % "，".join("第 %d 与第 %d 条 y≈%.2f cm" % (a, b, y) for a, b, y in crossings[:5]))
     gx, gy = vc_file.doc_origin(document)
     X = lambda cm: gx + cm * PT                             # noqa: E731
     Y = lambda cm: gy + cm * PT                             # noqa: E731
-    W = data["gel"]["width_cm"]
-    win = data["window"]
     lanes = data["lanes"]
     bands = data["bands"]
     marker_lane = data["marker_lane"]
-    top, bottom = sorted((win["top_cm"], win["bottom_cm"]))
+    GH = data["gel"]["height_cm"]
 
-    # ---- 积分窗：两条横线的 y 换成导入值（保留它们各自的横向长度）
-    wnodes = sorted(_line_nodes(document, "window"), key=lambda n: _mid(n)[1])
-    if len(wnodes) != 2:
-        raise RuntimeError("window 图层应当恰好有两条横线（现在 %d 条）—— 先修好再 import" % len(wnodes))
-    moved = 0
-    for n, cm in zip(wnodes, (top, bottom)):
-        (x0, _y0), (x1, _y1) = vc_file.line_ends(n)
-        y = Y(cm)
-        moved += _reshape(n, (x0, y), (x1, y), ops)
-    if moved:
-        lines.append("积分窗：%.4f–%.4f cm" % (top, bottom))
-
-    # ---- 泳道边线：按 x 排序；数量变化时多删少补
-    lnodes = sorted(_line_nodes(document, "lanes"), key=lambda n: _mid(n)[0])
-    # n+1 条分隔线：在积分窗的 top / bottom 两行各取一个 x（画出来落在泳道边的那条直线上）
-    seps = _export_edges(lanes, top, bottom, data["gel"]["height_cm"])
-    targets = [((X(xt), Y(top)), (X(xb), Y(bottom))) for xt, xb in seps]
-    for n, (a, b) in zip(lnodes, targets):
-        _reshape(n, a, b, ops)
+    # ---- 分隔线：按顶锚点 x 排序；每条都写成纯锚点折线（无 live），锚点数原样保留
+    lnodes = sorted(_path_nodes(document, "lanes"), key=_top_x)
+    targets = [[(float(x), float(y)) for x, y in sep] for sep in seps]
+    relived = 0
+    for n, pts in zip(lnodes, targets):
+        if (n.get("kind") or {}).get("live"):
+            # 旧文档的分隔线是活直线（只能沿直线拖端点 / 旋转，加不了锚点）：删掉换成折线
+            ops.append({"op": "delete", "id": n["id"]})
+            ops.append({"op": "create", "layer": "lanes",
+                        "spec": _spec_pt(_path_spec("lanes", "lane", pts,
+                                                    workbench.RGB["lane"], workbench.LINE_W), X, Y)})
+            relived += 1
+        else:
+            _reshape_path(n, [(X(x), Y(y)) for x, y in pts], ops)
     for n in lnodes[len(targets):]:
         ops.append({"op": "delete", "id": n["id"]})
-    for xt, xb in seps[len(lnodes):]:
-        sp = _line_spec("lanes", "lane", (xt, top), (xb, bottom),
-                        workbench.RGB["lane"], workbench.LINE_W)
-        ops.append({"op": "create", "layer": "lanes", "spec": _spec_pt(sp, X, Y)})
-    if len(lnodes) != len(targets):
-        lines.append("泳道边线：%d → %d 条（%d 条新建 / %d 条删除）"
-                     % (len(lnodes), len(targets), max(0, len(targets) - len(lnodes)),
-                        max(0, len(lnodes) - len(targets))))
+    for pts in targets[len(lnodes):]:
+        ops.append({"op": "create", "layer": "lanes",
+                    "spec": _spec_pt(_path_spec("lanes", "lane", pts,
+                                                workbench.RGB["lane"], workbench.LINE_W), X, Y)})
+    if len(lnodes) != len(targets) or relived:
+        parts = []
+        if len(targets) > len(lnodes):
+            parts.append("%d 条新建" % (len(targets) - len(lnodes)))
+        if len(lnodes) > len(targets):
+            parts.append("%d 条删除" % (len(lnodes) - len(targets)))
+        if relived:
+            parts.append("%d 条活直线换成折线" % relived)
+        lines.append("泳道分隔线：%d → %d 条（%s）"
+                     % (len(lnodes), len(targets), "，".join(parts)))
 
     # ---- marker 带线：位置或 MW 变了就整组重建（线很短，重建比逐条配对稳）
-    bnodes = sorted(_line_nodes(document, "marker bands"), key=lambda n: _mid(n)[1])
-    GH = data["gel"]["height_cm"]
+    bnodes = sorted(_path_nodes(document, "marker bands"), key=lambda n: _mid(n)[1])
     want_b = _band_specs(lanes, marker_lane, bands, GH)
     same_b = len(bnodes) == len(want_b)
     if same_b:
@@ -574,7 +631,7 @@ def plan_import(document, model, data):
 
     # ---- trim 标记：位置/集合变了就重建
     layer_trim = vc_file.layer_by_name(document, "trimmed")
-    trim_nodes = _line_nodes(document, "trimmed")
+    trim_nodes = _path_nodes(document, "trimmed")
     if not _trim_equal(trim_nodes, lanes, X, Y, GH):
         if layer_trim is not None:
             for n in vc_file.lay_children(layer_trim):
@@ -591,7 +648,7 @@ def plan_import(document, model, data):
     if sample is not None:
         desired = [(t["lane"], t["y_cm"]) for t in sample]
         current = _valid_ticks(document, model)
-        centres = [workbench.lane_centre_at(ln, 0.0, GH) for ln in lanes]      # 胶顶那行，与刻度落位同口径
+        centres = [_top_centre(ln) for ln in lanes]              # 胶顶那行，与刻度落位同口径
         want = [(lane, y) for lane, y in desired]
         have = [(lane, y) for lane, y, _x in current]
         changed = sorted(want) != sorted(have) or any(
@@ -613,9 +670,8 @@ def plan_import(document, model, data):
                 ops.append({"op": "create", "layer": "sample bands", "spec": _spec_pt(sp, X, Y)})
             lines.append("样品带刻度：%d 条" % len(desired))
         if _valid_peak_auto(model.get("meta") or {}):
-            smodel = {"gel": data["gel"], "window": {"top_cm": top, "bottom_cm": bottom},
-                      "lanes": lanes, "bands": bands, "marker_lane": marker_lane,
-                      "meta": dict(model.get("meta") or {})}
+            smodel = {"gel": data["gel"], "lanes": lanes, "bands": bands,
+                      "marker_lane": marker_lane, "meta": dict(model.get("meta") or {})}
             ticks = [(workbench.lane_centre_at(lanes[lane - 1], float(y), GH), float(y), None)
                      for lane, y in desired]
             overrides, _w = gel_session.peak_override_state(smodel, ticks, reset_lanes=())
@@ -647,7 +703,7 @@ def plan_import(document, model, data):
     meta_node, old_meta = vc_file.doc_meta(document)
     merged = dict(old_meta or {})
     merged["lane_names"] = names
-    merged["prev_centres_cm"] = [round(workbench.lane_centre_at(ln, 0.0, GH), 4) for ln in lanes]
+    merged["prev_centres_cm"] = [round(_top_centre(ln), 4) for ln in lanes]
     merged["bands"] = [[float(b["mw"]), float(b["y_cm"])] for b in bands]
     if data["low_confidence"]:
         # 源导出是低置信：目标也标低置信；导入永远不“证明”标定，false 也不清除目标已有的标记
@@ -671,8 +727,15 @@ def plan_import(document, model, data):
     return ops, merged, lines, warns
 
 
+def _top_centre(ln):
+    """泳道在胶顶那一行（左右首锚点）的中点 x（cm）：与 add_workbench / _assemble 的 prev_centres 同口径。"""
+    return (workbench.side_points(ln, "left")[0][0] + workbench.side_points(ln, "right")[0][0]) / 2.0
+
+
 def _spec_pt(sp, X, Y):
-    """plan 里的厘米 spec → sync_exec 用的 pt spec。"""
+    """plan 里的厘米 spec → sync_exec 用的 pt spec（折线逐点换算）。"""
+    if sp["kind"] == "polyline":
+        return dict(sp, points=[[X(x), Y(y)] for x, y in sp["points"]])
     return dict(sp, a=[X(sp["a"][0]), Y(sp["a"][1])], b=[X(sp["b"][0]), Y(sp["b"][1])])
 
 
@@ -722,7 +785,7 @@ def cmd_import(args):
 # ---------------------------------------------------------------- CLI（canvas_cli 负责注册；这里给旧式/自检用）
 def add_parsers(workbench_sub, sync=None):
     """旧式路径的注册入口（canvas_cli 不用它）；sync 同 cmd_import 的 args.sync。"""
-    we = workbench_sub.add_parser("export", help="把 Workbench 的泳道/窗口/带数据导出为带版本的 JSON")
+    we = workbench_sub.add_parser("export", help="把 Workbench 的泳道/带数据导出为带版本的 JSON")
     we.add_argument("doc")
     we.add_argument("--out", help="JSON 输出路径（省略 = stdout）")
     we.add_argument("--port", type=int, default=7797)

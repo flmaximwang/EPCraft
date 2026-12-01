@@ -141,6 +141,16 @@ def line_ends(node):
     return tuple(anchors[0]["p"]), tuple(anchors[-1]["p"])
 
 
+def path_points(node):
+    """开放路径的**全部**锚点 → [(x, y), …]（pt，按文件顺序）。
+
+    泳道分隔线现在是多段折线（曲边泳道），只取首末两点会把中间锚点丢掉。没有路径 / 没有锚点 → []。"""
+    subs = (node.get("kind") or {}).get("path", {}).get("subpaths") or []
+    if not subs:
+        return []
+    return [tuple(float(v) for v in a["p"]) for a in subs[0].get("anchors") or []]
+
+
 def text_info(node):
     """文字对象 → {text, x, y, angle, font, size, color(#rrggbb), justify}；
     多个 run 时文字拼起来、样式取第一个。angle = 逆时针度（见 angle_of_xf）。"""
@@ -275,6 +285,11 @@ def text(doc, name, x, y, s, size=8.0, font="Arial", rgb=(0.0, 0.0, 0.0), justif
     return n
 
 
+def blob_key(data):
+    """图片字节 → 内容寻址的 key（与 add_image 用同一个）；不解码、不写文档。"""
+    return "img" + hashlib.sha1(data).hexdigest()[:16]
+
+
 def add_image(doc, data, mime="image/png"):
     """把图片字节放进文档（内嵌，不链接）；同一份字节只存一次。返回 (key, 宽 px, 高 px)。
 
@@ -285,7 +300,7 @@ def add_image(doc, data, mime="image/png"):
         w, h = jpeg_size(data)
     else:
         raise RuntimeError("add_image 只收 PNG / JPEG（收到 %s）" % mime)
-    key = "img" + hashlib.sha1(data).hexdigest()[:16]
+    key = blob_key(data)
     doc["blobs"][key] = data
     doc["top"]["images"][key] = {"mime": mime}
     return key, w, h
