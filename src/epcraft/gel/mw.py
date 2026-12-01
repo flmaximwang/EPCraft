@@ -135,8 +135,21 @@ def format_report_v2(rep):
 
 
 def write_v2(rep, path):
-    """写 v2 报告：UTF-8、不转义中文、紧凑（剖面数组很长），末尾换行。"""
+    """原子写紧凑 UTF-8 报告。返回文件内容是否变化。"""
     import json
-    with open(path, "w", encoding="utf-8") as f:
-        json.dump(rep, f, ensure_ascii=False, separators=(",", ":"))
-        f.write("\n")
+    import os
+    import tempfile
+
+    data = (json.dumps(rep, ensure_ascii=False, separators=(",", ":")) + "\n").encode("utf-8")
+    try:
+        with open(path, "rb") as previous:
+            if previous.read() == data:
+                return False
+    except FileNotFoundError:
+        pass
+    with tempfile.TemporaryDirectory(dir=os.path.dirname(os.path.abspath(path))) as directory:
+        staged = os.path.join(directory, os.path.basename(path))
+        with open(staged, "wb") as output:
+            output.write(data)
+        os.replace(staged, path)
+    return True

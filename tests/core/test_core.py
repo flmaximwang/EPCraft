@@ -32,7 +32,7 @@ from epcraft.vc import doc_edit
 from epcraft.figure import workbench_io
 
 
-def test_import_direction():
+def _import_direction_errors():
     """包内模块只许用相对 import，且不许 import 管线里更靠后的模块。
 
     用 ast 解析真正的 import 语句（不 grep 文本：注释/文档里提到模块名不算依赖）。
@@ -47,16 +47,19 @@ def test_import_direction():
     local = {name.split(".")[0] for name in sources}
     # 管线：stage 1（gel.area）→ 泳道种子（gel.wells）→ 剖面/条带（gel.profiles）→ 模型（figure.workbench）
     #       → 会话与域状态（gel.session）→ 文档与 sync 计划（figure.figure）→ 控制口执行（vc.sync）
-    #       → CLI 胶水层（figure.workbench_io / workflow.start / workflow.stages / cli.workflow / cli.canvas）
-    #       → 入口（cli.gel_photo）。只许依赖前面的；sync 与各阶段流程的共同工具都从 gel.session 取。
+    #       → 画板过渡（workflow.document / config / detect / canvases / workbench / transitions / export /
+    #         pipeline）→ CLI 胶水层（figure.workbench_io / cli.stages / cli.canvas）→ 入口（cli.gel_photo）。
+    #       只许依赖前面的；sync 与各阶段流程的共同工具都从 gel.session 取。
     # densitometry 是离线定量链的第一段（报告 v2 → dens.json），只吃 gel.profiles 的报告、不碰画板；
     # 链的其余模块（plotting 渲染、cli.densitometry 参数）排在管线末尾：数学不许依赖它们。
     later = [
         "gel.wells", "gel.profiles", "densitometry", "figure.workbench",
         "gel.marker_redetect", "gel.session", "figure.figure",
         "vc.doc_edit", "vc.sync", "plotting", "cli.densitometry",
-        "figure.workbench_io", "workflow.start", "workflow.stages",
-        "cli.workflow", "cli.canvas", "cli.gel_photo",
+        "figure.workbench_io",
+        "workflow.document", "workflow.config", "workflow.detect", "workflow.canvases",
+        "workflow.workbench", "workflow.transitions", "workflow.export", "workflow.pipeline",
+        "cli.stages", "cli.canvas", "cli.gel_photo",
     ]
     rules = {"gel.area": set(later), "gel.detect": set(later)}
     for i, mod in enumerate(later):
@@ -100,6 +103,11 @@ def test_import_direction():
                 if top == "epcraft" or top in local:
                     bad.append(f"{mod}:{node.lineno} uses absolute local import {name}")
     return bad
+
+
+def test_import_direction():
+    bad = _import_direction_errors()
+    assert not bad, "stage import 方向错了：" + "；".join(bad)
 
 
 def run():
@@ -212,12 +220,12 @@ def run():
     assert abs(mw / (30.0 * 10.0) ** 0.5 - 1) < 1e-9, mw           # 30↔10 之间同理
     ok += 1
 
-    # 18) 强制预设闸门：probe 没给 --gel-size 必须在**跑检测之前**就失败。
+    # 18) 强制预设闸门：crop probe 没给 --gel-size 必须在**跑检测之前**就失败。
     #     用一张不存在的图：真跑到 detect_gel 会报别的错，只有先过闸门才会是 spec 那一行。
     from epcraft.cli.gel_photo import main as gp_main
     err = io.StringIO()
     with contextlib.redirect_stderr(err):
-        rc = gp_main(["probe", "/nonexistent/t1-gate-no-preset.png"])
+        rc = gp_main(["crop", "probe", "/nonexistent/t1-gate-no-preset.png"])
     msg = err.getvalue()
     assert rc != 0 and "gel preset required (--gel-size FILE)" in msg, (rc, msg)
     ok += 1
@@ -225,8 +233,7 @@ def run():
     # 19) --gel-cm 不再是 --gel-size 的替代：只给 --gel-cm 同样被闸门挡下
     err = io.StringIO()
     with contextlib.redirect_stderr(err):
-        rc = gp_main(["render", "/nonexistent/t1-gate-gel-cm.png", "--out", "/tmp/t1-gate.png",
-                      "--gel-cm", "8x7"])
+        rc = gp_main(["crop", "probe", "/nonexistent/t1-gate-gel-cm.png", "--gel-cm", "8x7"])
     msg = err.getvalue()
     assert rc != 0 and "gel preset required (--gel-size FILE)" in msg, (rc, msg)
     ok += 1
@@ -392,8 +399,7 @@ def run():
         ok += 1
 
     # 25) import 方向：stage 只许依赖前面的 stage（用 ast，不听注释/文档里的模块名）
-    bad = test_import_direction()
-    assert not bad, "stage import 方向错了：" + "；".join(bad)
+    test_import_direction()
     ok += 1
 
     # 30) stage 4 段边界：15 条、pitch 1.0 cm、胶 15 cm 的合成中心（1..15）。
@@ -651,7 +657,9 @@ def run():
         fv.on["ui.dialog.cancel"] = lambda p: dialogs.pop(0) and None
         assert c.open("/x/fig.vectorcraft") == {"warnings": [], "index": 0}
         assert [r["method"] for r in fv.log].count("ui.dialog.cancel") == 2
-        assert fv.log[0]["params"]["params"]["path"] == "/x/fig.vectorcraft"
+        opened = [r for r in fv.log if r["method"] == "engine.execute"
+                  and r["params"].get("command") == "file.open"]
+        assert opened and opened[0]["params"]["params"]["path"] == "/x/fig.vectorcraft", fv.log
         fv.on["ui.inspect"] = lambda p: {"ui": {"dialog": {"kind": "stuck"}}}
         fv.on["ui.dialog.cancel"] = lambda p: None
         try:
@@ -1228,9 +1236,10 @@ def run():
         seg = vc_file.lay_children(vc_file.layer_by_name(d5, "gel"))
         seg = [n for n in seg if n["name"] == "gel seg 1"][0]
         gx = seg["kind"]["children"][0]["kind"]["path"]["subpaths"][0]["anchors"][0]["p"][0]
+        gx_cm = _fig_seg_origin(seg)[1]                     # 段左边缘对应的源胶面 cm（spec §7 真实边界）
         for i in (1, 2, 13):
             ln = m5["lanes"][i - 1]
-            want_x = gx + (ln["left_cm"] + ln["right_cm"]) / 2 * vc_file.PT_PER_CM
+            want_x = gx + ((ln["left_cm"] + ln["right_cm"]) / 2 - gx_cm) * vc_file.PT_PER_CM
             assert abs(labs["label lane %d" % i]["x"] - want_x) < 0.01, (i, labs["label lane %d" % i]["x"], want_x)
         mys = sorted(v["y"] for k, v in labs.items() if k.startswith("label band "))
         assert len(mys) == 5 and all(b - a >= figure.CAP * figure.MARKER_SIZE + 1.0 - 1e-6 for a, b in zip(mys, mys[1:])), mys
@@ -1362,24 +1371,31 @@ def run():
     assert ops7 == [], ops7[:6]
     c2 = vc_file.text_info(labs7["label lane 3"])["x"]
     seg1 = [n for n in vc_file.lay_children(L7["gel"]) if n["name"] == "gel seg 1"][0]
-    fx = seg1["kind"]["children"][0]["kind"]["path"]["subpaths"][0]["anchors"][0]["p"][0]
-    assert abs(c2 - (fx + workbench.centres(m7)[2] * PTc)) < 0.01, "改过的泳道 3 标签没重新居中"
+    fx, fx_cm = _fig_seg_origin(seg1)
+    assert abs(c2 - (fx + (workbench.centres(m7)[2] - fx_cm) * PTc)) < 0.01, "改过的泳道 3 标签没重新居中"
     ok += 1
 
-    # 74) 去掉的输出与参数（V6）：--keep-lanes / --svg / --no-editor / --debug / --record 与 export 子命令
+    # 74) 去掉的输出与参数（V6）：--keep-lanes / --svg / --no-editor / --debug / --record 与旧 export
     #     都报「已经去掉了：用什么代替」并非 0 退出（不静默忽略）；孔距核对只在偏差 > 10% 时警告。
+    #     旧 render 上已经去掉的参数改挂在新入口 pipeline 上（spec §9 要求仍拒绝）。
     from epcraft.cli.gel_photo import main as gp_main
     from epcraft.gel import session as gel_session
     for extra in (["--keep-lanes", "1-3"], ["--svg"], ["--no-editor"], ["--debug", "d.png"], ["--record", "r.json"]):
         buf = io.StringIO()
         with contextlib.redirect_stderr(buf):
-            rc = gp_main(["render", "/nonexistent/x.jpg", "--out", "/tmp/x.vectorcraft",
+            rc = gp_main(["pipeline", "/nonexistent/x.jpg", "--out", "/tmp/x.vectorcraft",
                           "--gel-size", "/nonexistent/g.json"] + extra)
         assert rc == 2 and "已经去掉了" in buf.getvalue() and extra[0] in buf.getvalue(), (extra, buf.getvalue())
+    # 旧扁平 export 已删除；新顶层 export 只认 --canvas / --format，老旗标在 argparse 就是用法错误
     buf = io.StringIO()
     with contextlib.redirect_stderr(buf):
-        rc = gp_main(["export", "fig.scene.json", "--png", "x.png"])
-    assert rc == 2 and "sync" in buf.getvalue(), buf.getvalue()
+        try:
+            gp_main(["export", "fig.scene.json", "--png", "x.png"])
+        except SystemExit as e:
+            rc = e.code
+        else:
+            raise AssertionError("旧 export 参数却被接受了")
+    assert rc == 2 and "--png" in buf.getvalue(), (rc, buf.getvalue())
     for pitch, warn in ((0.515, False), (0.40, True)):
         buf = io.StringIO()
         with contextlib.redirect_stdout(buf):
@@ -1521,7 +1537,8 @@ def run():
         w_c = figure.measure("A", figure.LANE_SIZE)[0]
         bc = text_layout.box_offsets(w_c, figure.LANE_SIZE, 90.0, "Center")
         ln_c = m_c["lanes"][1]
-        cx_c = (ln_c["left_cm"] + ln_c["right_cm"]) / 2.0 * vc_file.PT_PER_CM
+        seg_c_cm = _fig_seg_origin(seg_c)[1]
+        cx_c = ((ln_c["left_cm"] + ln_c["right_cm"]) / 2.0 - seg_c_cm) * vc_file.PT_PER_CM
         assert abs(lab_c["label lane 2"]["y"] + bc[3] - (gy_c - figure.LANE_GAP_PT)) < 0.01, "竖排泳道名的框底不在胶顶上方 4 pt"
         assert abs(lab_c["label lane 2"]["x"] + (bc[0] + bc[2]) / 2.0 - (gx_c + cx_c)) < 0.01, "竖排泳道名没在泳道中心"
         fig_c = d_c["artboards"][0]["rect"]
@@ -1546,7 +1563,7 @@ def run():
         ops_u, meta_u = figure.plan_sync(d_u, m_u, rep_u)
         touched = [op for op in ops_u if op.get("id") == n2["id"]]
         assert touched and all(op["op"] == "move" for op in touched), touched
-        assert abs(meta_u["lane_angles"][1] - 90.0) < 1e-9 and abs(meta_u["lane_angles"][0]) < 1e-9, meta_u["lane_angles"]
+        assert abs(meta_u["lane_angles"][1] - 90.0) < 1e-9 and meta_u["lane_angles"][0] is None, meta_u["lane_angles"]
         figure.apply_ops_json(top_u, ops_u)
         assert vc_file.text_info(n2)["angle"] == 90.0, "sync 把用户转的角度改回去了"
         seg_u = [n for n in vc_file.lay_children(vc_file.layer_by_name(d_u, "gel")) if n["name"] == "gel seg 1"][0]
@@ -1756,7 +1773,7 @@ def run():
     #      render 写出的文档第一次 sync 仍是 0 个操作，peak_auto 原样留着。
     from epcraft.gel import session as gel_session
     raw5 = {}
-    profiles.analyze(m5, png5, names5, overrides={}, raw=raw5)    # 与 cmd_render 同一句（无 override）
+    profiles.analyze(m5, png5, names5, overrides={}, raw=raw5)    # 与 pipeline 首跑同一句（无 override）
     pa5 = gel_session.peak_auto(raw5, m5["marker_lane"])
     want_pa = {str(ln["lane"]): [b["y_cm"] for b in ln["bands"]]
                for ln in rep5["lanes"] if not ln["marker"] and ln["bands"]}
@@ -1765,7 +1782,7 @@ def run():
     assert gel_session.peak_auto({1: [0.5], 2: [1.234567, 0.23454], 3: []}, 1) == \
         {"2": [0.2345, 1.2346]}, "cm 要四位小数、marker/空道不列"
     m5r = copy.deepcopy(m5)
-    m5r["meta"].update(gel_session.meta_state(m5r, raw5))         # 与 cmd_render 同一句
+    m5r["meta"].update(gel_session.meta_state(m5r, raw5))         # 与 pipeline 首跑同一句
     assert m5r["meta"]["peak_auto"] == pa5
     assert {k: v for k, v in m5r["meta"].items() if k not in ("bands", "peak_auto")} == m5["meta"], "其它键被动了"
     top_r, _b = vc_file.loads(vc_file.dumps(figure.build_document(m5r, rep5, png5, "t")))
@@ -1776,7 +1793,7 @@ def run():
     back_r, _n = workbench.from_document(d_r)                     # sync 的口径：模型从文档读回
     raw_r = {}
     rep_r = profiles.analyze(back_r, png5, [None] * 15, raw=raw_r)
-    back_r["meta"].update(gel_session.meta_state(back_r, raw_r))   # 与 cmd_sync 同一句
+    back_r["meta"].update(gel_session.meta_state(back_r, raw_r))   # 与后续阶段同一句
     ops_r, meta_r2 = figure.plan_sync(d_r, back_r, rep_r)
     assert ops_r == [], ops_r[:5]
     assert meta_r2["peak_auto"] == pa5 and meta_r2["bands"] == meta_r["bands"], meta_r2
@@ -2179,22 +2196,24 @@ def run():
         assert json.dumps(workbench.from_document(d)[0]["meta"], sort_keys=True) != meta_before
 
     from epcraft.cli import gel_photo as _gp_arg
+    from epcraft.cli import stages as _stage_cli
     seen = {}
-    orig_sync = _gp_arg.cmd_sync
-    _gp_arg.cmd_sync = lambda a: (seen.update(reset_peaks=a.reset_peaks) or 0)
+    orig_sample = _stage_cli.cmd_sample_band_detect
+    _stage_cli.cmd_sample_band_detect = lambda a: (seen.update(reset_peaks=a.reset_peaks) or 0)
     try:
-        assert _gp_arg.main(["sync", "fig.vectorcraft", "--reset-peaks", "3", "12"]) == 0
+        assert _gp_arg.main(["workbench", "sample-band-detect", "fig.vectorcraft",
+                             "--reset-peaks", "3", "12"]) == 0
         assert seen["reset_peaks"] == [3, 12], seen
-        assert _gp_arg.main(["sync", "fig.vectorcraft", "--reset-peaks"]) == 0
+        assert _gp_arg.main(["workbench", "sample-band-detect", "fig.vectorcraft", "--reset-peaks"]) == 0
         assert seen["reset_peaks"] == [], seen
-        assert _gp_arg.main(["sync", "fig.vectorcraft"]) == 0
+        assert _gp_arg.main(["workbench", "sample-band-detect", "fig.vectorcraft"]) == 0
         assert seen["reset_peaks"] is None, seen
     finally:
-        _gp_arg.cmd_sync = orig_sync
+        _stage_cli.cmd_sample_band_detect = orig_sample
     help_buf = io.StringIO()
     with contextlib.redirect_stdout(help_buf):
         try:
-            _gp_arg.main(["sync", "--help"])
+            _gp_arg.main(["workbench", "sample-band-detect", "--help"])
         except SystemExit as e:
             assert e.code == 0, e.code
     assert "--reset-peaks" in help_buf.getvalue(), help_buf.getvalue()
@@ -2482,7 +2501,7 @@ def _peak_tick(top, lane, k):
 
 
 def _peak_sync(top, png, reset=None, apply=True):
-    """selftest：按 cmd_sync 的顺序跑一次（读模型 → --reset-peaks 清道 → 读刻度差分 override →
+    """selftest：按旧 sync 的顺序（现为 workbench sample-band-detect + plan_sync）跑一次（读模型 → --reset-peaks 清道 → 读刻度差分 override →
     analyze → 记 peak_auto → plan_sync → 落 op）。reset 同 --reset-peaks：None = 没给、[] = 全部道、
     [道号…] = 指定道；apply=False = --dry-run（算出 ops 但不改文档）。
     返回 (模型, 报告, ops, ep-meta, 样品带摘要行, 警告行)。"""
@@ -2504,7 +2523,7 @@ def _peak_sync(top, png, reset=None, apply=True):
     m["meta"].update(gel_session.meta_state(m, raw))
     ops, meta = figure.plan_sync(d, m, rep, layout=m["meta"].get("profiles_layout") or figure.PROFILE_LAYOUT)
     summary = gel_photo._peak_summary(old, m, reset_lanes, reset_all)
-    names = meta["lane_names"]                                   # 与 cmd_sync 一样：报告用文档里的泳道名
+    names = meta["lane_names"]                                   # 与 sample-band-detect 一样：报告用文档里的泳道名
     rep = dict(rep, lanes=[dict(ln, label=names[ln["lane"] - 1]) for ln in rep["lanes"]])
     if apply:
         figure.apply_ops_json(top, ops)
@@ -2693,6 +2712,18 @@ def _synth_wb_doc(model):
     layers = workbench.make_layers(doc)
     workbench.add_workbench(doc, layers, model, key, w, h, x0=340.0)
     return doc, png
+
+
+def _fig_seg_origin(seg):
+    """Figure 段 → (段左边缘 pt, 它在源胶面上对应的 cm)。
+
+    自 canvas-pipeline spec §7 起，段的边界是该段第一条泳道自己的 `left_cm`（不再是 0 / 相邻中心
+    中点），所以「段左边缘 = 胶面 x=0」不再成立。这里从段内图对象的 xf 反推源起点：
+    image.xf[4] = 段左边缘 − src_x0 × PT。"""
+    path = next(c for c in seg["kind"]["children"] if c["kind"].get("clipping"))
+    gx = path["kind"]["path"]["subpaths"][0]["anchors"][0]["p"][0]
+    img = next(c for c in seg["kind"]["children"] if c["kind"].get("type") == "image")
+    return gx, (gx - img["kind"]["xf"][4]) / vc_file.PT_PER_CM
 
 
 def _wb_origin(document):

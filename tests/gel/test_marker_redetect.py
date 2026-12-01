@@ -164,6 +164,18 @@ def gated(marker, lane=1):
                  info.get("ratio"), info.get("nth"), info.get("next"))
 
 
+def _marker_cfg(path, labels=LABELS):
+    """在夹具旁边写一份 markers 配置，并返回新阶段读的 ep-meta.marker_config。
+
+    新命令树里 marker-band-detect 先读 marker_config（spec §6），不再从旧 sync 的记忆里拿标签；
+    配置里只放 text，MW 由 wb.marker_mws 从文字里解析。
+    """
+    mk = path + ".markers.json"
+    with open(mk, "w", encoding="utf-8") as f:
+        json.dump({"labels": [{"text": t} for t, _m in labels]}, f, ensure_ascii=False)
+    return {"path": mk, "preset": None}
+
+
 def build_doc(path, marker=MARK_PASS, band_ys=None, confidence=None, marker_lane=1,
               lane_names=("M", "1", "2"), labels=LABELS, layout="stack", ladder_lane=None,
               sample=SAMPLE, sample2=SAMPLE2):
@@ -182,6 +194,7 @@ def build_doc(path, marker=MARK_PASS, band_ys=None, confidence=None, marker_lane
             "dpi": DPI, "gel_preset": "selftest-marker-redetect", "profiles_layout": layout,
             "lane_names": list(lane_names), "lane_angles": [0.0] * len(LANES),
             "marker_lane": marker_lane,
+            "marker_config": _marker_cfg(path, labels),
             "marker_labels": [{"text": t, "mws": [m]} for t, m in labels],
             "prev_centres_cm": CENTRES,
             "marker_confidence": confidence if confidence is not None else gated(marker, ladder)}
@@ -199,16 +212,18 @@ def build_doc(path, marker=MARK_PASS, band_ys=None, confidence=None, marker_lane
     return path
 
 
-def build_crop_doc(path, workdir, stale=STALE_SHIFT_CM):
+def build_crop_doc(path, workdir, stale=STALE_SHIFT_CM, marker=MARK_PASS, sample=SAMPLE, sample2=SAMPLE2):
     """写一份**带真 Crop 画板**的文档：照片就是那张合成胶面图（整张 = 胶面），ep-meta 记着上次的
     crop.frame_px（= 整张照片），文档里的框也摆在那儿。Crop 那条验收要的就是这种真夹具：
     sync 会读回 Crop 框、和 ep-meta 的 frame_px 比、必要时按框重裁 —— 照片路径必须是活的。
+    marker / sample / sample2 原样传给 gel_png：梯子在泳道 1，sample2 = 第 2 道的带，
+    sample = 第 3 道的带；给 [] = 空白道。
 
     → (path, photo, 旧 bands 的 y)
     """
     from epcraft.gel import crop
     photo = os.path.join(workdir, "photo.png")
-    png = gel_png(MARK_PASS, sample=SAMPLE, sample2=SAMPLE2, marker_lane=1, pad_cm=PAD_CM)
+    png = gel_png(marker, sample=sample, sample2=sample2, marker_lane=1, pad_cm=PAD_CM)
     with open(photo, "wb") as f:                 # 照片 = 胶面 + 四周 0.3 cm 空白（框才挪得动）
         f.write(png)
     pw, ph = vc_file.png_size(png)
@@ -222,11 +237,18 @@ def build_crop_doc(path, workdir, stale=STALE_SHIFT_CM):
     jpeg, psize, _k = crop.preview(photo)
     frame_px = [[off_px, off_px], [off_px + w0, off_px], [off_px + w0, off_px + h0], [off_px, off_px + h0]]
     lo = figure.crop_layout(frame_px, (w0, h0), psize, W_CM)
-    rows, _info = detected(MARK_PASS, 1)
+    rows, _info = detected(marker, 1)
     band_ys = [round(r["y_cm"] + stale, 4) for r in rows][:len(LABELS)]
     meta = {"skill": "ep-craft", "skill_version": "0.1.0", "photo": photo, "dpi": DPI,
             "gel_preset": "selftest-marker-redetect", "profiles_layout": "stack",
             "lane_names": ["M", "1", "2"], "lane_angles": [0.0] * len(LANES), "marker_lane": 1,
+            "marker_config": _marker_cfg(path, LABELS),
+            "gel": {"width_cm": W_CM, "height_cm": H_CM, "lane_count": len(LANES),
+                    "lane_pitch_cm": round(W_CM / len(LANES), 4)},
+            "preset": {"width_cm": W_CM, "height_cm": H_CM, "lane_count": len(LANES),
+                       "lane_pitch_cm": round(W_CM / len(LANES), 4),
+                       "trim_top_cm": 0.0, "trim_bottom_cm": 0.0, "anchor": "bottom"},
+            "trim_lanes": [],
             "marker_labels": [{"text": t, "mws": [m]} for t, m in LABELS],
             "prev_centres_cm": CENTRES, "marker_confidence": gated(MARK_PASS, 1),
             "crop": {"photo_size": [pw, ph], "photo_sha1": crop.photo_sha1(photo),
@@ -404,6 +426,10 @@ class _FakeVC:
 
     def _c_document_activate(self, p):
         return None
+
+    def _c_file_close(self, p):
+        """document.commit 关文档再替换；返回没有待确认的弹窗。"""
+        return {"pending": False}
 
     def _c_select_set(self, p):
         return None
@@ -587,22 +613,57 @@ class _FakeVC2(_FakeVC):
 # ---------------------------------------------------------------- 跑一遍 CLI
 
 def _run(argv, fake):
-    """把 vc_control.connect 换成本地假控制口，跑 gel_photo.main → (rc, stdout, stderr)。"""
-    real = vc_control.connect
+    """把控制口换成假 app，跑 gel_photo.main → (rc, stdout, stderr)。
+
+    新命令树走 `wdoc.connect_existing`：它先看 `vc_control.listening`，再 `vc_control.Client(port)`，
+    所以三个入口都要换（旧套件只换了 connect）。
+    """
+    real = (vc_control.connect, vc_control.listening, vc_control.Client)
     vc_control.connect = lambda port=None, path=None, launch=True, **kw: (fake, False)
+    vc_control.listening = lambda port=None, host=None: True
+    vc_control.Client = lambda *a, **kw: fake
     out, err = io.StringIO(), io.StringIO()
     try:
         with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
-            rc = gel_photo.main(list(argv), canvas=True)
+            rc = gel_photo.main(list(argv))
     except SystemExit as e:                       # argparse 用法错误
         return e.code, out.getvalue(), err.getvalue()
     finally:
-        vc_control.connect = real
+        vc_control.connect, vc_control.listening, vc_control.Client = real
     return rc, out.getvalue(), err.getvalue()
 
 
-def _sync(path, fake, *flags):
-    return _run(["workbench", "sync", path, "--port", "1"] + list(flags), fake)
+def _marker(path, fake, *flags):
+    """独立 marker 阶段（取代旧的 `workbench sync --reset-marker`）。"""
+    return _run(["workbench", "marker-band-detect", path, "--port", "1"] + list(flags), fake)
+
+
+def _crop_to_wb(path, fake, *flags):
+    return _run(["canvas", "crop-to-workbench", path, "--port", "1"] + list(flags), fake)
+
+
+def _to_figure(path, fake, *flags):
+    return _run(["canvas", "workbench-to-figure", path, "--port", "1"] + list(flags), fake)
+
+
+def _to_profile(path, fake, *flags):
+    return _run(["canvas", "workbench-to-profile", path, "--port", "1"] + list(flags), fake)
+
+
+def _export_figure(path, fake, *flags):
+    return _run(["export", path, "--canvas", "figure", "--port", "1"] + list(flags), fake)
+
+
+def _lane_position(path, fake, *flags):
+    return _run(["workbench", "lane-position", path, "--port", "1"] + list(flags), fake)
+
+
+def _lane_label(path, fake, *flags):
+    return _run(["workbench", "lane-label", path, "--port", "1"] + list(flags), fake)
+
+
+def _sample(path, fake, *flags):
+    return _run(["workbench", "sample-band-detect", path, "--port", "1"] + list(flags), fake)
 
 
 def _readback(path):
@@ -642,9 +703,11 @@ _FAILS = []
 
 
 def _check(cond, msg):
+    """失败就抛 —— pytest 与 run() 都必须变红；只往 _FAILS 里塞会让 pytest 假绿。"""
     if not cond:
         _FAILS.append(msg)
-    return bool(cond)
+        raise AssertionError(msg)
+    return True
 
 
 def _frag(text, *pieces):
@@ -661,443 +724,361 @@ def _num_near(text, value, tol=0.006):
 
 # ---------------------------------------------------------------- 用例
 
-def test_parser_flags(work):
-    """--reset-marker / --lane 注册在所有 sync 组上；--lane 单给是用法错误（标准 1、5）。"""
-    d = os.path.join(work, "doc.vectorcraft")
+def _layer_json(path, name):
+    doc = vc_file.read(path)[0]["document"]
+    lay = vc_file.layer_by_name(doc, name)
+    return json.dumps(vc_file.lay_children(lay) if lay else [], sort_keys=True, ensure_ascii=False)
+
+
+def _edit_meta(path, fn):
+    from epcraft.workflow import document as wdoc
+    b = wdoc.load_builder(path)
+    doc = b["top"]["document"]
+    meta = wdoc.load_meta(doc)
+    fn(meta)
+    wdoc.set_meta(b, meta)
+    wdoc.write_document(b, path)
+
+
+def _shift_lane(path, index, dx_cm):
+    """把 lanes 图层的第 index 条线（0 起）整体平移 dx cm —— 模拟用户在 Workbench 上的手工调整。"""
+    from epcraft.workflow import document as wdoc
+    b = wdoc.load_builder(path)
+    ln = vc_file.lay_children(vc_file.layer_by_name(b["top"]["document"], "lanes"))[index]
+    for a in ln["kind"]["path"]["subpaths"][0]["anchors"]:
+        a["p"][0] += dx_cm * vc_file.PT_PER_CM
+    wdoc.write_document(b, path)
+
+
+def test_parser_and_removed_flat_cli(work):
+    """新命令树：marker 阶段收 --lane、sample 阶段收 --reset-peaks；旧 sync/edit 已退 2。"""
+    ap = gel_photo.build_parser(canvas=True)
+    ns = ap.parse_args(["workbench", "marker-band-detect", "x.vectorcraft", "--lane", "2"])
+    _check(ns.lane == 2 and ns.func is not None, "marker-band-detect 没解析 --lane/func")
+    ns = ap.parse_args(["workbench", "sample-band-detect", "x.vectorcraft", "--reset-peaks"])
+    _check(ns.reset_peaks == [], "sample-band-detect --reset-peaks（空 = 全部）没解析成 []：%r" % (ns.reset_peaks,))
+    d = os.path.join(work, "flags.vectorcraft")
     build_doc(d)
     fake = _FakeVC(d)
-    for group in ("figure", "crop", "workbench", "profile"):
-        with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
-            ap = gel_photo.build_parser(canvas=True)
-        try:
-            ns = ap.parse_args([group, "sync", d, "--reset-marker", "--lane", "2"])
-        except SystemExit:
-            _check(False, "%s sync 不认 --reset-marker/--lane" % group)
-            continue
-        _check(getattr(ns, "reset_marker", None) is True,
-               "%s sync --reset-marker 没解析成 True（dest=reset_marker?）" % group)
-        _check(ns.lane == 2, "%s sync --lane 2 没解析成 2（%r）" % (group, ns.lane))
-        _check(getattr(ns, "func", None) is not None, "%s sync 没有 func" % group)
-        # 不带 --reset-marker 的 --lane 是用法错误；不带 --lane 时默认 None
-        rc, out, err = _run([group, "sync", d, "--lane", "2", "--dry-run"], fake)
-        _check(rc not in (0,), "%s sync --lane 没有 --reset-marker 竟然没报用法错误（rc=%r）" % (group, rc))
-        _check(bool((out + err).strip()),
-               "%s sync --lane 没有 --reset-marker 时一句解释都没有" % group)
-        with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
-            ap = gel_photo.build_parser(canvas=True)
-            ns = ap.parse_args([group, "sync", d])
-        _check(not getattr(ns, "reset_marker", False) and getattr(ns, "lane", None) is None,
-               "%s sync 的默认值不对（reset_marker=%r lane=%r）"
-               % (group, getattr(ns, "reset_marker", None), getattr(ns, "lane", None)))
+    for argv in (["workbench", "sync", d], ["workbench", "edit", d]):
+        rc, out, err = _run(argv, fake)
+        _check(rc == 2, "旧命令 %r 没有退 2（rc=%r）" % (argv[1], rc))
+        _check(bool((out + err).strip()), "旧命令 %r 被拒却没有任何说明" % (argv[1],))
 
 
-def test_redetect_moves_bands(work):
-    """标准 1/2/3：重检把 band 线搬到当前图上最强的前 N 个极小，打印新旧 y 与闸门诊断，
-    一条撤销步，并且同一个进程里 Figure 标签 / Profiles / fig.png / fig.mw.json 全都更新。"""
+def test_marker_redetect_and_isolation(work):
+    """marker 阶段只动 marker bands：band 线搬到当前极小、打印诊断、一条撤销步；
+    泳道 / sample bands 对象一个都不动；同结果重跑 0 改动、不写盘。"""
     d = os.path.join(work, "stale.vectorcraft")
-    # 旧线整体偏低 3 mm（吸不上）；ep-meta 里那份 marker_confidence 也是旧的（上一次低置信的残留）——
-    # 重检必须把它换成这一次的诊断，而不是原样留着。
     build_doc(d, confidence=_conf(False, 5, 3, "上一次的闸门原因", 1.02, 12.0, 11.8))
-    png_out, mw_out = d[:-len(".vectorcraft")] + ".png", d[:-len(".vectorcraft")] + ".mw.json"
     before = _bands(d)[0]
-    # 夹具自证：这条「挪过 Crop」的旧线，普通 sync（±0.06 cm 吸附）根本吸不动 —— 正是本 bead 要解决的场景。
-    # 若有人把夹具改成线本来就压在极小上，这条会立刻红：那时候「重检有用」也就无从验证了。
-    plain = os.path.join(work, "stale-plain.vectorcraft")
-    shutil.copyfile(d, plain)
-    pfake = _FakeVC(plain)
-    prc, pout, perr = _sync(plain, pfake)
-    _check(prc == 0, "普通 sync 在夹具上就失败了（rc=%r, stderr=%r）" % (prc, perr[:300]))
-    _check([round(y, 2) for _mw, y in _bands(plain)[0]] == [round(y, 2) for _mw, y in before],
-           "夹具自证失败：普通 sync 已经把线挪到了极小上，重检用例失去意义")
-    _check("没有局部极小" in pout,
-           "夹具自证失败：普通 sync 没说这些线吸不上：%r" % pout[:500])
+    before_meta = _readback(d)[1]
     rows, info = detected(MARK_PASS)
     want = [(mw, round(r["y_cm"], 2)) for (mw, _y), r in zip(before, rows)]
-    # 夹具自证（名字按标签序列、不是按显著度排名）：前 3 名的显著度不是自上而下单调的 ——
-    # 最强的在中段（1.60 cm），第 2 强的在最上面。若有人按显著度排名去挂 MW，validate 会当场炸。
-    proms = [round(r["prominence"], 2) for r in rows]
-    _check(proms != sorted(proms, reverse=True),
-           "夹具自证失败：前三名的显著度正好自上而下递减，考不出「名字按标签序列」这件事：%r" % (proms,))
-
-    before_model, before_meta = _readback(d)         # 重检之前的样子（样品带峰 / 泳道几何 / 名字）
+    lanes_before, ticks_before = _layer_json(d, "lanes"), _layer_json(d, "sample bands")
     fake = _FakeVC(d)
-    mtime_before = {p: os.path.getmtime(p) for p in (d, png_out, mw_out) if os.path.exists(p)}
-    rc, out, err = _sync(d, fake, "--reset-marker")
-    _check(rc == 0, "重检返回 %r（stderr=%r）" % (rc, err[:400]))
-    doc = vc_file.read(d)[0]["document"]
-
-    # ---- 打印：泳道来源、每带新旧 y、闸门诊断
-    _check("marker 重检" in out, "没有 marker 重检这一行：%r" % out[:400])
+    rc, out, err = _marker(d, fake)
+    _check(rc == 0, "marker 阶段返回 %r（stderr=%r）" % (rc, err[:400]))
     head = [ln for ln in out.splitlines() if "marker 重检" in ln]
     _check(len(head) == 1 and "泳道 1" in head[0] and "ep-meta.marker_lane" in head[0],
-           "没写清用的是哪条泳道、是从 ep-meta.marker_lane 取的：%r" % (head or out[:400],))
+           "没有写清用的是 ep-meta.marker_lane / 泳道 1：%r" % (out[:500],))
     for (mw, old_y), (_m, new_y) in zip(before, want):
         _check(_num_near(out, old_y) and _num_near(out, new_y),
-               "band %g 的新旧 y 对照没打出来（旧 %.2f → 新 %.2f）：%r" % (mw, old_y, new_y, out[:800]))
-    _check((_frag(out, "picked") or ("%d/%d" % (3, 3)) in out),
-           "闸门诊断没写 picked/need：%r" % out[:800])
-    _check(("断崖" in out) and _num_near(out, info["ratio"]),
-           "闸门诊断没写断崖比值 %.2f：%r" % (info["ratio"], out[:800]))
-    _check(_num_near(out, info["nth"]), "闸门诊断没写第 N 名显著度 %.2f：%r" % (info["nth"], out[:800]))
-    _check(gel_session.LOW_CONFIDENCE_NOTE not in out,
-           "过了闸门却打了低置信：%r" % out[:800])
-
-    # ---- 文档：band 线的名字与 y 都按 markers.json 的顺序重建
+               "band %g 的新旧 y 没打印（%.2f → %.2f）：%r" % (mw, old_y, new_y, out[:800]))
+    _check("picked" in out and _num_near(out, info["ratio"]) and _num_near(out, info["nth"]),
+           "闸门诊断（picked/断崖/nth）不全：%r" % out[:800])
+    _check(gel_session.LOW_CONFIDENCE_NOTE not in out, "过了闸门却打低置信：%r" % out[:500])
     got, model = _bands(d)
     _check([(int(mw), round(y, 2)) for mw, y in got] == [(int(m), y) for m, y in want],
-           "band 线没重建到当前图的极小上：%r（要 %r）" % (got, want))
-    _check(all(got[i][0] > got[i + 1][0] for i in range(len(got) - 1)),
-           "名字没按标签序列自上而下挂（MW 应当随 y 递减，而不是按显著度排名）：%r" % (got,))
-    lines = _band_lines(doc)
-    _check(sorted(nm for nm, _y, _a, _b in lines) == ["band 100", "band 150", "band 250"],
-           "band 线名字不是 markers.json 的标签顺序：%r" % (lines,))
+           "band 线没落到当前极小：%r（要 %r）" % (got, want))
+    _check(all(got[i][0] > got[i + 1][0] for i in range(len(got) - 1)), "MW 没按标签序列挂：%r" % (got,))
     ml = model["meta"]["marker_lane"]
     left, right = model["lanes"][ml - 1]["left_cm"], model["lanes"][ml - 1]["right_cm"]
-    for _nm, _y, x0, x1 in lines:
+    for _nm, _y, x0, x1 in _band_lines(vc_file.read(d)[0]["document"]):
         _check(abs(x0 - (left - workbench.GRAB_CM)) < 0.02 and abs(x1 - (right + workbench.GRAB_CM)) < 0.02,
-               "band 线没铺在当前 marker 泳道 %d 上（%.2f–%.2f）：%r" % (ml, left, right, lines))
-
-    # ---- ep-meta.marker_confidence：同形 schema，数值来自这次重检
-    meta = _readback(d)[1]
-    conf = meta.get("marker_confidence") or {}
-    _check(set(conf) >= {"ok", "picked", "need", "gate", "ratio", "nth", "next", "notes"},
-           "ep-meta.marker_confidence 不是既有 schema：%r" % (conf,))
-    _check(conf.get("ok") is True, "过了闸门却写成低置信：%r" % (conf,))
-    _check(conf.get("need") == 3 and conf.get("picked") == 3,
-           "picked/need 不对：%r" % (conf,))
-    _check(conf.get("ratio") == info["ratio"] and conf.get("nth") == info["nth"],
-           "ratio/nth 与重检的对不上：%r vs %r" % (conf, info))
-    _check(meta.get("bands") == [[float(m), round(y, 4)] for m, y in got],
-           "ep-meta.bands 没跟着 band 线更新：%r vs %r" % (meta.get("bands"), got))
-
-    # ---- 一条撤销步；撤了之后不会半新半旧
-    _check(fake.group_labels() == ["epcraft sync"],
-           "改动不在唯一一个撤销步「epcraft sync」里：%r" % (fake.group_labels(),))
-
-    # ---- 自动 sync：Figure 标签 / Profiles / PNG / mw.json 一起更新
-    _check(os.path.exists(png_out) and os.path.getmtime(png_out) > mtime_before.get(png_out, 0),
-           "fig.png 没重新导出")
-    _check(os.path.exists(mw_out) and os.path.getmtime(mw_out) > mtime_before.get(mw_out, 0),
-           "fig.mw.json 没重新写")
-    mw = json.load(open(mw_out, encoding="utf-8")) if os.path.exists(mw_out) else {}
-    _check(mw.get("version") == 2, "fig.mw.json 不是 v2：%r" % (mw.get("version")))
-    marker_lane = [ln for ln in mw.get("lanes") or [] if ln.get("marker")]
-    _check(marker_lane and [round(b["y_cm"], 2) for b in marker_lane[0]["bands"]] == [y for _m, y in want],
-           "fig.mw.json 里 marker 道的带还是旧位置：%r" % (marker_lane and marker_lane[0]["bands"]))
-    _check(not (mw.get("calibration") or {}).get("low_confidence"),
-           "过了闸门却写了低置信：%r" % (mw.get("calibration"),))
-    labels = _label_texts(doc)
-    _check(("label band 250", "250 kD") in labels, "Figure 的 band 标签没跟上：%r" % (labels,))
-    _check([(e["text"], tuple(e["mws"])) for e in meta["marker_labels"]]
-           == [(t, (mw,)) for t, mw in LABELS],
-           "ep-meta.marker_labels 被重检改掉了（名字应当按标签序列原样保留）：%r" % (meta["marker_labels"],))
-
-    # ---- 重检只管 marker 道：样品带的峰、泳道几何、泳道名字都不许动
-    _check(meta.get("peak_auto") == before_meta.get("peak_auto"),
-           "重检顺带改了样品带的峰（peak_auto）：%r vs %r"
-           % (before_meta.get("peak_auto"), meta.get("peak_auto")))
-    _check([(ln["left_cm"], ln["right_cm"]) for ln in model["lanes"]]
-           == [(ln["left_cm"], ln["right_cm"]) for ln in before_model["lanes"]],
-           "重检把泳道边线挪了：%r" % (model["lanes"],))
-    _check(meta.get("lane_names") == before_meta.get("lane_names"),
-           "重检把泳道名字改了：%r vs %r" % (before_meta.get("lane_names"), meta.get("lane_names")))
-
-
-def test_idempotent(work):
-    """标准 4：检测结果与现有线一致 → 0 个改动（不写盘、不导出、不起撤销步）。"""
-    d = os.path.join(work, "fresh.vectorcraft")
-    rows, _info = detected(MARK_PASS)
-    build_doc(d, band_ys=[r["y_cm"] for r in rows])      # 初始线正好在当前图的极小上
-    before = open(d, "rb").read()
-    fake = _FakeVC(d)
-    rc, out, err = _sync(d, fake, "--reset-marker")
-    _check(rc == 0, "重检返回 %r（stderr=%r）" % (rc, err[:400]))
-    _check("0 个改动" in out, "同结果却没打 0 个改动：%r" % out[:600])
-    _check(fake.opened == [] and "edit.undoGroup.begin" not in fake.cmds(),
-           "同结果还动了文档：%r" % (fake.cmds()[:8],))
-    _check(open(d, "rb").read() == before, "同结果重检把文档写坏了（字节变了）")
-    got, _m = _bands(d)
-    _check([round(y, 2) for _mw, y in got] == [round(r["y_cm"], 2) for r in rows],
-           "同结果重检却改了 y：%r vs %r" % (got, [round(r["y_cm"], 4) for r in rows]))
-    # 再跑一次仍然 0 改动（幂等的幂等）
+               "band 线没铺在 marker 泳道 %d 上：%r" % (ml, _band_lines(vc_file.read(d)[0]["document"])))
+    conf = _readback(d)[1].get("marker_confidence") or {}
+    _check(conf.get("ok") is True and conf.get("picked") == 3 and conf.get("need") == 3,
+           "ep-meta.marker_confidence 不对：%r" % (conf,))
+    _check(fake.group_labels() == ["epcraft marker-band-detect"],
+           "改动不在唯一一个撤销步里：%r" % (fake.group_labels(),))
+    _check(_layer_json(d, "lanes") == lanes_before, "marker 阶段改了 lanes 图层")
+    _check(_layer_json(d, "sample bands") == ticks_before, "marker 阶段改了 sample bands 图层")
+    # spec §6：marker-band-detect 不写 ep-meta.bands（那是 sample-band-detect 的写集）。
+    _check(_readback(d)[1].get("bands") == before_meta.get("bands"),
+           "marker 阶段不该写 ep-meta.bands：%r → %r"
+           % (before_meta.get("bands"), _readback(d)[1].get("bands")))
+    rc_s, out_s, err_s = _sample(d, _FakeVC(d))
+    _check(rc_s == 0, "marker 后的 sample 阶段失败（rc=%r, stderr=%r）" % (rc_s, err_s[:400]))
+    _check(_readback(d)[1].get("bands") == [[float(b["mw"]), round(b["y_cm"], 4)]
+                                            for b in _readback(d)[0]["bands"]],
+           "sample 阶段没写 ep-meta.bands：%r" % (_readback(d)[1].get("bands"),))
+    snap = open(d, "rb").read()
     fake2 = _FakeVC(d)
-    rc2, out2, _e2 = _sync(d, fake2, "--reset-marker")
-    _check(rc2 == 0 and "0 个改动" in out2, "第二次重检不是 0 改动（rc=%r）：%r" % (rc2, out2[:400]))
-    _check("edit.undoGroup.begin" not in fake2.cmds(), "第二次重检还起了撤销步")
+    rc2, out2, _e2 = _marker(d, fake2)
+    _check(rc2 == 0 and "0 个改动" in out2, "同结果重跑不是 0 改动：%r" % out2[:400])
+    _check(fake2.group_labels() == [] and open(d, "rb").read() == snap, "同结果重跑写了文档/起了撤销步")
 
 
-def test_low_confidence(work):
-    """标准 2/5/7：闸门不过照现有语义标低置信、照常执行（不拒绝）；band 线仍然落在最强极小上。"""
+def test_low_confidence_downstream(work):
+    """低置信照常执行；下游 Figure + 报告 + 导出都拿到这次结果，且第二次 0 改动。"""
     d = os.path.join(work, "flat.vectorcraft")
     build_doc(d, marker=MARK_FLAT)
-    png_out, mw_out = d[:-len(".vectorcraft")] + ".png", d[:-len(".vectorcraft")] + ".mw.json"
-    rows, info = detected(MARK_FLAT)
-    _check(info["ok"] is False, "低置信夹具的闸门竟然是过的：%r" % (info,))
+    png_out = d[:-len(".vectorcraft")] + ".png"
+    mw_out = d[:-len(".vectorcraft")] + ".mw.json"
     fake = _FakeVC(d)
-    rc, out, err = _sync(d, fake, "--reset-marker")
-    _check(rc == 0, "低置信分支被拒绝了（rc=%r, stderr=%r）" % (rc, err[:400]))
-    _check(("不过" in out) or ("低置信" in out), "低置信没打出来：%r" % out[:600])
-    _check((_frag(out, "picked") or ("%d/%d" % (3, 3)) in out) and _num_near(out, info["ratio"]),
-           "低置信分支的诊断没写 picked/need 或断崖比值：%r" % out[:800])
-    meta = _readback(d)[1]
-    conf = meta.get("marker_confidence") or {}
-    _check(conf.get("ok") is False, "低置信没写进 ep-meta.marker_confidence：%r" % (conf,))
-    _check(bool(conf.get("gate")), "低置信没记闸门原因：%r" % (conf,))
-    _check(conf.get("need") == 3 and conf.get("picked") == 3, "低置信分支的 picked/need 不对：%r" % (conf,))
+    rc, out, err = _marker(d, fake)
+    _check(rc == 0, "低置信被拒绝（rc=%r, stderr=%r）" % (rc, err[:400]))
+    _check(("不过" in out) or ("低置信" in out), "低置信没打印：%r" % out[:500])
+    conf = _readback(d)[1].get("marker_confidence") or {}
+    _check(conf.get("ok") is False and bool(conf.get("gate")), "低置信没写进 ep-meta：%r" % (conf,))
+    rc2, out2, err2 = _to_figure(d, fake)
+    _check(rc2 == 0, "workbench-to-figure 失败（rc=%r, stderr=%r）" % (rc2, err2[:500]))
+    _check(os.path.exists(mw_out), "没有写 fig.mw.json")
     mw = json.load(open(mw_out, encoding="utf-8")) if os.path.exists(mw_out) else {}
     _check(mw.get("calibration", {}).get("low_confidence") is True,
-           "fig.mw.json 没标 calibration.low_confidence：%r" % (mw.get("calibration"),))
+           "fig.mw.json 没标低置信：%r" % (mw.get("calibration"),))
     _check(any(gel_session.LOW_CONFIDENCE_NOTE in str(n) for n in mw.get("notes") or []),
-           "fig.mw.json 的 notes 里没有低置信那句话：%r" % (mw.get("notes"),))
-    got, _m = _bands(d)
-    _check([round(y, 2) for _mw, y in got] == [round(r["y_cm"], 2) for r in rows],
-           "低置信分支的 band 线没落在最强极小上：%r vs %r" % (got, [round(r['y_cm'], 2) for r in rows]))
-    _check(fake.group_labels() == ["epcraft sync"], "低置信分支不是一条撤销步：%r" % (fake.group_labels(),))
+           "fig.mw.json 的 notes 没带低置信说明：%r" % (mw.get("notes"),))
+    rc3, out3, err3 = _export_figure(d, fake)
+    _check(rc3 == 0, "export figure 失败（rc=%r, stderr=%r）" % (rc3, err3[:500]))
+    _check(os.path.exists(png_out), "export 没写 fig.png")
+    fake2 = _FakeVC(d)
+    rc4, out4, _e4 = _marker(d, fake2)
+    _check(rc4 == 0 and "0 个改动" in out4, "下游跑完后 marker 重跑不是 0 改动：%r" % out4[:400])
 
 
-def test_dry_run(work):
-    """标准 6：--dry-run 只打印（不存盘、不导出、不起撤销步，磁盘上一个字节都不变）。"""
-    d = os.path.join(work, "dry.vectorcraft")
-    build_doc(d, band_ys=[1.10, 1.90, 2.70])
-    png_out, mw_out = d[:-len(".vectorcraft")] + ".png", d[:-len(".vectorcraft")] + ".mw.json"
-    snap = {p: open(p, "rb").read() for p in (d,) if os.path.exists(p)}
-    fake = _FakeVC(d)
-    rc, out, err = _sync(d, fake, "--reset-marker", "--dry-run")
-    _check(rc == 0, "--dry-run 返回 %r（stderr=%r）" % (rc, err[:400]))
-    _check("marker 重检" in out and _frag(out, "picked"), "--dry-run 没打印重检与诊断：%r" % out[:600])
-    ops = None
-    for i, ch in enumerate(out):                 # 取最后一段从行首 [ 开始的 JSON（前面还有 [i] 行）
-        if ch != "[" or (i and out[i - 1] != "\n"):
-            continue
-        try:
-            ops = json.loads(out[i:])
-        except ValueError:
-            continue
-        break
-    if ops is None:
-        # 实现可能把 JSON 打在最后一段；退一步只要求出现 op 关键字
-        _check('"op"' in out, "--dry-run 没打印计划里的 ops：%r" % out[-600:])
-    else:
-        _check(any(o.get("op") in ("delete", "create", "move", "rename", "set_text", "stroke", "reshape")
-                   for o in ops), "--dry-run 的 ops 里没有 band 线的改动：%r" % (ops[:3],))
-    _check(fake.saved == [] and fake.exports == [],
-           "--dry-run 竟然存盘/导出了：save=%r export=%r" % (fake.saved, fake.exports))
-    _check("edit.undoGroup.begin" not in fake.cmds(), "--dry-run 竟然起了撤销步")
-    _check(open(d, "rb").read() == snap[d], "--dry-run 改了文档")
-
-
-def test_lane_option(work):
-    """标准 5：--lane N 换一条泳道重检（band 线铺到那条道、ep-meta.marker_lane 跟着改），
-    并且重检后那条道就是新的 marker 道。"""
+def test_lane_option_and_bad_lane(work):
+    """--lane N 换道；越界的 --lane 拒绝且不碰文档。"""
     d = os.path.join(work, "lane2.vectorcraft")
-    build_doc(d, ladder_lane=2, band_ys=[1.09, 1.95, 2.69])   # 梯子在 2 号道，band 线还在 1 号道
+    build_doc(d, ladder_lane=2, band_ys=[1.09, 1.95, 2.69])
+    rows2, _info2 = detected(MARK_PASS, 2)
     fake = _FakeVC(d)
-    _check(_readback(d)[1].get("marker_lane") == 1, "夹具前提不成立：一开始 marker 道不是 1")
-    rows2, info2 = detected(MARK_PASS, 2)
-    rc, out, err = _sync(d, fake, "--reset-marker", "--lane", "2")
+    rc, out, err = _marker(d, fake, "--lane", "2")
     _check(rc == 0, "--lane 2 返回 %r（stderr=%r）" % (rc, err[:400]))
     head = [ln for ln in out.splitlines() if "marker 重检" in ln]
-    _check(len(head) == 1 and "泳道 2" in head[0] and "--lane" in head[0] and "ep-meta" not in head[0],
+    _check(len(head) == 1 and "泳道 2" in head[0] and "--lane" in head[0],
            "没写清是 --lane 指定的泳道 2：%r" % (head or out[:400],))
     model, meta = _readback(d)
     _check(meta.get("marker_lane") == 2, "ep-meta.marker_lane 没改成 2：%r" % (meta.get("marker_lane"),))
     left, right = model["lanes"][1]["left_cm"], model["lanes"][1]["right_cm"]
-    lines = _band_lines(vc_file.read(d)[0]["document"])
-    _check(len(lines) == 3, "换道之后的 band 线数量不对：%r" % (lines,))
-    for _nm, _y, x0, x1 in lines:
+    for _nm, _y, x0, x1 in _band_lines(vc_file.read(d)[0]["document"]):
         _check(abs(x0 - (left - workbench.GRAB_CM)) < 0.02 and abs(x1 - (right + workbench.GRAB_CM)) < 0.02,
-               "band 线没铺到泳道 2（%.2f–%.2f）：%r" % (left, right, lines))
-    _check(all(model["bands"][i]["mw"] > model["bands"][i + 1]["mw"] for i in range(len(model["bands"]) - 1)),
-           "换道后 band 线的 MW 顺序乱了：%r" % (model["bands"],))
+               "band 线没铺到泳道 2")
     _check([round(b["y_cm"], 2) for b in model["bands"]] == [round(r["y_cm"], 2) for r in rows2],
-           "band 线的 y 不是 2 号道上叫出来的极小：%r vs %r"
-           % ([b["y_cm"] for b in model["bands"]], [r["y_cm"] for r in rows2]))
-    conf = meta.get("marker_confidence") or {}
-    _check(conf.get("need") == 3 and conf.get("picked") == 3, "--lane 2 后 picked/need 不对：%r" % (conf,))
-    # 换过道之后再重检一次（还是 --lane 2）应当已经收敛：0 个改动、不再动文档
+           "band 线的 y 不是 2 号道叫出来的极小")
     fake2 = _FakeVC(d)
-    rc2, out2, _e2 = _sync(d, fake2, "--reset-marker", "--lane", "2")
-    _check(rc2 == 0 and "0 个改动" in out2,
-           "换道之后再重检不是 0 个改动（rc=%r）：%r" % (rc2, out2[:400]))
-    _check("edit.undoGroup.begin" not in fake2.cmds(), "换道之后再重检还起了撤销步")
+    rc2, out2, _e2 = _marker(d, fake2, "--lane", "2")
+    _check(rc2 == 0 and "0 个改动" in out2, "换道后重跑不是 0 改动：%r" % out2[:400])
+
+    bad = os.path.join(work, "bad.vectorcraft")
+    build_doc(bad)
+    snap = open(bad, "rb").read()
+    rc, out, err = _marker(bad, _FakeVC(bad), "--lane", "99")
+    _check(rc != 0 and "99" in (out + err), "--lane 99 没被拒且没写清泳道号：%r" % ((out + err)[-300:],))
+    _check(open(bad, "rb").read() == snap, "--lane 99 被拒却改了文档")
 
 
-def test_fallback_best_ratio(work):
-    """标准 5 后半：所有候选道都不过闸门时取断崖比值最好的一条，且**不拒绝执行**。
-    夹具里三道全不过：泳道 1 断崖 1.55×（三道里最高），泳道 2/3 卡在显著度下限 —— 所以无论实现
-    只在 ep-meta.marker_lane 上试、还是把所有泳道都试一遍，「比值最好」都指向泳道 1。"""
-    d = os.path.join(work, "fallback.vectorcraft")
-    build_doc(d, marker=MARK_NOBODY, sample=FAINT2, sample2=FAINT3,
-              confidence=_conf(False, 3, 3, "低置信夹具"))
-    rows, _info = detected(MARK_NOBODY)
+def test_lane_position_trapezoid_single_move(work):
+    """manual 梯形：胶顶/底 x 分别插值；--move 只动那一条线（两端同移）。"""
+    d = os.path.join(work, "trap.vectorcraft")
+    build_doc(d)
+    pos = os.path.join(work, "positions.json")
+    edges = [[0.10, 0.15], [1.70, 1.75], [3.30, 3.35], [4.90, 5.00]]
+    with open(pos, "w", encoding="utf-8") as f:
+        json.dump({"lanes": edges}, f)
     fake = _FakeVC(d)
-    rc, out, err = _sync(d, fake, "--reset-marker")
-    _check(rc == 0, "候选道不过闸门时被拒绝了（rc=%r, stderr=%r）" % (rc, err[:300]))
-    _check(("按断崖" in out) or ("ratio" in out) or ("低置信" in out),
-           "没说明选了哪条道继续：%r" % out[:600])
-    # 三道里泳道 1 的断崖比值最高（1.55），另外两道卡在显著度下限 —— 选 1 才是「比值最好」
-    png = gel_png(MARK_NOBODY, sample=FAINT2, sample2=FAINT3)
-    l1 = lane_gate(png, 1)[1]
-    l2 = lane_gate(png, 2)[1]
-    l3 = lane_gate(png, 3)[1]
-    _check(l1["ratio"] > max(l2["ratio"], l3["ratio"]),
-           "夹具自证失败：泳道 1 的断崖比值不是三道里最高的（%r / %r / %r）"
-           % (l1["ratio"], l2["ratio"], l3["ratio"]))
-    _check(fake.group_labels() == ["epcraft sync"], "回退执行不是一条撤销步：%r" % (fake.group_labels(),))
+    rc, out, err = _lane_position(d, fake, "--mode", "manual", "--positions", pos)
+    _check(rc == 0, "manual --positions 失败（rc=%r, stderr=%r）" % (rc, err[:400]))
+    model, _meta = _readback(d)
+    got = [(round(a, 4), round(b, 4)) for a, b in workbench.lane_edges(model)]
+    _check(got == [(round(a, 4), round(b, 4)) for a, b in edges], "梯形端点没按 --positions 落：%r" % (got,))
+    _check(model["lanes"][0].get("left_bottom_cm") == 0.15,
+           "梯形泳道没写 left_bottom_cm：%r" % (model["lanes"][0],))
+    before = got
+    rc, out, err = _lane_position(d, fake, "--mode", "manual", "--move", "2=+0.03")
+    _check(rc == 0, "--move 2=+0.03 失败（rc=%r, stderr=%r）" % (rc, err[:400]))
+    model, _meta = _readback(d)
+    after = [(round(a, 4), round(b, 4)) for a, b in workbench.lane_edges(model)]
+    want = list(before)
+    want[1] = (round(want[1][0] + 0.03, 4), round(want[1][1] + 0.03, 4))
+    _check(after == want, "--move 不只改第 2 条（前 %r / 后 %r / 要 %r）" % (before, after, want))
+    fake2 = _FakeVC(d)
+    rc2, out2, _e2 = _lane_position(d, fake2, "--mode", "manual",
+                                    "--line", "2=%s,%s" % (want[1][0], want[1][1]))
+    _check(rc2 == 0 and "0 个改动" in out2, "已经是目标位置却仍写盘：%r" % out2[:300])
+
+
+def test_sample_reset_clears_overrides(work):
+    """--reset-peaks 真把旧 peak_overrides 从 ep-meta 里删掉（空值也清）。"""
+    d = os.path.join(work, "peaks.vectorcraft")
+    build_doc(d)
+    _edit_meta(d, lambda m: m.__setitem__("peak_overrides", {"2": {"suppress": [1.1], "add": []}}))
+    fake = _FakeVC(d)
+    rc, out, err = _sample(d, fake, "--reset-peaks")
+    _check(rc == 0, "sample-band-detect --reset-peaks 失败（rc=%r, stderr=%r）" % (rc, err[:400]))
     meta = _readback(d)[1]
-    _check(meta.get("marker_lane") == 1, "回退没有保留一条 marker 道：%r" % (meta.get("marker_lane"),))
-    _check((meta.get("marker_confidence") or {}).get("ok") is False,
-           "回退执行后应当仍是低置信：%r" % (meta.get("marker_confidence"),))
-    got, _m = _bands(d)
-    _check([round(y, 2) for _mw, y in got] == [round(r["y_cm"], 2) for r in rows],
-           "回退执行的 band 线没落在当前图的极小上：%r vs %r" % (got, [round(r["y_cm"], 2) for r in rows]))
+    _check("peak_overrides" not in meta, "--reset-peaks 后 ep-meta 还留着 peak_overrides：%r"
+           % (meta.get("peak_overrides"),))
+    _check("--reset-peaks" in out and "全部道" in out, "没打印清了全部道：%r" % out[:400])
+    fake2 = _FakeVC(d)
+    rc2, out2, _e2 = _sample(d, fake2)
+    _check(rc2 == 0 and "0 个改动" in out2, "sample 阶段重跑不是 0 改动：%r" % out2[:400])
 
 
-def test_edit_then_sync(work):
-    """回归：cmd_edit / workbench import 末尾手搓的 sync Namespace 也得带上新开关，
-    否则加了 --reset-marker 之后 `workbench edit` 会直接 AttributeError。"""
-    d = os.path.join(work, "edit.vectorcraft")
-    build_doc(d)
-    fake = _FakeVC(d)
-    rc, out, err = _run(["workbench", "edit", d, "--label", "2=B", "--port", "1"], fake)
-    _check(rc == 0, "workbench edit 挂了（rc=%r, stderr=%r）" % (rc, err[-400:]))
-    _check("Traceback" not in err, "workbench edit 抛异常了：%r" % err[-400:])
-    _check("epcraft sync" in out or "已更新" in out or "最新" in out,
-           "workbench edit 之后没接上 sync：%r" % out[-400:])
-
-
-def test_bad_lane(work):
-    """护栏：--lane 指向不存在的泳道时，要么拒绝（rc≠0 且写明是哪条道），要么根本不执行 ——
-    但绝不能半途写坏文档（撤销组里报错后文件仍要能被 Workbench 读回）。"""
-    d = os.path.join(work, "badlane.vectorcraft")
-    build_doc(d)
-    snap = open(d, "rb").read()
-    fake = _FakeVC(d)
-    rc, out, err = _sync(d, fake, "--reset-marker", "--lane", "99")
-    if rc == 0:
-        # 实现了「执行但落回某条道」也不能崩：文档必须仍然结构合法
-        try:
-            model, meta = _readback(d)
-        except Exception as e:                                  # noqa: BLE001
-            _check(False, "--lane 99 执行后文档读不回来了：%s" % e)
-            return
-        _check(1 <= (meta.get("marker_lane") or 0) <= len(model["lanes"]),
-               "--lane 99 之后 ep-meta.marker_lane 不是合法泳道：%r" % (meta.get("marker_lane"),))
-    else:
-        _check("99" in (out + err), "--lane 99 被拒了却没说清是哪条道：%r" % ((out + err)[-400:],))
-        _check(open(d, "rb").read() == snap, "--lane 99 被拒了却改了文档")
-        _check("edit.undoGroup.begin" not in fake.cmds() or "edit.undoGroup.cancel" in fake.cmds(),
-               "--lane 99 起了一半撤销组就退出：%r" % (fake.cmds()[-(len(fake.cmds()) - max(0, len(fake.cmds()) - 6)):],))
-
-
-def test_crop_frame(work):
-    """标准 1 的前半：band 线的 y 必须从**当前 Crop 框**裁出来的胶面图里叫峰 —— 框挪了、
-    胶面图还没重裁时，重检要先按新框重裁（relink 同一撤销步）再叫峰，不能拿嵌入的那张旧图叫。"""
-    d, photo, old_ys = build_crop_doc(os.path.join(work, "crop.vectorcraft"), work)
-    _check(os.path.isfile(photo), "夹具没写出照片")
+def test_crop_to_workbench_rebuild_noop(work):
+    """Crop 框没变 → 整个阶段 no-op 且保留手工泳道；框挪了 → 重裁并让 marker 在新图上叫峰。"""
+    from epcraft.gel import crop as crop_geom
+    from epcraft.gfx.geometry import load_dims_after
+    d, photo, _old = build_crop_doc(os.path.join(work, "crop.vectorcraft"), work)
+    gel = {"name": "synth", "width_cm": W_CM, "height_cm": H_CM,
+           "lane_count": len(LANES), "lane_pitch_cm": round(W_CM / len(LANES), 4)}
+    gp = os.path.join(work, "gel.json")
+    with open(gp, "w", encoding="utf-8") as f:
+        json.dump(gel, f)
+    # 第一次是真正的转换（旧夹具还没有 workbench_seed），它必须重建。
     fake = _FakeVC2(d)
-    # 先证明「框没动」时 sync 不重裁：plain sync 也 0 改动、文件不变（Crop 这条路径纯幂等）
+    rc, out, err = _crop_to_wb(d, fake, "--gel-size", gp)
+    _check(rc == 0, "crop-to-workbench 首次转换失败（rc=%r, stderr=%r）" % (rc, err[:500]))
+    _check("按 Crop 框重新裁切" in out, "首次转换没重裁：%r" % out[:400])
     snap = open(d, "rb").read()
-    rc, out, err = _sync(d, fake)
-    _check(rc == 0, "plain sync 返回 %r（stderr=%r）" % (rc, err[:400]))
-    _check(open(d, "rb").read() == snap or "0 个改动" in out,
-           "框没动时 sync 动了文档：%r" % out[:400])
 
-    # 框在照片上右移 0.10 cm（35.3 px @254 dpi）：文档里的胶面图仍是旧框裁的那张
-    off_px = round(PAD_CM * PPC)
-    frame, meta_before = _move_crop_frame(d, 0.10, 0.10)   # 斜着挪：y 也变（否则新旧图 y 一样，分不出）
-    shift_px = 0.10 * DPI / 2.54                    # 0.10 cm @254 dpi = 10 原图 px
-    _check(abs(frame[0][0] - (off_px + shift_px)) < 0.5, "夹具没把框挪到位：%r（要 %.2f px）"
-           % (frame[0], off_px + shift_px))
-    _check(all(0.0 <= p[0] <= (W_CM + 2 * PAD_CM) * DPI / 2.54
-               and 0.0 <= p[1] <= (H_CM + 2 * PAD_CM) * DPI / 2.54 for p in frame),
-           "挪完框出界了（夹具前提坏了）：%r" % (frame,))
-    _check(frame != [list(p) for p in meta_before["crop"]["frame_px"]],
-           "夹具前提不成立：文档里的框与 ep-meta 记的旧框一样（没挪成）：%r" % (frame,))
-    old_model, old_meta = _readback(d)
-    lines_before = _band_lines(vc_file.read(d)[0]["document"])
-
-    fake = _FakeVC2(d)
-    rc, out, err = _sync(d, fake, "--reset-marker")
-    _check(rc == 0, "框挪过之后 --reset-marker 返回 %r（stderr=%r）" % (rc, err[:500]))
-    _check(_frag(out, "marker 重检"), "没打印重检头：%r" % out[:400])
-    _check(_frag(out, "裁切框"), "框挪了却没重裁（没打「裁切框：…重新裁了胶面图」）：%r" % out[:600])
-    _check([c for c in fake.cmds() if c.startswith("links.")][:2] == ["links.relink", "links.embed"],
-           "重新裁了胶面图却没 relink 到文档里的图：%r" % fake.cmds()[:8])
-    _check(fake.group_labels() == ["epcraft sync"],
-           "重裁 + 重检不在同一个撤销步里：%r" % (fake.group_labels(),))
-
-    # 叫峰用的必须是**新裁**那张图：band 线的 y 与「按新框重裁 → 独立叫峰」的结果一致。
-    # 独立 oracle：我自己拿新框裁一遍（不走 sync 的那条路径），再在产物上量 y。
-    from epcraft.gel import crop as _crop
-    fp_new, _e = _crop.read_frame(vc_file.read(d)[0]["document"],
-                                  _readback(d)[1], H_CM / float(W_CM))
-    x0, y0 = int(round(fp_new[0][0])), int(round(fp_new[0][1]))
-    x1, y1 = int(round(fp_new[2][0])), int(round(fp_new[2][1]))
-    off = int(round(PAD_CM * PPC))
-    face_new = _crop.crop_face(photo, 0.0, (x0, y0, x1, y1), W_CM, H_CM, DPI, warn=False)
-    wpx2, hpx2, gray2 = profiles.gel_gray(face_new)
-    a, b = LANES[0]
-    ys2, gs2 = profiles.lane_profile(gray2, wpx2, hpx2, PPC, a, b, WIN[0], WIN[1])
-    rows_new, info_new = profiles.pick_marker(ys2, gs2, PPC, len(LABELS))
-    new_ys = [r["y_cm"] for r in rows_new][:len(LABELS)]
-    got = [y for (_n, y, _a, _b) in _band_lines(vc_file.read(d)[0]["document"])]
-    # 前提：新框下的 y 与旧线确实不同（否则这一条不区分「拿旧图叫峰」）
-    _check(any(abs(n - o) > 0.02 for n, o in zip(new_ys, old_ys)),
-           "夹具不区分新/旧图（新框下检测出的 y 与旧线一样：%r vs %r）" % (new_ys, old_ys))
-    _check(len(got) == len(new_ys) and all(any(abs(g - n) <= 0.02 for n in new_ys) for g in got),
-           "band 线不在新框下检测出的 y 上（说明叫峰用的是旧图）：线=%r 新框检测=%r 旧线=%r"
-           % (got, new_ys, old_ys))
-    model1, meta1 = _readback(d)
-    fp, errs = __import__("epcraft.gel.crop", fromlist=["crop"]).read_frame(
-        vc_file.read(d)[0]["document"], meta1, H_CM / float(W_CM))
-    _check(errs == [], "重检后 Crop 读不回来：%r" % (errs,))
-    _check(meta1["crop"]["frame_px"] == [list(p) for p in fp],
-           "ep-meta.crop.frame_px 没跟着写回新框：%r vs %r" % (meta1["crop"]["frame_px"], fp))
-    _check(meta1["crop"]["photo_sha1"] == meta_before["crop"]["photo_sha1"],
-           "重裁把 photo_sha1 改了：%r" % (meta1["crop"].get("photo_sha1"),))
-    # 样品道跟着框一起平移：框往下挪了 0.10 cm → 新裁出的胶面图里所有东西的 y 都小 0.10 cm。
-    # 所以 peak_auto 必须**跟着**动同样多（不动 = 留在旧图上，与 band 线脱节 → 下一次 sync 又要改）。
-    dy_cm = 0.10
-    pa0, pa1 = old_meta.get("peak_auto") or {}, meta1.get("peak_auto") or {}
-    _check(sorted(pa0) == sorted(pa1) and pa0, "peak_auto 的泳道集合变了：%r → %r" % (sorted(pa0), sorted(pa1)))
-    for k in sorted(pa0):
-        _check(len(pa0[k]) == len(pa1.get(k, [])),
-               "泳道 %s 的 sample 峰数量变了：%r → %r" % (k, pa0[k], pa1.get(k)))
-        _check(all(abs(float(a) - float(b) - dy_cm) <= 0.02
-                   for a, b in zip(pa0[k], pa1.get(k, []))),
-               "泳道 %s 的 sample 峰没跟着框平移 %.2f cm（留在旧图上了）：%r → %r"
-               % (k, dy_cm, pa0[k], pa1.get(k)))
-
-    # 再跑一次：框已经是新的 → 0 个改动、不起撤销步、字节不变（幂等）
-    snap2 = open(d, "rb").read()
+    # 同一条命令 / 同一组旗标再跑：现在是 no-op（workbench_seed 已落盘）。
     fake2 = _FakeVC2(d)
-    rc2, out2, err2 = _sync(d, fake2, "--reset-marker")
-    _check(rc2 == 0, "第二次重检返回 %r（stderr=%r）" % (rc2, err2[:400]))
-    _check(_frag(out2, "0 个改动") or _frag(out2, "一致"),
-           "第二次重检不是 0 改动：%r" % out2[:600])
-    _check(fake2.group_labels() == [], "第二次重检又起了撤销步：%r" % (fake2.group_labels(),))
-    _check(open(d, "rb").read() == snap2, "第二次重检改动了文档")
-    _check(len(lines_before) == len(_band_lines(vc_file.read(d)[0]["document"])),
-           "band 线条数变了")
+    rc, out, err = _crop_to_wb(d, fake2, "--gel-size", gp)
+    _check(rc == 0, "crop-to-workbench 复跑失败（rc=%r, stderr=%r）" % (rc, err[:500]))
+    _check(("0 个改动" in out) or ("保持原样" in out), "同一组旗标复跑却重建了：%r" % out[:400])
+    _check(open(d, "rb").read() == snap, "同一组旗标复跑却写了文档")
+
+    _shift_lane(d, 1, 0.05)
+    shifted = _layer_json(d, "lanes")
+    shot = open(d, "rb").read()
+    rc, out, err = _crop_to_wb(d, _FakeVC2(d), "--gel-size", gp)
+    _check(rc == 0, "手工泳道后 crop-to-workbench 失败（rc=%r, stderr=%r）" % (rc, err[:400]))
+    _check(_layer_json(d, "lanes") == shifted and open(d, "rb").read() == shot,
+           "Crop 框没变却把手工泳道重建了")
+    _check("按 Crop 框重新裁切" not in out, "框没变却重裁了：%r" % out[:400])
+
+    frame, meta_before = _move_crop_frame(d, 0.10, 0.10)
+    rc, out, err = _crop_to_wb(d, _FakeVC2(d), "--gel-size", gp)
+    _check(rc == 0, "挪框后 crop-to-workbench 失败（rc=%r, stderr=%r）" % (rc, err[:500]))
+    _check("按 Crop 框重新裁切" in out, "框挪了却没重裁：%r" % out[:500])
+    rc, out, err = _marker(d, _FakeVC(d))
+    _check(rc == 0, "重裁后 marker 阶段失败（rc=%r, stderr=%r）" % (rc, err[:500]))
+    # 独立 oracle：同一新框自己裁一遍再叫峰
+    meta = _readback(d)[1]
+    ang, box = crop_geom.stage1_from_frame(frame, meta["crop"]["photo_size"],
+                                           lambda a: load_dims_after(photo, a)[1], H_CM / float(W_CM))
+    face = crop_geom.crop_face(photo, ang, box, W_CM, H_CM, DPI, warn=False)
+    w, h, gray = profiles.gel_gray(face)
+    a, b = LANES[0]
+    ys, gs = profiles.lane_profile(gray, w, h, PPC, a, b, WIN[0], WIN[1])
+    rows, _info = profiles.pick_marker(ys, gs, PPC, len(LABELS))
+    new_ys = [r["y_cm"] for r in rows][:len(LABELS)]
+    got = [y for (_nm, y, _x0, _x1) in _band_lines(vc_file.read(d)[0]["document"])]
+    _check(len(got) == len(new_ys) and all(any(abs(g - n) <= 0.02 for n in new_ys) for g in got),
+           "band 线不在新框检测的 y 上：线=%r 新框=%r" % (got, new_ys))
+    _check(meta_before["crop"]["photo_sha1"] == meta["crop"]["photo_sha1"], "重裁改了 photo_sha1")
 
 
-TESTS = [("parser_flags", test_parser_flags),
-         ("redetect_moves_bands", test_redetect_moves_bands),
-         ("idempotent", test_idempotent),
-         ("low_confidence", test_low_confidence),
-         ("dry_run", test_dry_run),
-         ("lane_option", test_lane_option),
-         ("fallback_best_ratio", test_fallback_best_ratio),
-         ("bad_lane", test_bad_lane),
-         ("crop_frame", test_crop_frame),
-         ("edit_then_sync", test_edit_then_sync)]
+def test_lane_label_isolation(work):
+    """lane-label 只动 analysis/trimmed 与名字，不动 lanes、marker bands；重跑 0 改动。"""
+    d = os.path.join(work, "label.vectorcraft")
+    build_doc(d)
+    lanes_before, bands_before = _layer_json(d, "lanes"), _layer_json(d, "marker bands")
+    fake = _FakeVC(d)
+    rc, out, err = _lane_label(d, fake, "--label", "2=B")
+    _check(rc == 0, "lane-label 失败（rc=%r, stderr=%r）" % (rc, err[:400]))
+    meta = _readback(d)[1]
+    _check(meta.get("lane_names", [None, None, None])[1] == "B",
+           "lane_names 没写回：%r" % (meta.get("lane_names"),))
+    _check(_layer_json(d, "lanes") == lanes_before, "lane-label 改了 lanes 图层")
+    _check(_layer_json(d, "marker bands") == bands_before, "lane-label 改了 marker bands 图层")
+    fake2 = _FakeVC(d)
+    rc2, out2, _e2 = _lane_label(d, fake2, "--label", "2=B")
+    _check(rc2 == 0 and "0 个改动" in out2, "lane-label 重跑不是 0 改动：%r" % out2[:400])
+
+
+def test_first_detection_tries_configured_candidates(work):
+    """第一次检出按 lanes.json 的 marker_lanes 逐条试（与旧 render 相同）：第一条过闸门的赢；
+    全不过 → 断崖比值最好的那条 + 低置信。检出过之后的重检只认 marker_lane，不再猜道。"""
+    gel = {"name": "synth", "width_cm": W_CM, "height_cm": H_CM,
+           "lane_count": len(LANES), "lane_pitch_cm": round(W_CM / len(LANES), 4)}
+    gp = os.path.join(work, "gel.json")
+    with open(gp, "w", encoding="utf-8") as f:
+        json.dump(gel, f)
+
+    def lanes_file(name, cands):
+        lp = os.path.join(work, name)
+        with open(lp, "w", encoding="utf-8") as f:
+            json.dump({"labels": ["M", "1", "2"], "marker_lanes": cands}, f)
+        return lp
+
+    # (a) 候选 [3, 1]：第 3 道只有淡带（显著度 < 下限 1.5，不过闸门）→ 换到第 1 道（梯子真在那儿，过闸门）。
+    #     第 2 道留空：夹具泳道比重新播种的泳道偏 0.10 cm，梯子会渗 4% 进第 2 道，拿它当「不过闸门」的道不可靠。
+    d, _photo, _old = build_crop_doc(os.path.join(work, "cand.vectorcraft"), work, sample=FAINT3, sample2=[])
+    rc, out, err = _crop_to_wb(d, _FakeVC2(d), "--gel-size", gp, "--lanes", lanes_file("lanes.json", [3, 1]))
+    _check(rc == 0, "crop-to-workbench 失败（rc=%r, stderr=%r）" % (rc, err[:500]))
+    meta = _readback(d)[1]
+    _check(meta.get("marker_lanes") == [3, 1] and meta.get("marker_lane") == 3,
+           "lanes.json 的 marker_lanes 没进 ep-meta：%r / marker_lane=%r" % (meta.get("marker_lanes"), meta.get("marker_lane")))
+    rc, out, err = _marker(d, _FakeVC(d))
+    _check(rc == 0, "首次 marker 检出失败（rc=%r, stderr=%r）" % (rc, err[:500]))
+    _check("marker 候选泳道 3 没过闸门" in out and "选用了过闸门的泳道 1" in out,
+           "没按候选顺序换到过闸门的道：%r" % (out[:600],))
+    model, meta = _readback(d)
+    _check(meta.get("marker_lane") == 1 and (meta.get("marker_confidence") or {}).get("ok") is True,
+           "赢家该是过闸门的泳道 1：marker_lane=%r / confidence=%r"
+           % (meta.get("marker_lane"), meta.get("marker_confidence")))
+    _check(meta.get("marker_lanes") == [3, 1], "检出把候选串改掉了：%r" % (meta.get("marker_lanes"),))
+    left, right = model["lanes"][0]["left_cm"], model["lanes"][0]["right_cm"]
+    for _nm, _y, x0, x1 in _band_lines(vc_file.read(d)[0]["document"]):
+        _check(abs(x0 - (left - workbench.GRAB_CM)) < 0.02 and abs(x1 - (right + workbench.GRAB_CM)) < 0.02,
+               "band 线没铺在赢家泳道 1 上：%r" % (_band_lines(vc_file.read(d)[0]["document"]),))
+    # 检出过之后：只认 marker_lane（1），不再试第 3 道；同结果重跑 0 改动
+    fake = _FakeVC(d)
+    rc, out, _e = _marker(d, fake)
+    _check(rc == 0 and "0 个改动" in out and "候选" not in out, "重检又去猜道了：%r" % (out[:500],))
+    _check(fake.group_labels() == [], "重检起了撤销步")
+
+    # (b) 候选 [2, 3] 全不过（梯子本身断崖不够 = MARK_FLAT，第 2 道只有它的渗影，第 3 道空白）：
+    #     选断崖比值最好的那条（第 2 道），低置信，照常执行
+    d2, _p2, _o2 = build_crop_doc(os.path.join(work, "nobody.vectorcraft"), work,
+                                  marker=MARK_FLAT, sample=[], sample2=[])
+    rc, out, err = _crop_to_wb(d2, _FakeVC2(d2), "--gel-size", gp, "--lanes", lanes_file("lanes2.json", [2, 3]))
+    _check(rc == 0, "crop-to-workbench 失败（rc=%r, stderr=%r）" % (rc, err[:500]))
+    rc, out, err = _marker(d2, _FakeVC(d2))
+    _check(rc == 0, "全不过闸门不该拒绝（rc=%r, stderr=%r）" % (rc, err[:500]))
+    _check("没有一条候选道过闸门" in out and "没有一条 marker 候选道过闸门" in out, "没说明兜底与低置信：%r" % (out[:700],))
+    meta = _readback(d2)[1]
+    _check(meta.get("marker_lane") == 2 and (meta.get("marker_confidence") or {}).get("ok") is False,
+           "兜底该选泳道 2 并标低置信：marker_lane=%r / confidence=%r"
+           % (meta.get("marker_lane"), meta.get("marker_confidence")))
+
+    # (c) 点名 --lane：不试别的道
+    d3, _p3, _o3 = build_crop_doc(os.path.join(work, "named.vectorcraft"), work)
+    rc, out, err = _crop_to_wb(d3, _FakeVC2(d3), "--gel-size", gp, "--lanes", lanes_file("lanes3.json", [1, 2]))
+    _check(rc == 0, "crop-to-workbench 失败（rc=%r, stderr=%r）" % (rc, err[:500]))
+    rc, out, err = _marker(d3, _FakeVC(d3), "--lane", "3")
+    _check(rc == 0 and "泳道 3" in out and "候选" not in out, "--lane 点名却还在试别的道：%r" % (out[:500],))
+    _check(_readback(d3)[1].get("marker_lanes") == [3], "点名后候选串应收成 [3]")
+
+
+TESTS = [("parser_and_removed_flat_cli", test_parser_and_removed_flat_cli),
+         ("marker_redetect_and_isolation", test_marker_redetect_and_isolation),
+         ("low_confidence_downstream", test_low_confidence_downstream),
+         ("lane_option_and_bad_lane", test_lane_option_and_bad_lane),
+         ("lane_position_trapezoid_single_move", test_lane_position_trapezoid_single_move),
+         ("sample_reset_clears_overrides", test_sample_reset_clears_overrides),
+         ("crop_to_workbench_rebuild_noop", test_crop_to_workbench_rebuild_noop),
+         ("lane_label_isolation", test_lane_label_isolation),
+         ("first_detection_tries_configured_candidates", test_first_detection_tries_configured_candidates)]
 
 
 def run(verbose=True):
     """跑全套 → (通过数, 失败列表)。失败信息是人能读的句子（每条都带用例名）。"""
     del _FAILS[:]
-    work = tempfile.mkdtemp(prefix="ep-ugj-accept-")
+    work = tempfile.mkdtemp(prefix="ep-xg8-marker-")
     passed = 0
     try:
         for name, fn in TESTS:
@@ -1112,7 +1093,7 @@ def run(verbose=True):
             ok = len(_FAILS) == n0
             passed += 1 if ok else 0
             if verbose:
-                print("  %-22s %s" % (name, "ok" if ok else "FAIL"))
+                print("  %-38s %s" % (name, "ok" if ok else "FAIL"))
     finally:
         shutil.rmtree(work, ignore_errors=True)
     return passed, list(_FAILS)

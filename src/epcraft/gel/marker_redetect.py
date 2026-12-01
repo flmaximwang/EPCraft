@@ -11,9 +11,11 @@
 
 这里的取舍（界面上给 lead / 验收 agent 的口径）：
 
-- 候选道只有 ep-meta.marker_lane 一条（没给 --lane 时）。render 的候选道来自 lanes.json 的
-  marker_lanes，那份配置不进 ep-meta；拿现有泳道去猜会把梯子悄悄换到别的道上。`--lane N` = 第 N 条，
-  无条件用它，并把它写成新的 marker 道（用户点名要的那条）。
+- 候选道：`--lane N` = 第 N 条，无条件用它，并把它写成新的 marker 道（用户点名要的那条）。
+  已经检出过（文档里有 band 线，或 ep-meta 里有 marker_confidence）→ 只认 ep-meta.marker_lane：
+  重检不猜道，拿现有泳道去猜会把梯子悄悄换到别的道上。
+  第一次检出（两者都没有：刚建好 / 刚重裁的 Workbench）→ ep-meta.marker_lanes 整串（lanes.json 的
+  marker_lanes + marker 配置的 marker_lane），按顺序**第一条过闸门的赢**，与旧 render 相同。
 - 闸门（pick_marker 的候选数 / 断崖 / 下限）只决定置信度，不决定成败：**全不过闸门也照常重建 band 线**，
   按「断崖比值降序 → 落线条数降序 → 道号升序」挑候选（本次候选只有一条时就是它自己），标低置信。
   排序写在这里，_lane_scores 的 docstring 是它的唯一出处 —— 以后 --lane 收一串道号也能直接用。
@@ -45,7 +47,7 @@ def lane_of(model, lane):
     else:
         want, source = int(lane), "--lane"
     if not 1 <= want <= n:
-        raise RuntimeError("--reset-marker --lane %d 超出 1–%d（现在只有 %d 条泳道）" % (want, n, n))
+        raise RuntimeError("--lane %d 超出 1–%d（现在只有 %d 条泳道）" % (want, n, n))
     return want, source
 
 
@@ -104,8 +106,23 @@ def _rank(scores):
 
 
 def candidates(model, lane):
-    """候选道号：指定了 --lane 就只有它；否则只有 ep-meta.marker_lane（见模块 docstring）。"""
-    return [int(lane)]
+    """候选道号（取舍见模块 docstring）。
+
+    `--lane N` 点名 → 只有 N。已经检出过（有 band 线，或 ep-meta 里有 marker_confidence）→ 只认
+    ep-meta.marker_lane。第一次检出 → ep-meta.marker_lanes 整串，ep-meta.marker_lane 排第一；
+    越界的道号丢掉。
+    """
+    if lane is not None:
+        return [int(lane)]
+    first = int(model["marker_lane"])
+    meta = model["meta"]
+    if model["bands"] or meta.get("marker_confidence"):
+        return [first]
+    out = []
+    for k in [first] + [int(v) for v in (meta.get("marker_lanes") or [])]:
+        if 1 <= k <= len(model["lanes"]) and k not in out:
+            out.append(k)
+    return out
 
 
 def plan(model, png, lane=None, document=None):
@@ -113,7 +130,7 @@ def plan(model, png, lane=None, document=None):
 
     model    = Workbench 模型（文档读回的那份；window / lanes / marker_lane / marker_labels 都要现行值）；
     png      = 当前 Crop 框裁出来的胶面图（重新裁过的话就是新的那张）；
-    lane     = --lane N；None = ep-meta.marker_lane；
+    lane     = --lane N；None = 候选道见 candidates()；
     document = vc_file 的 top（算 band 线的 reshape / create / delete 用它的原点）；None = 不算 ops。
     """
     want, source = lane_of(model, lane)
@@ -121,9 +138,8 @@ def plan(model, png, lane=None, document=None):
     if not mws:
         raise RuntimeError("ep-meta 里没有 marker 标签的 MW 槽（marker_labels 空、也没有 band 线）—— 重新 render")
     need = len(mws)
-    scores = _lane_scores_many(model, png, want, need)
-    best = _rank(scores)[0]
-    bands, notes, conf = workbench.bands_from_rows(best["rows"], mws, best["lane"], "重检出", best["info"])
+    scores = _lane_scores_many(model, png, lane, need)
+    best, (bands, notes, conf), rejected = _select(scores, mws)
     old = [{"mw": float(b["mw"]), "y_cm": float(b["y_cm"])} for b in model["bands"]]
     ops = None
     if document is not None:
@@ -131,15 +147,38 @@ def plan(model, png, lane=None, document=None):
                        height_cm=model["gel"]["height_cm"])
     return {"lane": best["lane"], "source": source, "bands": bands, "old": old, "ops": ops,
             "gate": conf.get("gate"), "confidence": conf, "notes": notes,
-            "scores": scores,
-            # 候选道多于一条、且挑中的不是点名的那条 → 才另说一句（单条候选时闸门那句已经说清了）
+            "scores": scores, "rejected": rejected,
+            # 多条候选全不过 → 兜底那条道要另说一句；挑中的不是 marker_lane 那条 → 换了道
+            "none_passed": len(scores) > 1 and not conf["ok"],
             "fallback": best["lane"] != want,
             "window_note": best["note"]}
 
 
-def _lane_scores_many(model, png, want, need):
-    """候选道逐条重叫峰（现在只有一条；--lane 将来收一串道号时这里就是循环）。"""
-    return [_lane_scores(model, png, n, need) for n in candidates(model, want)]
+def _lane_scores_many(model, png, lane, need):
+    """候选道逐条重叫峰（候选顺序 = candidates()）。"""
+    return [_lane_scores(model, png, n, need) for n in candidates(model, lane)]
+
+
+def _select(scores, mws):
+    """多条候选时怎么挑（与旧 render 同一口径）：按候选顺序，**第一条过闸门的赢**；全不过 →
+    `_rank` 挑断崖比值最好的那条，整体标低置信（不凑数、不抛错）。
+    → (选中的 score, 它的 (bands, notes, confidence), 没过闸门的候选 [(道号, gate)])。
+    单条候选时就是它自己，行为与以前完全一致。
+    """
+    judged = [workbench.bands_from_rows(s["rows"], mws, s["lane"], "重检出", s["info"]) for s in scores]
+    passing = [i for i, (_b, _n, conf) in enumerate(judged) if conf["ok"]]
+    if passing:
+        i = passing[0]
+        failed = range(i)                          # 赢家之前挨个试过、没过的那几条
+    else:
+        best = _rank(scores)[0]
+        i = next(k for k, s in enumerate(scores) if s is best)
+        failed = [k for k in range(len(scores)) if k != i]
+        if len(scores) > 1:
+            judged[i][2]["notes"].append(
+                "没有一条 marker 候选道过闸门：选了断崖比值最好的泳道 %d —— 低置信，可人工核对" % best["lane"])
+    rejected = [(scores[k]["lane"], judged[k][2].get("gate")) for k in failed]
+    return scores[i], judged[i], rejected
 
 
 def changes(old, new, tol=TOL_CM):
@@ -212,9 +251,13 @@ def format_plan(rk):
     """重检计划 → 给用户看的几行（[i] / [!] 前缀由这里带，调用方只 print）。"""
     src = "（%s）" % rk["source"]
     out = ["[i] marker 重检：泳道 %d%s" % (rk["lane"], src)]
-    if rk["fallback"]:
-        out.append("[!] 没有候选道过闸门：按断崖比值选泳道 %d（断崖 %s 倍）—— 低置信，照常执行"
+    for lane, gate in rk.get("rejected") or []:
+        out.append("[!] marker 候选泳道 %d 没过闸门（%s）" % (lane, gate or "带数不够"))
+    if rk.get("none_passed"):
+        out.append("[!] 没有一条候选道过闸门：按断崖比值选泳道 %d（断崖 %s 倍）—— 低置信，照常执行"
                    % (rk["lane"], _fmt(_best_score(rk).get("ratio"))))
+    elif rk["fallback"] and rk["confidence"].get("ok"):
+        out.append("[i] 候选道里选用了过闸门的泳道 %d" % rk["lane"])
     for st, mw, oy, ny in changes(rk["old"], rk["bands"]):
         if st == "same":
             out.append("[i] band %s：y %.4f cm（不变）" % (_mw(mw), ny))

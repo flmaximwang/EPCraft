@@ -51,6 +51,8 @@ import json
 import math
 import os
 import re
+import struct
+import zlib
 
 from epcraft.figure import figure
 from epcraft.gel import lanes as lane_select
@@ -107,6 +109,49 @@ def _model_quad_swapped():
     return _tops(model)
 
 
+def _png_gray(w, h, value=230):
+    """A flat 8-bit greyscale PNG, written here so the 15-lane fixture needs no external asset.
+
+    Only the `None` row filter is used; ImageMagick (through `profiles.gel_gray`) reads it like any
+    other PNG. The fixture is about lane geometry, so a featureless gel face is deliberate."""
+    raw = bytearray()
+    row = bytes((value,)) * int(w)
+    for _y in range(int(h)):
+        raw.append(0)                                       # filter type 0
+        raw.extend(row)
+
+    def chunk(kind, data):
+        body = kind + data
+        return struct.pack(">I", len(data)) + body + struct.pack(">I", zlib.crc32(body) & 0xFFFFFFFF)
+
+    return (b"\x89PNG\r\n\x1a\n"
+            + chunk(b"IHDR", struct.pack(">IIBBBBB", int(w), int(h), 8, 0, 0, 0, 0))
+            + chunk(b"IDAT", zlib.compress(bytes(raw), 6))
+            + chunk(b"IEND", b""))
+
+
+def _model_fifteen(trim=(1, 15)):
+    """Synthetic 15-lane gel (spec §10.6): 15 × 3 cm, pitch 1.0 cm, lane i spans (i−1)..i cm.
+
+    `trim` is 1-based. The default trims only the two outer lanes, so lanes 2–14 form one run; the
+    internal-gap fixture passes e.g. (1, 8, 15) to leave a trimmed lane between two runs."""
+    n = 15
+    edges = [float(i) for i in range(n + 1)]
+    names = ["M"] + [str(i) for i in range(1, n)]
+    lanes = [{"left_cm": edges[i], "right_cm": edges[i + 1], "trimmed": (i + 1) in trim}
+             for i in range(n)]
+    return {"gel": {"width_cm": 15.0, "height_cm": 3.0},
+            "window": {"top_cm": 0.0, "bottom_cm": 3.0},
+            "lanes": lanes,
+            "bands": [{"mw": 100.0, "y_cm": 0.6}, {"mw": 50.0, "y_cm": 1.4},
+                      {"mw": 25.0, "y_cm": 2.2}],
+            "marker_lane": 2,
+            "meta": {"lane_names": names,
+                     "prev_centres_cm": [(edges[i] + edges[i + 1]) / 2.0 for i in range(n)],
+                     "bands": [[100.0, 0.6], [50.0, 1.4], [25.0, 2.2]],
+                     "dpi": 100, "marker_lane": 2}}
+
+
 def _bounds(ln, y_cm, height_cm):
     """Independent re-derivation of the lane edge positions at one row (rect = constant)."""
     lt = ln.get("left_top_cm", ln["left_cm"])
@@ -135,13 +180,17 @@ def _centres(model, y_cm, height_cm):
 def _expected_segs(model, keep, gap_cm):
     """Independent re-derivation of the Figure strips.
 
-    Seams are midpoints of adjacent lane centres, evaluated at the gel top row and at the gel bottom
-    row (the old rule, now per row). The layout accumulates the *top* widths, and the gel image is
-    placed at `dst − src_x0_top`, so source x maps to `dst + (x − src_x0_top)`; the bottom edge of a
-    strip therefore sits at `dst + (b0 − t0) .. dst + (b1 − t0)`."""
+    Boundaries are the lanes' **own** edges (`left_cm` / `right_cm` at the gel-top row, and the
+    `*_bottom_cm` pair at the gel-bottom row) — the canvas-pipeline spec §7 rule that drops the gel
+    outside the lane grid. (This used to be the midpoints between adjacent lane centres, which kept
+    the outer margins; the change is deliberate and the width assertion below pins it.) The gel image
+    is placed at `dst − src_x0_top`, so source x maps to `dst + (x − src_x0_top)`; a strip therefore
+    occupies `dst .. dst + (t1 − t0)` at the top and `dst + (b0 − t0) .. dst + (b1 − t0)` at the
+    bottom. The splice gap is derived **per row**: the next strip starts far enough right that the
+    narrowest of the two gaps (top/bottom) is exactly `gap_cm`, so slanted strips never overlap."""
     H = float(model["gel"]["height_cm"])
     W = float(model["gel"]["width_cm"])
-    ct, cb = _centres(model, 0.0, H), _centres(model, H, H)
+    ct, cb = _centres(model, 0.0, H), _centres(model, H, H)     # 只用于自证顺序
     n = len(ct)
     ks = sorted(set(int(k) for k in keep))
     runs = []
@@ -151,22 +200,32 @@ def _expected_segs(model, keep, gap_cm):
         else:
             runs.append([k])
 
-    def edge(c, first, last, last_index):
-        x0 = 0.0 if first == 1 else (c[first - 2] + c[first - 1]) / 2.0
-        x1 = W if last == last_index else (c[last - 1] + c[last]) / 2.0
-        return x0, x1
+    def edge(where, first, last, last_index):
+        row = "top" if where == "top" else "bottom"
+        def side(ln, which):
+            if row == "top":
+                return float({"left": ln.get("left_top_cm", ln["left_cm"]),
+                              "right": ln.get("right_top_cm", ln["right_cm"])}[which])
+            return float({"left": ln.get("left_bottom_cm", ln["left_cm"]),
+                          "right": ln.get("right_bottom_cm", ln["right_cm"])}[which])
+        return side(model["lanes"][first - 1], "left"), side(model["lanes"][last - 1], "right")
 
-    out, cursor = [], 0.0
+    out, prev, cursor = [], None, 0.0
     for i, run in enumerate(runs):
         first, last = run[0], run[-1]
-        t0, t1 = edge(ct, first, last, n)
-        b0, b1 = edge(cb, first, last, n)
-        if i:
-            cursor += gap_cm
-        out.append({"lanes": run, "dst": cursor, "t0": t0, "t1": t1, "b0": b0, "b1": b1,
-                    "top_w": t1 - t0})
-        cursor += t1 - t0
-    return out, round(cursor, 6)
+        t0, t1 = edge("top", first, last, n)
+        b0, b1 = edge("bottom", first, last, n)
+        if prev is not None:
+            # previous strip's farthest right edge vs this strip's farthest-left bottom edge
+            cursor = prev["dst"] + gap_cm + max(prev["t1"] - prev["t0"],
+                                                (prev["b1"] - prev["t0"]) - (b0 - t0))
+        seg = {"lanes": run, "dst": cursor, "t0": t0, "t1": t1, "b0": b0, "b1": b1,
+               "top_w": t1 - t0}
+        out.append(seg)
+        prev = seg
+    total = max(max(s["dst"] + (s["t1"] - s["t0"]), s["dst"] + (s["b1"] - s["t0"]))
+                for s in out)
+    return out, round(total, 6)
 
 
 def _anchors(node):
@@ -187,6 +246,11 @@ def _clip_path(group):
 def _clip_anchors(group):
     """Clip group → its clipping path anchors (TL, TR, BR, BL) in pt."""
     return _anchors(_clip_path(group))
+
+
+def _clip_image(group):
+    """Clip group → the image it reveals (the gel face; its `xf` maps source px → page pt)."""
+    return next(c for c in group["kind"]["children"] if c["kind"].get("type") == "image")
 
 
 def _segs(doc):
@@ -587,13 +651,40 @@ def check_quad_clip_and_seams():
         else:
             assert live is not None and live.get("shape") == "rectangle", \
                 "%s 两边等宽，剪切路径应仍是 live 矩形（导出才逐像素一致）：%r" % (node["name"], live)
-    # the first strip's right edge: 2.30 at the top (midpoint of the top centres of lanes 2 and 3),
-    # 2.45 at the bottom (midpoint of their bottom centres) — the splice rule, now per row
+    # the first strip's right edge is lane 2's **own** right boundary (canvas-pipeline spec §7:
+    # the gel outside the lanes is dropped): 2.30 at the top, 2.60 at the bottom. Relative to the
+    # Figure gel origin it sits at (2.30 − 0.20) = 2.10 and (2.60 − 0.20) = 2.40 cm, because the
+    # strip starts at lane 1's left edge (0.20), not at the gel edge (0.0).
     ct, cb = _centres(model, 0.0, model["gel"]["height_cm"]), \
         _centres(model, model["gel"]["height_cm"], model["gel"]["height_cm"])
     assert _near((ct[1] + ct[2]) / 2.0, 2.30) and _near((cb[1] + cb[2]) / 2.0, 2.45), (ct, cb)
+    left_cm = float(model["lanes"][0].get("left_top_cm", model["lanes"][0]["left_cm"]))
+    assert _near(left_cm, 0.20), left_cm
     tl, tr, br, bl = _clip_anchors(segs[0])
-    assert _near((tr[0] - gx) / PT, 2.30) and _near((br[0] - gx) / PT, 2.45), (tr, br)
+    assert _near((tr[0] - gx) / PT, 2.30 - left_cm), (tr, left_cm)
+    assert _near((br[0] - gx) / PT, 2.60 - left_cm), (br, left_cm)
+
+
+def check_splice_gap_never_overlaps_trapezoid_strips():
+    """A trimmed lane between two trapezoid runs: the 0.15 cm break survives at both rows.
+
+    Lane 2's right edge slants 2.30 → 2.60 and lane 3 is trimmed, so a layout that only adds up the
+    top widths puts lane 4's left edge at 2.25 cm while lane 2's bottom already reaches 2.40 cm —
+    the strips overlap by 0.15 cm at the gel bottom and the white break disappears. The gap is a
+    real distance, so the next run starts after the farthest of the previous run's two right edges.
+    """
+    g = _golden()
+    png = base64.b64decode(g["png1_b64"])
+    doc, _d = _fig_for(_model_quad(), g["report"], png)
+    segs = _segs(doc)
+    assert len(segs) == 2, [n["name"] for n in segs]
+    a, b = _clip_anchors(segs[0]), _clip_anchors(segs[1])
+    gap_top = (b[0][0] - a[1][0]) / PT
+    gap_bottom = (b[3][0] - a[2][0]) / PT
+    assert gap_top >= figure.SPLICE_GAP_CM - 1e-9 and gap_bottom >= figure.SPLICE_GAP_CM - 1e-9, \
+        "梯形段在胶底叠在一起：上行缝 %.4f cm，下行缝 %.4f cm（应 ≥ %.2f）" % (
+            gap_top, gap_bottom, figure.SPLICE_GAP_CM)
+    assert _near(min(gap_top, gap_bottom), figure.SPLICE_GAP_CM), (gap_top, gap_bottom)
 
 
 def _model_double_slant():
@@ -637,6 +728,33 @@ def check_lane_label_sits_at_top_centre():
         assert _near(tags["tag %d" % lane]["x"], wx + ct[lane - 1] * PT, 0.02), \
             "tag %d 不在胶顶中心：%r 应为 %r" % (lane, tags["tag %d" % lane]["x"],
                                              wx + ct[lane - 1] * PT)
+
+
+def check_lane_angle_none_inherits_global():
+    """ep-meta `lane_angles`: None = follow the global `label_angle.lane`; 0 is explicit upright.
+
+    The storage keeps None for lanes with no per-lane angle (lead's config normalization), so the
+    writer must not turn an inherited 90° into a stored per-lane 90°, and must not read an explicit
+    0° as "unset" when the global angle is non-zero."""
+    g = _golden()
+    png = base64.b64decode(g["png1_b64"])
+    model = _model_rect()
+    model["meta"]["label_angle"] = {"lane": 90.0}
+    model["meta"]["lane_angles"] = [None, 0.0, None, 30.0]     # 1 inherits, 2 explicit 0, 4 explicit 30
+    doc, _d = _fig_for(model, g["report"], png)
+    angles = {k: v["angle"] for k, v in _lane_labels(doc).items()}
+    assert _near(angles[1], 90.0, 1e-6), "None 没有跟全局 90°：%r" % (angles,)
+    assert _near(angles[2], 0.0, 1e-6), "显式 0° 被全局角度覆盖了：%r" % (angles,)
+    assert _near(angles[4], 30.0, 1e-6), angles
+    # the None slots survive the write-back (not baked into per-lane degrees)
+    assert model["meta"]["lane_angles"] == [None, 0.0, None, 30.0], model["meta"]["lane_angles"]
+    # changing the global angle moves the inherited lane, not the explicit ones
+    model["meta"]["label_angle"] = {"lane": 45.0}
+    doc2, _d2 = _fig_for(model, g["report"], png)
+    angles2 = {k: v["angle"] for k, v in _lane_labels(doc2).items()}
+    assert _near(angles2[1], 45.0, 1e-6) and _near(angles2[2], 0.0, 1e-6) \
+        and _near(angles2[4], 30.0, 1e-6), angles2
+    assert model["meta"]["lane_angles"] == [None, 0.0, None, 30.0], model["meta"]["lane_angles"]
 
 
 def check_strips_keep_the_old_seam_rule():
@@ -687,17 +805,128 @@ def check_strips_keep_the_old_seam_rule():
             assert _near(seg["src_x1_cm"], W) and _near(seg["src_x1_bottom_cm"], W), seg
 
 
+# ---------------------------------------------------------------- 6b. canvas-pipeline §10.6
+
+def _fig_for_fifteen(trim):
+    """15-lane synthetic gel → (model, report, Figure document, the reloaded document)."""
+    model = _model_fifteen(trim)
+    png = _png_gray(1500, 300)
+    rep = profiles.analyze(model, png, model["meta"]["lane_names"])
+    doc, _doc = _fig_for(model, rep, png)
+    return model, rep, doc
+
+
+def _lane_labels(doc):
+    """The `label lane n` texts on the Figure, keyed by original lane number."""
+    out = {}
+    for n in vc_file.lay_children(vc_file.layer_by_name(doc, "labels")):
+        nm = n.get("name") or ""
+        if n["kind"].get("type") == "text" and nm.startswith("label lane "):
+            out[int(nm.rsplit(" ", 1)[1])] = vc_file.text_info(n)
+    return out
+
+
+def check_spec_10_6_fifteen_lanes_trim_ends():
+    """§10.6: 15 lanes, trim 1 and 15 → only lanes 2–14, width = Σ lane widths within 1 px.
+
+    The gel face is 15 cm wide with a 1 cm pitch, so lane 2 starts at 1.0 cm and lane 14 ends at
+    14.0 cm: the Figure must show exactly that 13.0 cm, not the whole gel and not the old
+    midpoint-to-midpoint range (which would keep 0.5 cm of gel on each side)."""
+    model, _rep, doc = _fig_for_fifteen((1, 15))
+    segs = _segs(doc)
+    assert len(segs) == 1, "两端各 trim 一道应当只剩一整段：%r" % [n["name"] for n in segs]
+    # lanes 2–14 appear, 1 and 15 do not
+    labels = _lane_labels(doc)
+    assert sorted(labels) == list(range(2, 15)), "Figure 上的泳道号不对：%r" % (sorted(labels),)
+    # the rendered gel is the kept lanes' own boundaries
+    tl, tr, br, bl = _clip_anchors(segs[0])
+    want_cm = sum(ln["right_cm"] - ln["left_cm"] for ln in model["lanes"][1:14])
+    assert _near((tr[0] - tl[0]) / PT, want_cm, 1e-6), \
+        "Figure 胶段宽 %.6f cm，应为 Σ 泳道宽 %.6f cm" % ((tr[0] - tl[0]) / PT, want_cm)
+    assert _near((br[0] - bl[0]) / PT, want_cm, 1e-6)          # rectangular lanes: same at the bottom
+    # 1 px at the 300 dpi export used for the Figure
+    got_px = (tr[0] - tl[0]) / 72.0 * 300.0
+    want_px = want_cm / 2.54 * 300.0
+    assert abs(got_px - want_px) <= 1.0, "导出宽 %.3f px，期望 %.3f px（差 > 1 px）" % (got_px, want_px)
+    # the gel left of lane 2 / right of lane 14 is gone: the clip maps source 1.0 .. 14.0 cm
+    img = _clip_image(segs[0])
+    assert _near((tl[0] - img["kind"]["xf"][4]) / PT, 1.0, 1e-6), \
+        "胶面左缘没落在第 2 道左边：源 x = %.4f cm" % ((tl[0] - img["kind"]["xf"][4]) / PT,)
+    assert _near((tr[0] - img["kind"]["xf"][4]) / PT, 14.0, 1e-6), \
+        "胶面右缘没落在第 14 道右边：源 x = %.4f cm" % ((tr[0] - img["kind"]["xf"][4]) / PT,)
+    # a rendered document re-plans to nothing (idempotence of the same acceptance fixture)
+    ops, _m = figure.plan_sync(doc, model, _rep)
+    assert ops == [], "15 道 trim 1,15 刚 render 完 re-plan 不幂等：%r" % (ops[:3],)
+
+
+def check_spec_10_6_internal_trim_keeps_gap():
+    """§10.6: a trimmed lane in the middle keeps a 0.15 cm white break between the two runs.
+
+    Trimming lane 8 leaves runs 2–7 and 9–14. The break is a real 0.15 cm white band with no gel
+    object in it (the handoff conventions keep the break itself as the disclosure and forbid an
+    extra drawn line); the labels keep the original lane numbers, so the missing 8 is visible."""
+    model, rep, doc = _fig_for_fifteen((1, 8, 15))
+    segs = _segs(doc)
+    assert len(segs) == 2, "中间 trim 一道应当得到两段：%r" % [n["name"] for n in segs]
+    a, b = _clip_anchors(segs[0]), _clip_anchors(segs[1])
+    gap_top = (b[0][0] - a[1][0]) / PT
+    gap_bottom = (b[3][0] - a[2][0]) / PT
+    assert _near(gap_top, figure.SPLICE_GAP_CM, 1e-6), "上行拼缝 %.6f cm，应为 0.15 cm" % gap_top
+    assert _near(gap_bottom, figure.SPLICE_GAP_CM, 1e-6), "下行拼缝 %.6f cm，应为 0.15 cm" % gap_bottom
+    assert gap_top > 0.0 and gap_bottom > 0.0, (gap_top, gap_bottom)
+    # the break is clean white: the Figure gel layer holds nothing but the two clips (the
+    # Workbench copy of the gel face is the one other object in that layer, on the board above)
+    extras = [n.get("name") for n in vc_file.lay_children(vc_file.layer_by_name(doc, "gel"))
+              if not (n.get("name") or "").startswith("gel seg ") and n.get("name") != "gel"]
+    assert extras == [], "拼缝里/胶层里多了对象：%r" % (extras,)
+    # the two runs are exactly lanes 2–7 and 9–14 (own boundaries 1.0..7.0 and 8.0..14.0)
+    for seg, (src0, src1) in zip(segs, ((1.0, 7.0), (8.0, 14.0))):
+        img = _clip_image(seg)
+        tl, tr, _br, _bl = _clip_anchors(seg)
+        assert _near((tl[0] - img["kind"]["xf"][4]) / PT, src0, 1e-6), (seg["name"], src0)
+        assert _near((tr[0] - img["kind"]["xf"][4]) / PT, src1, 1e-6), (seg["name"], src1)
+    labels = _lane_labels(doc)
+    assert sorted(labels) == [i for i in range(2, 15) if i != 8], "中间的 8 号没 trim 掉：%r" % (sorted(labels),)
+    # output width = Σ kept lane widths + one 0.15 cm gap, within 1 px at the 300 dpi export
+    want_cm = sum(ln["right_cm"] - ln["left_cm"] for ln in model["lanes"][1:14]
+                  if not ln["trimmed"]) + figure.SPLICE_GAP_CM
+    got_px = (b[1][0] - a[0][0]) / 72.0 * 300.0
+    want_px = want_cm / 2.54 * 300.0
+    assert abs(got_px - want_px) <= 1.0, "导出宽 %.3f px，期望 %.3f px（差 > 1 px）" % (got_px, want_px)
+    ops, _m = figure.plan_sync(doc, model, rep)
+    assert ops == [], "中间 trim 刚 render 完 re-plan 不幂等：%r" % (ops[:3],)
+
+
 def check_rect_render_is_unchanged():
-    """Trapezoid degree 0 → the geometry captured from the old implementation, to the last pt."""
+    """Trapezoid degree 0 → the Figure follows the **lane-interior** rule (deliberate change).
+
+    This check used to compare the whole Figure against geometry captured from the pre-change
+    implementation, which cut segments at the midpoints between neighbouring lane centres and so
+    kept the gel margins left of lane 1 and right of the last lane. canvas-pipeline spec §7 drops
+    that gel: a rectangular run is now exactly `left_cm(第 1 道) .. right_cm(最后一道)`. The stored
+    `fig_layers` fixture is therefore stale for the Figure — the Workbench writer (which this check
+    still guards byte for byte) did not change, and the new rule is re-derived from the model here.
+    """
     g = _golden()
     png = base64.b64decode(g["png1_b64"])
     model = _model_rect()
     doc, _doc = _fig_for(model, g["report"], png)
-    _compare_reduced(_reduced(doc), g["fig_layers"], "Figure")
-    assert [a["name"] for a in doc["artboards"]] == [a["name"] for a in g["fig_doc"]["artboards"]]
-    for got, want in zip(doc["artboards"], g["fig_doc"]["artboards"]):
-        for k in ("x0", "y0", "x1", "y1"):
-            assert _near(got["rect"][k], want["rect"][k], 1e-6), (got["name"], k, got["rect"], want["rect"])
+    keep = [i for i, ln in enumerate(model["lanes"], 1) if not ln["trimmed"]]
+    want, gel_w = _expected_segs(model, keep, figure.SPLICE_GAP_CM)
+    first, last = model["lanes"][0], model["lanes"][-1]
+    assert _near(gel_w, sum(ln["right_cm"] - ln["left_cm"] for ln in model["lanes"] if not ln["trimmed"])
+                 + (len(want) - 1) * figure.SPLICE_GAP_CM), gel_w
+    segs = _segs(doc)
+    assert len(segs) == len(want), [n["name"] for n in segs]
+    gx, gy = _clip_anchors(segs[0])[0]
+    for node, seg in zip(segs, want):
+        tl, tr, br, bl = _clip_anchors(node)
+        assert _near((tl[0] - gx) / PT, seg["dst"]) and _near((tr[0] - gx) / PT,
+                                                              seg["dst"] + (seg["t1"] - seg["t0"])), \
+            "%s 的宽度不符合泳道内部规则：%r" % (node["name"], (tl, tr))
+        assert _near((tr[0] - tl[0]) / PT, seg["top_w"]), (node["name"], tr, tl)
+    fig = next(a for a in doc["artboards"] if a["name"] == "Figure")
+    assert _near((fig["rect"]["x1"] - fig["rect"]["x0"]) / PT >= gel_w, True)
     # a rectangle clip must stay a live rectangle (that is what makes the export pixel-identical)
     for node in [n for n in vc_file.lay_children(vc_file.layer_by_name(doc, "gel"))
                  if (n.get("name") or "").startswith("gel seg ")]:
@@ -984,8 +1213,12 @@ CHECKS = (
     check_non_crossing_slant_is_accepted,
     check_validate_quad_rules,
     check_quad_clip_and_seams,
+    check_splice_gap_never_overlaps_trapezoid_strips,
     check_lane_label_sits_at_top_centre,
+    check_lane_angle_none_inherits_global,
     check_strips_keep_the_old_seam_rule,
+    check_spec_10_6_fifteen_lanes_trim_ends,
+    check_spec_10_6_internal_trim_keeps_gap,
     check_rect_render_is_unchanged,
     check_sync_distinguishes_equal_bbox_trapezoids,
     check_io_backwards_compatible,

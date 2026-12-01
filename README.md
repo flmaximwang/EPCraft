@@ -8,11 +8,11 @@ Two agent skills for **electrophoresis gel figures** (SDS-PAGE, agarose), built 
 
 The skills are `epcraft-label` and `epcraft-quantify`. They share one distribution, one `epcraft` executable and one `fig.mw.json` v2 handoff: labeling writes the report, quantification reads it. Neither skill replaces the other, and quantification never opens VectorCraft.
 
-Labeling: detection makes a first guess; each detected ladder band becomes a `band <MW>` line with its molecular weight already attached, so there is no pairing step. Correcting it by dragging lines in VectorCraft is optional, and the agent re-reads your lines and updates everything in place.
+Labeling runs as a **canvas state machine**: four artboards — `Crop` (photo preview + crop frame), `Workbench` (lane separators, integration window, marker and sample bands), `Profiles` (derived curves) and `Figure` (the exported figure) — each holding its own editable state. Each move from one canvas to the next is one command, and `pipeline` chains them from `--entry` to the end, so a hand correction resumes exactly at the stage it belongs to.
 
-1. **Render**: crop, straighten and rescale the gel photo to its real physical size. Seed lanes from the wells and hang the marker's MWs on the ladder bands it detects (in order, at the detected positions). If the ladder lane does not look like a ladder, the figure and MWs are still produced, marked **low confidence** (`marker_confidence` in the document, `low_confidence` in `fig.mw.json`). Write an editable VectorCraft document.
-2. **Edit by hand** on the *Workbench* artboard: drag lane separators, band lines and the top/bottom window. Rename or restyle labels on the *Figure*.
-3. **Sync**: the agent reads the live document, recomputes profiles, bands and molecular weights, updates the Figure and re-exports. Running it twice changes nothing.
+1. **Pipeline**: starting from the photo it creates the document, imports the photo into `Crop`, crops and straightens the gel face to its real physical size, seeds `Workbench` lanes from the wells and hangs the marker's MWs on the ladder bands it detects (in order, at the detected positions), derives `Profiles` and `Figure`, and exports. If the ladder lane does not look like a ladder, the figure and MWs are still produced, marked **low confidence** (`marker_confidence` in the document, `low_confidence` in `fig.mw.json`).
+2. **Edit by hand**: the `Crop` frame (move / rotate / scale) on *Crop*; lane separators, band lines and the top/bottom window on *Workbench*; label text, font, size and angle on the *Figure*.
+3. **Resume from the stage you touched**: `epcraft pipeline DOC --entry=<stage>` re-runs that stage and every stage after it, or the matching `epcraft canvas` / `epcraft crop` / `epcraft workbench` command runs that one transition alone. Each stage writes only its own set of layers, so a stage run twice changes nothing and the lines you dragged are never re-seeded.
 
 Output (three files, same stem):
 
@@ -28,22 +28,23 @@ Built-in data: three epizyme (雅酶) pre-stained marker presets (WJ101, WJ103 i
 
 ## Commands
 
-The public entry point is the single executable `epcraft`, shared by both skills. Commands are grouped by the VectorCraft canvas they work on; every sync refreshes the document and all dependent canvases in one undo step.
+The public entry point is the single executable `epcraft`, shared by both skills. Commands are grouped by the VectorCraft canvas they work on: `canvas` moves state from one canvas to the next, `crop` and `workbench` edit the state inside one canvas, and `pipeline` chains the stages. `export` / `import` move PNGs and canvas JSON in and out.
 
 | Command | Does |
 |---|---|
 | `epcraft launch [DOC] [--port 7797]` | Attach to (or launch) VectorCraft with `--control`; optionally open `DOC`. |
-| `epcraft figure render IMAGE --out DOC ...` | Detect the gel, seed lanes and marker bands, write `DOC`, export the Figure PNG, write the MW report. |
-| `epcraft figure edit DOC ...` | Apply lane inclusion, lane names or marker-lane changes; then sync (alias of `workbench edit`). |
-| `epcraft figure sync DOC ...` | Re-read the live document and refresh the document, PNG and MW report. |
-| `epcraft figure export DOC [--out PATH] [--dpi N] [--background C] [--port 7797]` | Export the `Figure` artboard to PNG (default `<DOC stem>.png`; `--out` must end in `.png`; refuses to overwrite the document; checks run before VectorCraft is contacted). |
-| `epcraft crop probe IMAGE ...` | Probe the photo without writing files or launching the app. |
-| `epcraft crop sync DOC ...` | Re-crop the gel face from a moved Crop frame, then refresh everything. |
-| `epcraft workbench edit DOC ...` | Same as `figure edit`. |
-| `epcraft workbench sync DOC ...` | Same as `figure sync`. |
-| `epcraft workbench export DOC [--out PATH]` | Dump lane geometry, window, marker bands, trim and lane names as JSON (stdout when `--out` is omitted). |
-| `epcraft workbench import DOC --input PATH [--no-sync]` | Validate and apply an exported lane-data JSON to the live document; sync unless `--no-sync`. |
-| `epcraft profile sync DOC ...` | Recompute the Profiles canvas (shared sync handler). |
+| `epcraft pipeline TARGET [--out DOC] [--mode label] [--entry STAGE]` | Run the stages from `--entry` (default `init-canvas`) to the end: detection, canvas transitions, lane work, Profiles, Figure, PNG and MW report. `TARGET` is the photo for `init-canvas`, the document afterwards. Requires VectorCraft on the control port; it never launches the app. |
+| `epcraft canvas init-canvas DOC` | Create the four empty artboards (`Figure`, `Workbench`, `Profiles`, `Crop`) offline; refuses an existing document and does not start VectorCraft. |
+| `epcraft canvas img-to-crop IMAGE --doc DOC ...` | Place the photo on `Crop`; takes the photo detection flags (`--gel-size` on the first run). The document must already be open in a VectorCraft tab. |
+| `epcraft canvas crop-to-workbench DOC` | Crop the gel face from the current `Crop` frame, put it on `Workbench` and seed the lanes and the integration window; marker and sample detection are separate stages. An unchanged crop keeps manual Workbench edits. |
+| `epcraft canvas workbench-to-profile DOC` / `epcraft canvas workbench-to-figure DOC` | Derive `Profiles` / `Figure` from the current `Workbench`; both refresh the MW report. |
+| `epcraft crop detect DOC` / `epcraft crop probe IMAGE ...` | Detect the gel face and place the `Crop` frame / probe the photo without writing files or launching the app. |
+| `epcraft workbench lane-position DOC [--mode auto\|manual] [--positions ...] [--move IDX=DX] [--line IDX=X_TOP,X_BOTTOM]` | Place or recompute lane separators: `auto` re-seeds from the wells, `manual` applies given coordinates or per-line nudges. |
+| `epcraft workbench lane-label DOC [--lanes ...] [--trim-lanes ...] [--label-angle N] [--shift-labels K] [--label N=TEXT]` | Sync lane numbers, names and trimmed marks; never moves the separators. |
+| `epcraft workbench marker-band-detect DOC [--markers ...] [--preset ...] [--lane N]` | Detect the marker ladder and rebuild the `band <MW>` lines. On a Workbench without band lines the candidate lanes (`lanes.json` `marker_lanes`, then the marker preset's `marker_lane`) are tried in order and the first one passing the gate wins; afterwards only `ep-meta.marker_lane` is used unless `--lane N` names another lane. |
+| `epcraft workbench sample-band-detect DOC [--reset-peaks [N ...]]` | Rebuild the sample band ticks. `--reset-peaks` drops the hand edits of the given lanes (no numbers = every lane; flag omitted = keep them). |
+| `epcraft export DOC --canvas {crop,workbench,profile,figure,all} [--format png\|json] [--out PATH] [--dpi N] [--background C]` | Export a canvas as PNG (default `figure` → `<DOC stem>.png`) or, for `crop` / `workbench`, as its JSON form. |
+| `epcraft import DOC --canvas {crop,workbench} --input PATH` | Validate and apply an exported canvas JSON; never runs a downstream stage. |
 | `epcraft densitometry measure REPORT [--out DENS] ...` | Measure every band's area on two baselines from `fig.mw.json`; writes `fig.dens.json` next to it. |
 | `epcraft densitometry curve --dens DENS --std ...` | Fit the standard curve from the standard lanes; writes `fig.curve.json`. |
 | `epcraft densitometry quantify --dens DENS --curve CURVE ...` | Map each sample band's area to mass; writes `fig.quant.json`. |
@@ -52,32 +53,58 @@ The public entry point is the single executable `epcraft`, shared by both skills
 | `epcraft densitometry plot-curve --curve CURVE ...` | Render the standard curve, residuals and (with `--quant`) the sample points, standalone; writes `fig.curve.png`. |
 | `epcraft doctor` / `epcraft selftest` | Environment check / offline smoke check for the installed package. |
 
-`sync` accepts `--port 7797`, `--dpi 300`, `--dry-run`, `--reset-peaks [N ...]` and `--reset-marker [--lane N]`; `render` keeps all its detection and layout flags (see the [label manual](skills/epcraft-label/SKILL.md)). Exit code `0` = success, `2` = expected user/environment error (message on stderr, no traceback).
+All stage commands accept `--port 7797` and `--dpi` (defaults to the value remembered in `ep-meta`, 300 on a new document); photo detection flags belong to `crop detect`, `canvas img-to-crop` (and `crop probe`), marker and lane flags to `canvas crop-to-workbench`, `workbench lane-label` and `workbench marker-band-detect` (see the [label manual](skills/epcraft-label/SKILL.md)). Exit code `0` = success, `2` = expected user/environment error (message on stderr, no traceback).
 
-`sync --reset-marker` re-detects the marker ladder on the current image instead of reusing the band lines drawn at render time: it takes the top-N most prominent local minima of the marker lane (same `profiles.pick_marker` gates as render), rebuilds every `band <MW>` line at their positions, prints the old vs new `y` per band plus the gate diagnostics, and then refreshes labels, Profiles, `fig.png` and `fig.mw.json` in the same undo step. Use it after moving the Crop frame or editing lane geometry — the y of the whole ladder shifts with the gel and the normal sync can only snap existing lines within 0.06 cm. `--lane N` re-detects lane N and makes it the new marker lane; without it the lane recorded in `ep-meta.marker_lane` is used. A failed gate does not abort: the bands are still rebuilt and `ep-meta.marker_confidence` marks the result as low confidence. When the detection matches the current lines exactly, nothing is written (`0 个改动`).
+`epcraft workbench marker-band-detect DOC` re-detects the marker ladder on the current gel face instead of reusing the band lines drawn at crop time: it takes the top-N most prominent local minima of the marker lane (same `profiles.pick_marker` gates as detection), rebuilds every `band <MW>` line at their positions, prints the old vs new `y` per band plus the gate diagnostics, and refreshes labels, Profiles, `fig.png` and `fig.mw.json` in the same undo step. Use it after moving the Crop frame or editing lane geometry — the y of the whole ladder shifts with the gel, and the other stages only snap existing lines within 0.06 cm. `--lane N` re-detects lane N and makes it the new marker lane; without it the lane recorded in `ep-meta.marker_lane` is used. A failed gate does not abort: the bands are still rebuilt and `ep-meta.marker_confidence` marks the result as low confidence. When the detection matches the current lines exactly, nothing is written (`0 个改动`). `epcraft workbench sample-band-detect DOC [--reset-peaks [N ...]]` is the matching command for sample bands: it drops the hand edits on the named lanes (none = every lane) and rebuilds their ticks from pure auto detection.
 
-**Densitometry is the whole tool surface of `epcraft-quantify` and touches no other file.** Its six `epcraft densitometry` commands (short alias `epcraft dens`: `measure`, `curve`, `quantify`, `plot`, `plot-bands`, `plot-curve`) read the `fig.mw.json` that `render` / `sync` already wrote and write **sibling** JSON/PNG files next to it — `fig.dens.json`, `fig.curve.json`, `fig.quant.json`, `fig.bands.png`, `fig.curve.png`. They never launch VectorCraft, never modify `fig.vectorcraft`, and never rewrite `fig.png` or `fig.mw.json`: the three-file render output is exactly what it was. `plot` is the one to run: it draws the overlay and the curve together, labels the standards from the fit itself, and keeps the two pictures in step. `plot-bands` and `plot-curve` remain for standalone use and for troubleshooting one picture at a time. The chain is meant to be inspected between the steps, so each command reads the previous file and a bad window or a bent fit is caught before the next one runs. `--std` names the standard lanes (`2=20` = that lane's strongest band, `3:2=10` = the second band from the top, `4:*=5` = the lane total, `2=0` = a blank standard lane). A blank standard lane belongs in the fit only as its zero point: it has no detected band to integrate, so it inherits its window from the measured single-band standards in the same `--std` list, it is measured on its own profile, its residual is left empty (`—`), and `--fit power` refuses it — blank standards imply `--fit linear` (`--std "2=0,3=0.125,4=0.25"`); mass `0` on a lane that *does* show bands is refused. A band whose area falls outside the standard range gets no mass (`mass: null`, `out_of_range: true`) — below the range that means loading more or concentrating, above it loading less — and `quantify` leaves the mass blank. With `--quant`, `plot` (or `plot-curve` alone) shows those bands at their measured areas on the dashed model extensions, with `extrapolated sample` in the legend.
+**Densitometry is the whole tool surface of `epcraft-quantify` and touches no other file.** Its six `epcraft densitometry` commands (short alias `epcraft dens`: `measure`, `curve`, `quantify`, `plot`, `plot-bands`, `plot-curve`) read the `fig.mw.json` that `pipeline` already wrote and write **sibling** JSON/PNG files next to it — `fig.dens.json`, `fig.curve.json`, `fig.quant.json`, `fig.bands.png`, `fig.curve.png`. They never launch VectorCraft, never modify `fig.vectorcraft`, and never rewrite `fig.png` or `fig.mw.json`: the three-file labeling output is exactly what it was. `plot` is the one to run: it draws the overlay and the curve together, labels the standards from the fit itself, and keeps the two pictures in step. `plot-bands` and `plot-curve` remain for standalone use and for troubleshooting one picture at a time. The chain is meant to be inspected between the steps, so each command reads the previous file and a bad window or a bent fit is caught before the next one runs. `--std` names the standard lanes (`2=20` = that lane's strongest band, `3:2=10` = the second band from the top, `4:*=5` = the lane total, `2=0` = a blank standard lane). A blank standard lane belongs in the fit only as its zero point: it has no detected band to integrate, so it inherits its window from the measured single-band standards in the same `--std` list, it is measured on its own profile, its residual is left empty (`—`), and `--fit power` refuses it — blank standards imply `--fit linear` (`--std "2=0,3=0.125,4=0.25"`); mass `0` on a lane that *does* show bands is refused. A band whose area falls outside the standard range gets no mass (`mass: null`, `out_of_range: true`) — below the range that means loading more or concentrating, above it loading less — and `quantify` leaves the mass blank. With `--quant`, `plot` (or `plot-curve` alone) shows those bands at their measured areas on the dashed model extensions, with `extrapolated sample` in the legend.
 
 ### Staged workflow
 
-`epcraft workflow` exposes each canvas transition separately. Start a document, import the photo, adjust its Crop frame in VectorCraft, then seed Workbench. After editing lanes or bands, refresh Profiles and Figure independently and export the Figure canvas as PNG:
+`epcraft` exposes the pipeline at two levels. `epcraft canvas <transition>` moves state from one canvas to the next, `epcraft crop` / `epcraft workbench` edit the state inside one canvas, and `epcraft pipeline` runs the stages from `--entry` to the end. The one-shot run needs VectorCraft already listening on the control port (`epcraft launch` starts it; `pipeline` never launches the app):
 
 ```bash
-epcraft workflow init-canvas fig.vectorcraft
-epcraft workflow img-to-crop photo.jpg --doc fig.vectorcraft \
-    --gel-size src/epcraft/data/gel_size.json
-epcraft workflow crop-to-workbench fig.vectorcraft \
-    --markers src/epcraft/data/markers.json --preset 1 --lanes lanes.json
-epcraft workflow workbench-to-profile fig.vectorcraft
-epcraft workflow workbench-to-figure fig.vectorcraft
-epcraft workflow export fig.vectorcraft --out fig.png --dpi 300
+epcraft launch
+epcraft pipeline photo.jpg --gel-size src/epcraft/data/gel_size.json \
+    --markers src/epcraft/data/markers.json --preset 1 --lanes lanes.json \
+    --trim-lanes 1,15
 ```
 
-`init-canvas` creates empty `Figure`, `Workbench`, `Profiles` and `Crop` canvases. `img-to-crop` takes the same detection flags as `crop probe`, including the required `--gel-size`. `crop-to-workbench` takes marker and lane configuration, `--trim-lanes`, label angles and `--profiles stack|strips`. It seeds the Workbench from the edited crop; running it again reseeds that canvas. Each derived-canvas command reads the current Workbench and updates its target. PNG export runs only with `workflow export`, which uses the same Figure selection and output protection as `figure export`. All stages accept `--port`; the derived-canvas commands also accept `--dry-run` and `--reset-peaks [N ...]`.
+That writes `fig.vectorcraft` (default = the photo's directory and stem), exports `fig.png` at `--dpi` (default 300) and writes `fig.mw.json`; a second identical run reports every stage as 0 changes. Values given once (`--gel-size`, `--markers`, `--preset`, `--lanes`, `--trim-lanes`, `--dpi`) are remembered in `ep-meta`, so later stages reuse them and an explicit flag on a later run overrides and updates them.
+
+After a hand fix, resume from the stage that owns what you changed — every stage touches only its own layers:
+
+```bash
+# Move the green Crop frame in VectorCraft, then re-crop and reseed Workbench:
+epcraft pipeline fig.vectorcraft --entry=crop-to-workbench
+# Drag lane separators, then rebuild the names/trim marks without touching them:
+epcraft pipeline fig.vectorcraft --entry=lane-label
+```
+
+The stage names are `init-canvas`, `img-to-crop`, `crop`, `crop-to-workbench`, `lane-position`, `lane-label`, `marker-band-detect`, `sample-band-detect`, `workbench-to-profile`, `workbench-to-figure` and `export`; `--entry` defaults to `init-canvas`, and only `init-canvas` accepts `--out` (later entries take the document as the target, and `--entry=img-to-crop` also needs `--image <photo>`). The same stages are callable one at a time:
+
+```bash
+epcraft canvas init-canvas fig.vectorcraft
+epcraft launch fig.vectorcraft
+epcraft canvas img-to-crop photo.jpg --doc fig.vectorcraft \
+    --gel-size src/epcraft/data/gel_size.json
+epcraft crop detect fig.vectorcraft
+epcraft canvas crop-to-workbench fig.vectorcraft \
+    --markers src/epcraft/data/markers.json --preset 1
+epcraft workbench lane-position fig.vectorcraft --mode auto
+epcraft workbench lane-label fig.vectorcraft --lanes lanes.json --trim-lanes 1,15
+epcraft workbench marker-band-detect fig.vectorcraft
+epcraft workbench sample-band-detect fig.vectorcraft
+epcraft canvas workbench-to-profile fig.vectorcraft
+epcraft canvas workbench-to-figure fig.vectorcraft
+epcraft export fig.vectorcraft --canvas figure --out fig.png --dpi 300
+```
+
+`canvas init-canvas` creates the empty `Figure`, `Workbench`, `Profiles` and `Crop` canvases offline and refuses an existing document. `canvas img-to-crop` takes the same detection flags as `crop probe`, with `--gel-size` on the first run, and needs that document already open in a VectorCraft tab. `canvas crop-to-workbench` crops the gel face from the current frame and seeds the Workbench. It preserves manual Workbench edits when the crop, photo and geometry are unchanged. Each `canvas workbench-to-*` transition reads the current Workbench and updates its target, and both refresh the MW report. `export --canvas figure` uses the Figure selection and output protection that `--canvas all`, `--canvas crop|workbench|profile` and `import --canvas crop|workbench` share (see the [spec](docs/specs/canvas-pipeline.md) §8).
 
 ## Install
 
-Both skills require Python 3.9+. **Labeling** also needs [ImageMagick 7](https://imagemagick.org) (`brew install imagemagick`) and [VectorCraft](https://github.com/storytold/vectorcraft) 0.14.x. **Quantification** uses the standard library for `measure`, `curve` and `quantify`. Its two PNG commands use headless Matplotlib, installed through the optional `[plot]` extra.
+Both skills require Python 3.9+. **Labeling** also needs [ImageMagick 7](https://imagemagick.org) (`brew install imagemagick`) and [VectorCraft](https://github.com/storytold/vectorcraft) 0.25.1 or 0.14.x. On 0.25.1, `epcraft launch` manages the control token. To attach to an independently started instance, configure the same `VECTORCRAFT_CONTROL_TOKEN_FILE` or `VECTORCRAFT_CONTROL_TOKEN` for VectorCraft and EPCraft. **Quantification** uses the standard library for `measure`, `curve` and `quantify`. Its two PNG commands use headless Matplotlib, installed through the optional `[plot]` extra.
 
 Clone the repository and symlink **both** skills into your agent's skills directory — they share one CLI, so install once and pick the skill per task:
 

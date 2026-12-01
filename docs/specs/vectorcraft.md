@@ -193,6 +193,8 @@ Only stage 1 (the gel face) still comes from the old pipeline. The Workbench is 
 
 ## 9. Commands
 
+**The command table has moved.** This section is kept as history of the original `render` / `sync` / `probe` surface; the current command tree (`launch`, `pipeline`, `canvas`, `crop`, `workbench`, `export`, `import`, `densitometry`) is specified in [`canvas-pipeline.md`](canvas-pipeline.md) §4–§5, which supersedes the `workflow` group and the flat per-canvas commands below.
+
 ```bash
 epcraft render IMG.jpeg --gel-size data/gel_size.json --markers data/markers.json --preset N \
     --lanes lanes.json [--trim-lanes 1,2] [--dpi 300] [--port 7797] --out fig.vectorcraft

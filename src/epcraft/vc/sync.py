@@ -279,8 +279,8 @@ def _create(client, sp, document):
         m = _compose((s, 0.0, 0.0, s, ix, iy), _invert(src["kind"]["xf"]))
         img = ex("object.transform", {"ids": [src["id"]], "matrix": list(m), "copy": True})["ids"][0]
         x, y, w, h = sp["rect"]
-        rect = ex("path.create", {"anchors": [{"x": x, "y": y}, {"x": x + w, "y": y},
-                                              {"x": x + w, "y": y + h}, {"x": x, "y": y + h}],
+        corners = sp.get("quad") or [(x, y), (x + w, y), (x + w, y + h), (x, y + h)]
+        rect = ex("path.create", {"anchors": [{"x": px, "y": py} for px, py in corners],
                                   "closed": True})["id"]
         return ex("object.clippingMask.make", {"ids": [rect, img]})["id"]
     raise vc_control.VCError("未知规格 kind=%r（%r）" % (k, sp.get("name")))

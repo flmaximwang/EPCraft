@@ -1,149 +1,392 @@
-"""Offline checks for the staged workflow command and canvas isolation."""
-import contextlib
-import io
+"""Offline checks for the top-level `export` / `import` commands (spec §8 / §10.8).
+
+Covers the path preflight (document / photo / JSON aliases, hardlinks, directories, missing
+parents, sibling outputs), the four DPI rules, the live-Crop snapshot, validated Crop import
+through `document.commit_document`, and the Workbench import that reuses `workbench_io` +
+`vc.sync` as one undo step without running any downstream stage.
+
+No VectorCraft process: the control-port client and document helpers are patched.
+"""
+import json
 import os
 import tempfile
+import types
 
 from epcraft.cli import gel_photo
-from .test_cli import _FakeClient, _patched, _run
-from epcraft.cli import canvas as canvas_cli
+from epcraft.gel import mw
+from epcraft.figure import workbench_io
+from epcraft.vc import sync as sync_exec
+from epcraft.workflow import document as wdoc
+from epcraft.workflow import export as wexport
+from .test_cli import _patched, _run
 
 
-STAGES = ("init-canvas", "img-to-crop", "crop-to-workbench",
-          "workbench-to-profile", "workbench-to-figure", "export")
+PNG_HEAD = b"\x89PNG test"
 
 
-def test_workflow_parser():
-    parser = gel_photo.build_parser(canvas=True)
-    for stage in STAGES:
-        argv = ["workflow", stage]
-        argv += ["photo.jpg", "--doc", "fig.vectorcraft"] if stage == "img-to-crop" else ["fig.vectorcraft"]
-        args = parser.parse_args(argv)
-        assert args.cmd == "workflow" and args.action == stage
-        assert args.doc == "fig.vectorcraft" and args.dpi == 300 and args.port == 7797
-    with contextlib.redirect_stderr(io.StringIO()):
-        try:
-            parser.parse_args(["workflow"])
-        except SystemExit as error:
-            assert error.code == 2
-        else:
-            raise AssertionError("workflow requires a stage")
-    # The module's automatic public/legacy parser selection recognizes workflow.
-    from epcraft.cli import workflow as workflow_cli
-    with _patched(workflow_cli, "cmd_init_canvas", lambda args: 0):
-        assert _run(["workflow", "init-canvas", "x.vectorcraft"], canvas=None)[0] == 0
+class _Client:
+    """最小活文档客户端：记下导出 / 保存 / 命令序列。"""
+
+    def __init__(self, boards=("Figure", "Crop", "Workbench", "Profiles"), document=None):
+        self.boards = [{"name": n} for n in boards]
+        self.document = document if document is not None else {"doc": True}
+        self.exports = []
+        self.saved = []
+        self.commands = []
+
+    def inspect(self, depth=0):
+        return {"artboards": self.boards}
+
+    def export_png(self, path, artboard, dpi, background="white"):
+        self.exports.append((os.path.basename(path), artboard, dpi, background))
+        with open(path, "wb") as stream:
+            stream.write(PNG_HEAD)
+        return 10, 20, dpi
+
+    def execute(self, command, params=None):
+        self.commands.append((command, params or {}))
+        return {}
+
+    def call(self, command, params=None):
+        self.commands.append((command, params or {}))
+        return {}
+
+    def document_json(self):
+        return self.document
+
+    def save(self, path):
+        self.saved.append(path)
+        return {}, {}
 
 
-def test_workflow_export():
-    with tempfile.TemporaryDirectory() as tmp:
-        doc = os.path.join(tmp, "fig.vectorcraft")
-        with open(doc, "wb") as stream:
-            stream.write(b"original")
-        client = _FakeClient(artboards=[{"name": "Crop"}, {"name": "Profiles"}, {"name": "Figure"}])
-        with _patched(canvas_cli.vc_control, "connect", lambda *a, **k: (client, False)), \
-                _patched(canvas_cli, "_ensure_open", lambda *a: 0):
-            rc, out, err = _run(["workflow", "export", doc, "--dpi", "600"])
-            assert rc == 0, (out, err)
-            assert client.exported == [(os.path.splitext(doc)[0] + ".png", 2, 600, "white")]
-            for flags in (["--out", doc], ["--dpi", "0"]):
-                rc, _, err = _run(["workflow", "export", doc] + flags)
-                assert rc == 2 and "Traceback" not in err
-            assert len(client.exported) == 1
+def _env(td, meta=None, boards=("Figure", "Crop", "Workbench", "Profiles")):
+    doc = os.path.join(td, "fig.vectorcraft")
+    with open(doc, "wb") as stream:
+        stream.write(b"original document")
+    photo = os.path.join(td, "photo.jpg")
+    with open(photo, "wb") as stream:
+        stream.write(b"photo")
+    meta = dict(meta or {"dpi": 200, "photo": photo,
+                         "gel": {"width_cm": 8.6, "height_cm": 6.25},
+                         "crop": {"photo_size": [1000, 800], "frame_px": [[10, 10], [300, 10],
+                                                                         [300, 220], [10, 220]]}})
+    builder = {"top": {"document": {"artboards": [], "layers": []}}, "blobs": {}}
+    client = _Client(boards=boards)
+    return doc, photo, meta, builder, client
+
+
+def _export(doc, **overrides):
+    args = types.SimpleNamespace(doc=doc, canvas_name="figure", format="png", out=None,
+                                 dpi=None, background="white", port=7797)
+    vars(args).update(overrides)
+    return args
+
+
+def _patch_export(meta, builder, client, document=None):
+    """把 cmd_export 依赖的读盘 / 活文档入口换成假对象。"""
+    return [
+        _patched(wdoc, "load_builder", lambda path: builder),
+        _patched(wdoc, "load_meta", lambda obj: meta),
+        _patched(wdoc, "live_document",
+                 lambda port, path, open_if_missing=True: (client, document or client.document, {})),
+        _patched(wexport, "_report", lambda document, blobs: {"lanes": [], "notes": []}),
+        _patched(mw, "write_v2", lambda report, path: open(path, "w", encoding="utf-8").write("{}")),
+    ]
+
+
+def _run_patched(patches, func):
+    try:
+        for patch in patches:
+            patch.__enter__()
+        return func()
+    finally:
+        for patch in reversed(patches):
+            patch.__exit__(None, None, None)
+
+
+def test_export_all_dpi_rules():
+    with tempfile.TemporaryDirectory() as td:
+        doc, _photo, meta, builder, client = _env(td)
+        with _patched(wdoc, "load_builder", lambda path: builder), \
+                _patched(wdoc, "load_meta", lambda obj: meta), \
+                _patched(wdoc, "live_document",
+                         lambda port, path, open_if_missing=True: (client, client.document, {})), \
+                _patched(wexport, "_report", lambda document, blobs: {"lanes": [], "notes": []}), \
+                _patched(mw, "write_v2",
+                         lambda report, path: open(path, "w", encoding="utf-8").write("{}")):
+            assert wexport.cmd_export(_export(doc, canvas_name="all")) == 0
+        # 四张图：figure 缺省 300，其它画板缺省 ep-meta.dpi=200；画板按名字找（可重排）
+        assert client.exports == [
+            ("fig.png", 0, 300, "white"),
+            ("fig.crop.png", 1, 200, "white"),
+            ("fig.workbench.png", 2, 200, "white"),
+            ("fig.profile.png", 3, 200, "white"),
+        ], client.exports
+        assert os.path.isfile(os.path.join(td, "fig.mw.json"))
+        with open(os.path.join(td, "fig.mw.json"), encoding="utf-8") as stream:
+            assert stream.read() == "{}"
         with open(doc, "rb") as stream:
-            assert stream.read() == b"original"
+            assert stream.read() == b"original document", "export 不该改文档"
+        assert client.saved == []
 
 
-def test_workflow_init():
-    from epcraft.workflow import start as workflow_start
-    from epcraft.vc import file as vc_file
-    from epcraft.figure import workbench
-    with tempfile.TemporaryDirectory() as tmp:
-        doc = os.path.join(tmp, "new.vectorcraft")
-        client = _FakeClient()
-        with _patched(workflow_start.vc_control, "connect", lambda *a, **k: (client, False)):
-            rc, out, err = _run(["workflow", "init-canvas", doc])
-            assert rc == 0, (out, err)
-            top, blobs = vc_file.read(doc)
-            document = top["document"]
-            assert [a["name"] for a in document["artboards"]] == list(workflow_start.BOARDS)
-            assert not blobs
-            assert [layer["name"] for layer in document["layers"]] == [row[0] for row in workbench.LAYERS]
-            for layer in document["layers"]:
-                if layer["name"] != "ep-meta":
-                    assert vc_file.lay_children(layer) == []
-            assert workflow_start.load_meta(document)["stage"] == "init-canvas"
-            with open(doc, "rb") as stream:
-                original = stream.read()
-            rc, _, err = _run(["workflow", "init-canvas", doc])
-            assert rc == 2 and "Traceback" not in err
-            with open(doc, "rb") as stream:
-                assert stream.read() == original
-            assert not os.path.exists(os.path.join(tmp, "new.png"))
-            invalid = os.path.join(tmp, "invalid.vectorcraft")
-            rc, _, err = _run(["workflow", "init-canvas", invalid, "--dpi", "0"])
-            assert rc == 2 and "Traceback" not in err
-            assert not os.path.exists(invalid)
-            rc, _, err = _run(["workflow", "img-to-crop", "missing.jpg", "--doc", doc])
-            assert rc == 2 and "Traceback" not in err
-            with open(doc, "rb") as stream:
-                assert stream.read() == original
+def test_export_all_explicit_dpi_wins():
+    with tempfile.TemporaryDirectory() as td:
+        doc, _photo, meta, builder, client = _env(td)
+        _run_patched(_patch_export(meta, builder, client),
+                     lambda: wexport.cmd_export(_export(doc, canvas_name="all", dpi=150)))
+        assert [item[2] for item in client.exports] == [150, 150, 150, 150], client.exports
+        # 单张非 figure 画板也一样：显式值覆盖 ep-meta.dpi
+        with _patched(wdoc, "load_builder", lambda path: builder), \
+                _patched(wdoc, "load_meta", lambda obj: meta), \
+                _patched(wdoc, "live_document",
+                         lambda port, path, open_if_missing=True: (client, client.document, {})):
+            assert wexport.cmd_export(_export(doc, canvas_name="crop", dpi=90)) == 0
+        assert client.exports[-1] == ("fig.crop.png", 1, 90, "white"), client.exports[-1]
 
 
-def test_workflow_stage_isolation():
-    from epcraft.workflow import stages
-    document = {"artboards": [{"name": name} for name in ("Crop", "Profiles", "Workbench", "Figure")],
-                "layers": [{"name": name, "kind": {"children": [{"id": i, "kind": {}}]}}
-                           for i, name in enumerate(("gel", "labels", "profiles", "lanes", "sample bands", "ep-meta"), 10)]}
-    planned = [{"op": "artboard", "index": 0}, {"op": "artboard", "index": 2},
-               {"op": "create", "layer": "gel"}, {"op": "move", "id": 11},
-               {"op": "delete", "id": 12}, {"op": "create", "layer": "profiles"},
-               {"op": "stroke", "id": 13}, {"op": "delete", "id": 14},
-               {"op": "set_text", "id": 15, "text": "{}"}]
-
-    def plan(canonical, model, report, layout=None):
-        assert [a["name"] for a in canonical["artboards"]] == list(stages._CANON_BOARDS)
-        return planned, {}
-
-    with _patched(stages.figure, "plan_sync", plan):
-        ops, _ = stages._plan(None, document, {}, {}, "stack")
-    assert [op["index"] for op in ops if op["op"] == "artboard"] == [3, 1]
-    profile = stages._stage_filter(ops, document, "profile")
-    figure = stages._stage_filter(ops, document, "figure")
-    assert profile == [ops[1], ops[4], ops[5], ops[8]]
-    assert figure == [ops[0], ops[2], ops[3], ops[8]]
-    assert [a["name"] for a in document["artboards"]] == ["Crop", "Profiles", "Workbench", "Figure"]
-    # No Workbench stroke/delete reaches either derived canvas transition.
-    assert all(op.get("id") not in (13, 14) for op in profile + figure)
+def test_export_reordered_artboards_use_names():
+    client = _Client(boards=("Profiles", "Figure", "Workbench", "Crop"))
+    assert wexport._board_index(client, "Figure") == 1
+    assert wexport._board_index(client, "Crop") == 3
+    try:
+        wexport._board_index(client, "Missing")
+    except RuntimeError as error:
+        assert "Missing" in str(error) and "Profiles" in str(error), str(error)
+    else:
+        raise AssertionError("缺画板却没报错")
+    twice = _Client(boards=("Figure", "Figure"))
+    try:
+        wexport._board_index(twice, "Figure")
+    except RuntimeError as error:
+        assert "2" in str(error), str(error)
+    else:
+        raise AssertionError("重复画板却没报错")
 
 
-def test_workflow_refresh_figure_pixels():
-    from epcraft.workflow import stages
-    image_kind = {"type": "image", "key": "current", "width": 200, "height": 150,
-                  "xf": [0.5, 0, 0, 0.5, 20, 30]}
-    stale_kind = dict(image_kind, key="previous")
-    document = {"artboards": [{"name": name} for name in stages._CANON_BOARDS],
-                "layers": [{"name": "gel", "kind": {"children": [
-                    {"id": 1, "name": "gel", "kind": image_kind},
-                    {"id": 2, "name": "gel seg 1", "kind": {"children": [
-                        {"id": 3, "kind": stale_kind}]}}]}}]}
+def test_export_preflight_is_all_or_nothing():
+    with tempfile.TemporaryDirectory() as td:
+        doc, photo, meta, builder, client = _env(td)
+        # 报告路径与照片是硬链接：必须在写任何 PNG 之前拒绝
+        os.link(photo, os.path.join(td, "fig.mw.json"))
+        import contextlib
+        with contextlib.ExitStack() as stack:
+            for patch in _patch_export(meta, builder, client):
+                stack.enter_context(patch)
+            try:
+                wexport.cmd_export(_export(doc, canvas_name="all"))
+            except ValueError as error:
+                assert "fig.mw.json" in str(error), str(error)
+            else:
+                raise AssertionError("报告路径指向照片却没有被拒")
+            assert client.exports == [], "预检失败前不应导出任何 PNG"
+            for bad, needle in ((doc, "输入文件"), (photo, "输入文件"),
+                                (td, "目录"), (os.path.join(td, "no", "x.png"), "目录不存在")):
+                try:
+                    wexport.cmd_export(_export(doc, out=bad))
+                except ValueError as error:
+                    assert needle in str(error), (bad, str(error))
+                else:
+                    raise AssertionError("%r 该被拒绝" % (bad,))
+        assert client.exports == [], "所有拒绝都发生在导出之前"
 
-    def plan(canonical, model, report, layout=None):
-        children = canonical["layers"][0]["kind"]["children"]
-        assert [n["id"] for n in children] == [1], "stale clip must be absent when generating replacements"
-        return [{"op": "create", "layer": "gel", "spec": {"key": "current"}}], {}
 
-    with _patched(stages.figure, "plan_sync", plan):
-        ops, _ = stages._plan(None, document, {}, {}, "stack", rebuild_stale_gel=True)
-    assert ops[0] == {"op": "delete", "id": 2}
-    assert ops[1]["spec"]["key"] == "current"
-    assert len(document["layers"][0]["kind"]["children"]) == 2, "planning must preserve source document"
-    stale_kind["key"] = "current"
-    assert stages._stale_gel_segs(document, {}) == [], "fresh segments should be kept"
+def test_export_hardlink_alias_refused():
+    with tempfile.TemporaryDirectory() as td:
+        doc, photo, meta, builder, client = _env(td)
+        alias = os.path.join(td, "alias.png")
+        os.link(photo, alias)
+        with _patched(wdoc, "load_builder", lambda path: builder), \
+                _patched(wdoc, "load_meta", lambda obj: meta), \
+                _patched(wdoc, "live_document",
+                         lambda port, path, open_if_missing=True: (client, client.document, {})):
+            for target in (alias, doc, photo):
+                try:
+                    wexport.cmd_export(_export(doc, out=target))
+                except ValueError as error:
+                    assert "输入文件" in str(error), (target, str(error))
+                else:
+                    raise AssertionError("%s 是输入的别名却没有被拒" % target)
+        assert client.exports == []
+
+
+def test_crop_json_snapshot_uses_live_frame():
+    with tempfile.TemporaryDirectory() as td:
+        doc, _photo, meta, builder, client = _env(td)
+        live_frame = [[100.0, 100.0], [600.0, 100.0], [600.0, 250.0], [100.0, 250.0]]
+        seen = {}
+
+        def read_frame(document, doc_meta, face_aspect):
+            seen["face_aspect"] = face_aspect
+            return live_frame, []
+
+        target = os.path.join(td, "live.crop.json")
+        with _patched(wdoc, "load_builder", lambda path: builder), \
+                _patched(wdoc, "load_meta", lambda obj: meta), \
+                _patched(wdoc, "live_document",
+                         lambda port, path, open_if_missing=True: (client, client.document, {})), \
+                _patched(wexport.crop_geom, "read_frame", read_frame):
+            assert wexport.cmd_export(_export(doc, canvas_name="crop", format="json",
+                                              out=target)) == 0
+        with open(target, encoding="utf-8") as stream:
+            data = json.load(stream)
+        assert data["schema"] == "ep-craft-crop-frame" and data["version"] == 1
+        assert data["frame_px"] == live_frame, data
+        assert data["crop"]["photo_size"] == [1000, 800], data
+        assert data["crop"]["frame_px"] == live_frame, data
+        assert data["dpi"] == 200, data
+        assert abs(seen["face_aspect"] - 6.25 / 8.6) < 1e-9, seen
+
+
+def test_crop_json_refuses_bad_live_frame():
+    with tempfile.TemporaryDirectory() as td:
+        doc, _photo, meta, builder, client = _env(td)
+        target = os.path.join(td, "bad.crop.json")
+        with _patched(wdoc, "load_builder", lambda path: builder), \
+                _patched(wdoc, "load_meta", lambda obj: meta), \
+                _patched(wdoc, "live_document",
+                         lambda port, path, open_if_missing=True: (client, client.document, {})), \
+                _patched(wexport.crop_geom, "read_frame", lambda d, m, a: (None, ["框坏了"])):
+            try:
+                wexport.cmd_export(_export(doc, canvas_name="crop", format="json", out=target))
+            except RuntimeError as error:
+                assert "框坏了" in str(error), str(error)
+            else:
+                raise AssertionError("坏框却写出了 JSON")
+        assert not os.path.exists(target)
+
+
+def _crop_data(frame, size0=(1000, 800), dpi=200):
+    return {"schema": "ep-craft-crop-frame", "version": 1,
+            "crop": {"photo_size": list(size0)},
+            "frame_px": frame, "dpi": dpi}
+
+
+def _import_env(td, meta):
+    doc, photo, meta, _builder, client = _env(td, meta=meta)
+    data = _crop_data([[100, 100], [600, 100], [600, 463.4], [100, 463.4]])
+    path = os.path.join(td, "crop.json")
+    with open(path, "w", encoding="utf-8") as stream:
+        json.dump(data, stream)
+    return doc, path, client
+
+
+def test_import_crop_validates_then_commits():
+    with tempfile.TemporaryDirectory() as td:
+        doc, input_path, client = _import_env(td, None)
+        meta = {"dpi": 200, "gel": {"width_cm": 8.6, "height_cm": 6.25},
+                "crop": {"photo_size": [1000, 800]}}
+        builder = {"top": {"document": {"artboards": [], "layers": []}}}
+        calls = {"commit": 0, "set_meta": None, "replaced": None}
+        with _patched(wdoc, "load_builder", lambda path: builder), \
+                _patched(wdoc, "load_meta", lambda obj: meta), \
+                _patched(wdoc, "prepare_write", lambda port, path: client), \
+                _patched(wdoc, "require_init", lambda doc: None), \
+                _patched(wdoc, "frame_to_pt", lambda document, frame, size0: [[0, 0]] * 4), \
+                _patched(wdoc, "replace_layer_objects",
+                         lambda doc, name, nodes: calls.update(replaced=(name, nodes))), \
+                _patched(wdoc, "set_meta", lambda doc, data: calls.update(set_meta=dict(data))), \
+                _patched(wdoc, "commit_document",
+                         lambda c, b, p: calls.update(commit=calls["commit"] + 1)), \
+                _patched(wexport.vc_file, "rect", lambda *a, **k: {"kind": "rect"}):
+            assert wexport.cmd_import(_export(doc, canvas_name="crop", input=input_path)) == 0
+        assert calls["commit"] == 1, calls
+        assert calls["replaced"][0] == "crop" and calls["replaced"][1] == [{"kind": "rect"}]
+        assert calls["set_meta"]["crop"]["frame_px"][2] == [600.0, 463.4]
+        assert calls["set_meta"]["crop"]["photo_size"] == [1000, 800]
+        assert calls["set_meta"]["dpi"] == 200
+
+
+def test_import_crop_rejects_before_commit():
+    with tempfile.TemporaryDirectory() as td:
+        doc, input_path, client = _import_env(td, None)
+        meta = {"dpi": 200, "gel": {"width_cm": 8.6, "height_cm": 6.25},
+                "crop": {"photo_size": [1000, 800]}}
+        builder = {"top": {"document": {"artboards": [], "layers": []}}}
+        calls = {"commit": 0}
+        cases = [
+            # 照片尺寸与目标文档不同
+            (_crop_data([[100, 100], [600, 100], [600, 463.4], [100, 463.4]],
+                        size0=(900, 700)), "照片尺寸"),
+            # 高宽比与预设不符（正方形）
+            (_crop_data([[100, 100], [600, 100], [600, 600], [100, 600]]), "高宽比"),
+            # 角点跑到照片外（保持预设比例，先通过形状校验）
+            (_crop_data([[-50, 100], [450, 100], [450, 463.4], [-50, 463.4]]), "超出照片范围"),
+        ]
+        with _patched(wdoc, "load_builder", lambda path: builder), \
+                _patched(wdoc, "load_meta", lambda obj: meta), \
+                _patched(wdoc, "prepare_write", lambda port, path: client), \
+                _patched(wdoc, "require_init", lambda doc: None), \
+                _patched(wdoc, "commit_document",
+                         lambda c, b, p: calls.update(commit=calls["commit"] + 1)):
+            for data, needle in cases:
+                with open(input_path, "w", encoding="utf-8") as stream:
+                    json.dump(data, stream)
+                try:
+                    wexport.cmd_import(_export(doc, canvas_name="crop", input=input_path))
+                except RuntimeError as error:
+                    assert needle in str(error), (needle, str(error))
+                else:
+                    raise AssertionError("%r 该被拒绝" % (needle,))
+        assert calls["commit"] == 0, "校验失败却 commit 了"
+
+
+def test_import_workbench_single_undo_no_downstream():
+    with tempfile.TemporaryDirectory() as td:
+        doc, _photo, meta, builder, client = _env(td)
+        data = {"schema": "ep-craft-workbench-lanes", "version": 1}
+        input_path = os.path.join(td, "lane.json")
+        with open(input_path, "w", encoding="utf-8") as stream:
+            json.dump(data, stream)
+        seen = {"apply": [], "save": []}
+        ops = [{"op": "set_text", "id": 1, "text": "{}"}]
+
+        def apply_ops(c, operations, document, label=None):
+            seen["apply"].append((operations, label))
+            return {"ops": len(operations)}
+
+        def save(path):
+            seen["save"].append(path)
+            return {}, {}
+
+        client.save = save
+        with _patched(wdoc, "load_builder", lambda path: builder), \
+                _patched(wdoc, "load_meta", lambda obj: meta), \
+                _patched(wdoc, "prepare_write", lambda port, path: client), \
+                _patched(wdoc, "model_from", lambda document: ({"lanes": []}, [])), \
+                _patched(workbench_io, "validate_export", lambda data, model: dict(data)), \
+                _patched(workbench_io, "plan_import",
+                         lambda document, model, clean: (ops, None, ["1 条泳道"], [])), \
+                _patched(sync_exec, "apply_ops_live", apply_ops), \
+                _patched(sync_exec, "describe", lambda done: "1 个操作"), \
+                _patched(wdoc, "commit_document",
+                         lambda *a, **k: (_ for _ in ()).throw(AssertionError("workbench 导入不该重写文档"))):
+            assert wexport.cmd_import(_export(doc, canvas_name="workbench", input=input_path)) == 0
+        assert seen["apply"] == [(ops, "epcraft import workbench")], seen
+        assert seen["save"] == [doc], seen
+        assert client.exports == [], "import 不该导出"
+
+
+def test_export_cli_error_boundary():
+    """main 把 export 的 ValueError 收成一行 [!] … + exit 2（不吐 traceback）。"""
+    with tempfile.TemporaryDirectory() as td:
+        doc, _photo, meta, builder, client = _env(td)
+        with _patched(wdoc, "load_builder", lambda path: builder), \
+                _patched(wdoc, "load_meta", lambda obj: meta), \
+                _patched(wdoc, "live_document",
+                         lambda port, path, open_if_missing=True: (client, client.document, {})):
+            rc, out, err = _run(["export", doc, "--out", doc])
+        assert rc == 2 and out == "" and err.startswith("[!] ") and "输入文件" in err, (rc, out, err)
+        assert "\n" not in err.rstrip("\n"), err
 
 
 def run():
-    tests = [test_workflow_parser, test_workflow_export, test_workflow_init,
-             test_workflow_stage_isolation, test_workflow_refresh_figure_pixels]
+    tests = [test_export_all_dpi_rules, test_export_all_explicit_dpi_wins,
+             test_export_reordered_artboards_use_names, test_export_preflight_is_all_or_nothing,
+             test_export_hardlink_alias_refused, test_crop_json_snapshot_uses_live_frame,
+             test_crop_json_refuses_bad_live_frame, test_import_crop_validates_then_commits,
+             test_import_crop_rejects_before_commit,
+             test_import_workbench_single_undo_no_downstream, test_export_cli_error_boundary]
     for test in tests:
         test()
     print("test_workflow %d/%d passed" % (len(tests), len(tests)))

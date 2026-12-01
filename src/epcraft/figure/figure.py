@@ -88,8 +88,12 @@ def targets(model, report, gel_key, gel_px, wb, labels=None, layout=None, measur
     if not kept:
         raise workbench.WorkbenchError("所有泳道都在 trimmed 里 —— Figure 上至少要留一条")
 
-    # ---- Figure：保留段（中点切）、拼缝留白；梯形泳道的段还带胶底那两个边界
-    segs, gel_w_cm = strips_layout(lane_strips(kept, cs, W, cb), SPLICE_GAP_CM)
+    # ---- Figure：保留段用**泳道自己的左右边界**（canvas-pipeline spec §7：泳道外的胶丢掉）、
+    #      拼缝留白；梯形泳道的段还带胶底那两个边界
+    edges_top, edges_bottom = _lane_edges_cm(model, H if slanted else None)
+    segs, gel_w_cm = strips_layout(
+        lane_strips(kept, cs, W, cb, edges_cm=edges_top, edges_bottom_cm=edges_bottom),
+        SPLICE_GAP_CM)
 
     def fig_x_cm(lane):
         x = cs[lane - 1]
@@ -115,7 +119,9 @@ def targets(model, report, gel_key, gel_px, wb, labels=None, layout=None, measur
             if default == "":
                 continue                                 # 空道：不写名字（与 lanes.json 的 "" 同义）
             text, size = (UNNAMED if default is None else default), LANE_SIZE
-        fallback = lane_angles[i - 1] if i - 1 < len(lane_angles) else lane_default
+        # ep-meta 用 None 表示「这条泳道没有单独的角度，跟全局」；0 是显式角度，不能当成空值
+        stored_angle = lane_angles[i - 1] if i - 1 < len(lane_angles) else None
+        fallback = lane_default if stored_angle is None else stored_angle
         angle = _label_angle(cur, fallback)
         lane_items.append({"name": nm, "text": text, "size": size, "angle": angle, "x_cm": fig_x_cm(i),
                            "justify": "Center",
@@ -135,8 +141,10 @@ def targets(model, report, gel_key, gel_px, wb, labels=None, layout=None, measur
             cur = labels.get(nm)
             default_text = e["text"] if active_mws == e["mws"] else mw_text + " kD"
             text, size = (cur["text"], cur["size"]) if cur is not None else (default_text, MARKER_SIZE)
+            stored_angle = e.get("angle")                        # None = 跟全局 marker 角度
             marker_items.append({"name": nm, "text": text, "size": size,
-                                 "angle": _label_angle(cur, e.get("angle", marker_default)),
+                                 "angle": _label_angle(cur, marker_default if stored_angle is None
+                                                       else stored_angle),
                                  "y_cm": sum(ys) / len(ys), "rgb": _hex_rgb(e.get("color"))})
         # 用户改名（band 35 → band 36）或新画的 band 线：配置里没有对应标签 → 给它一个默认的 "<MW> kD"，
         # 否则它照样参与标定、Figure 上却没有字（spec §2.6：改名就是改值）。
@@ -235,6 +243,20 @@ def targets(model, report, gel_key, gel_px, wb, labels=None, layout=None, measur
                                                                                        measure_fn)
     specs += prof_specs
     return {"artboards": {"Figure": fig_rect, "Profiles": (px0, 0.0) + prof_wh}, "specs": specs}
+
+
+def _lane_edges_cm(model, height_cm=None):
+    """模型的 n+1 条分隔线 → (胶顶那行的 x 列表, 胶底那行的 x 列表或 None)。
+
+    梯形泳道（哪怕四个端点相等）都要给胶底那一行的 x：于是零斜度的梯形与纯矩形算出来的段
+    边界一致（b0 == t0、b1 == t1 → 剪切还是矩形，文档逐字节相同）。height_cm=None = 当矩形
+    泳道处理，只给胶顶那一行（旧行为）。
+    """
+    H = height_cm if height_cm is not None else model["gel"]["height_cm"]
+    edges = workbench.lane_edges(model, 0.0, H, H)
+    top = [float(a) for a, _b in edges]
+    bottom = [float(b) for _a, b in edges] if height_cm is not None else None
+    return top, bottom
 
 
 def full_scale(ln, report):
@@ -400,18 +422,31 @@ def _meta_angles(model, tg):
 
     render 与 sync 共用：写出的 ep-meta 因此总和布局一致，刚 render 完的文档第一次 sync = 0 个操作。
     lane_angles 按泳道顺序存（增删泳道时由 plan_sync 先按上一次的泳道匹配重排）。
-    """
+
+    None = 这条泳道没有单独的角度、跟全局 `label_angle.lane`；写回时也要保留 None，否则第一次
+    render 会把全局角度固化到每条泳道上，之后改全局角度就不再跟着变。0 是显式角度，照常保留
+    （全局 ≠ 0 时尤其不能把 0 当成「没设」）。"""
     meta = model["meta"]
     specs = {sp["name"]: sp for sp in tg["specs"] if sp["layer"] == "labels"}
     old = meta.get("lane_angles") or []
     default_lane = float((meta.get("label_angle") or {}).get("lane", 0.0) or 0.0)
+    default_norm = window_deg(default_lane)
     idx = [int(k.split()[-1]) for k in specs if k.startswith("label lane ")]
     n = max(idx + [len(old)])
     final = []
     for j in range(1, n + 1):
         sp = specs.get("label lane %d" % j)
-        final.append(sp["angle"] if sp else (old[j - 1] if j - 1 < len(old) else default_lane))
-    if any(abs(a) > 1e-9 for a in final):
+        prev = old[j - 1] if j - 1 < len(old) else None
+        if sp is None:                                    # trimmed / 无名道：原样留着槽位
+            final.append(None if prev is None else prev)
+        elif prev is None and abs(sp["angle"] - default_norm) <= 1e-9:
+            final.append(None)                            # 继承全局：继续保持「跟全局」
+        else:
+            final.append(sp["angle"])
+    overridden = any(v is not None and abs(v) > 1e-9 for v in final)
+    zero_override = abs(default_norm) > 1e-9 and any(
+        v is not None and abs(v) <= 1e-9 for v in final)
+    if overridden or zero_override:
         meta["lane_angles"] = final
     else:
         meta.pop("lane_angles", None)
@@ -538,11 +573,11 @@ def plan_sync(document, model, report, layout=None, measure_fn=None, tol=0.01):
             by_name.setdefault(n["name"], n)
     old_names = old_meta.get("lane_names") or []
     old_angles = old_meta.get("lane_angles") or []
-    default_lane = float((old_meta.get("label_angle") or {}).get("lane", 0.0) or 0.0)
     lane_names, lane_angles, labels, keep_ids = [], [], {}, {}
     for j, i in enumerate(match, 1):
         node_ = by_name.get("label lane %d" % (i + 1)) if i is not None else None
-        lane_angles.append(old_angles[i] if i is not None and i < len(old_angles) else default_lane)
+        # 没有旧槽位的新泳道继承全局角度（None），不要把 default_lane 固化成每道的显式角度
+        lane_angles.append(old_angles[i] if i is not None and i < len(old_angles) else None)
         if node_ is not None:
             info = vc_file.text_info(node_)
             lane_names.append(None if info["text"] == UNNAMED else info["text"])   # 占位 "?" = 还没起名

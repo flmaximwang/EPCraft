@@ -2,11 +2,11 @@
 # -*- coding: utf-8 -*-
 """test_cli：公开 `epcraft` 命令层测试 —— 不启动 VectorCraft、不读用户文件。
 
-覆盖：新旧两套 parser 的形状、四个组共用 sync / edit、缺 action 的组报 usage、
-launch 的 connect/open、figure export 的画板选择与输出保护、workbench export/import
-的参数转交，以及 main 的一行错误边界（RuntimeError / OSError / ValueError → 2）。
+覆盖：spec canvas-pipeline §4 的新命令树、§9 的旧命令/旧参数拒绝、缺 action 的组报 usage、
+launch 的 connect/open、顶层 export/import 的参数转交，以及 main 的一行错误边界
+（RuntimeError / OSError / ValueError → 2）。
 
-运行：PYTHONPATH=src python3 -m tests.test_cli（在仓库根目录）
+运行：PYTHONPATH=src python3 -m tests.cli.test_cli（在仓库根目录）
 """
 import contextlib
 import io
@@ -14,7 +14,6 @@ import os
 import subprocess
 import sys
 import tempfile
-import types
 from pathlib import Path
 
 
@@ -78,18 +77,29 @@ def test_parser_hierarchy():
     cases = [
         (["launch"], "launch", None, "cmd_launch"),
         (["launch", "fig.vectorcraft", "--port", "7800"], "launch", None, "cmd_launch"),
-        (["figure", "render", "x.jpg", "--out", "f.vectorcraft"], "figure", "render", "cmd_render"),
-        (["figure", "edit", "f.vectorcraft"], "figure", "edit", "cmd_edit"),
-        (["figure", "sync", "f.vectorcraft"], "figure", "sync", "cmd_sync"),
-        (["figure", "export", "f.vectorcraft"], "figure", "export", "cmd_figure_export"),
+        (["pipeline", "x.jpg"], "pipeline", None, "cmd_pipeline"),
+        (["pipeline", "fig.vectorcraft", "--entry", "crop-to-workbench"], "pipeline", None, "cmd_pipeline"),
+        (["canvas", "init-canvas", "f.vectorcraft"], "canvas", "init-canvas", "cmd_init_canvas"),
+        (["canvas", "img-to-crop", "x.jpg", "--doc", "f.vectorcraft"], "canvas", "img-to-crop",
+         "cmd_img_to_crop"),
+        (["canvas", "crop-to-workbench", "f.vectorcraft"], "canvas", "crop-to-workbench",
+         "cmd_crop_to_workbench"),
+        (["canvas", "workbench-to-profile", "f.vectorcraft"], "canvas", "workbench-to-profile",
+         "cmd_workbench_to_profile"),
+        (["canvas", "workbench-to-figure", "f.vectorcraft"], "canvas", "workbench-to-figure",
+         "cmd_workbench_to_figure"),
+        (["crop", "detect", "f.vectorcraft"], "crop", "detect", "cmd_crop_detect"),
         (["crop", "probe", "x.jpg"], "crop", "probe", "cmd_probe"),
-        (["crop", "sync", "f.vectorcraft"], "crop", "sync", "cmd_sync"),
-        (["workbench", "edit", "f.vectorcraft"], "workbench", "edit", "cmd_edit"),
-        (["workbench", "sync", "f.vectorcraft"], "workbench", "sync", "cmd_sync"),
-        (["workbench", "export", "f.vectorcraft"], "workbench", "export", "cmd_workbench_export"),
-        (["workbench", "import", "f.vectorcraft", "--input", "d.json"],
-         "workbench", "import", "cmd_workbench_import"),
-        (["profile", "sync", "f.vectorcraft"], "profile", "sync", "cmd_sync"),
+        (["workbench", "lane-position", "f.vectorcraft"], "workbench", "lane-position",
+         "cmd_lane_position"),
+        (["workbench", "lane-label", "f.vectorcraft"], "workbench", "lane-label", "cmd_lane_label"),
+        (["workbench", "marker-band-detect", "f.vectorcraft"], "workbench", "marker-band-detect",
+         "cmd_marker_band_detect"),
+        (["workbench", "sample-band-detect", "f.vectorcraft"], "workbench", "sample-band-detect",
+         "cmd_sample_band_detect"),
+        (["export", "f.vectorcraft"], "export", None, "cmd_export"),
+        (["import", "f.vectorcraft", "--canvas", "workbench", "--input", "d.json"],
+         "import", None, "cmd_import"),
         (["densitometry", "measure", "fig.mw.json"], "densitometry", "measure", "cmd_measure"),
         (["dens", "measure", "fig.mw.json", "--lanes", "2-4"], "dens", "measure", "cmd_measure"),
         (["doctor"], "doctor", None, "cmd_doctor"),
@@ -101,18 +111,30 @@ def test_parser_hierarchy():
         assert getattr(a, "action", None) == action, (argv, getattr(a, "action", None))
         assert a.func.__name__ == func, (argv, a.func)
 
-    # 默认值：port 7797、figure export 固定 Figure 画板 / 300 dpi / out=None
+    # 默认值：launch 端口 7797；pipeline 默认 init-canvas / label；舞台命令的 --dpi 缺省 None
+    # （交给 ep-meta 的记忆），只有 init-canvas / img-to-crop 建文档时默认 300。
     a = ap.parse_args(["launch"])
     assert a.port == vc_control.DEFAULT_PORT and a.doc is None
-    a = ap.parse_args(["figure", "export", "f.vectorcraft"])
-    assert a.dpi == 300 and a.out is None and a.background == "white"
-    assert not hasattr(a, "artboard"), "figure export 不应暴露任意画板选择"
-    a = ap.parse_args(["workbench", "export", "f.vectorcraft"])
-    assert a.out is None and a.port == vc_control.DEFAULT_PORT
-    a = ap.parse_args(["workbench", "import", "f.vectorcraft", "--input", "d.json"])
-    assert a.input == "d.json" and a.no_sync is False and a.dpi == 300
-    a = ap.parse_args(["figure", "sync", "f.vectorcraft"])
-    assert a.reset_peaks is None and a.dry_run is False and a.dpi == 300
+    a = ap.parse_args(["pipeline", "x.jpg"])
+    assert (a.entry, a.mode, a.out, a.image, a.dpi) == ("init-canvas", "label", None, None, None)
+    assert a.trim_lanes is None and a.reset_peaks is None
+    a = ap.parse_args(["canvas", "init-canvas", "f.vectorcraft"])
+    assert a.doc == "f.vectorcraft" and a.dpi == 300
+    a = ap.parse_args(["canvas", "crop-to-workbench", "f.vectorcraft"])
+    assert a.dpi is None and a.profiles is None and a.port == vc_control.DEFAULT_PORT
+    a = ap.parse_args(["workbench", "lane-position", "f.vectorcraft"])
+    assert a.mode == "auto" and a.positions is None and a.move is None and a.line is None
+    a = ap.parse_args(["workbench", "lane-label", "f.vectorcraft"])
+    assert a.shift_labels == 0 and a.lanes is None
+    a = ap.parse_args(["workbench", "marker-band-detect", "f.vectorcraft"])
+    assert a.lane is None and a.markers is None and a.preset is None
+    a = ap.parse_args(["workbench", "sample-band-detect", "f.vectorcraft"])
+    assert a.reset_peaks is None
+    a = ap.parse_args(["export", "f.vectorcraft"])
+    assert a.canvas_name == "figure" and a.format == "png" and a.dpi is None
+    assert a.background == "white" and a.out is None and a.port == vc_control.DEFAULT_PORT
+    a = ap.parse_args(["import", "f.vectorcraft", "--canvas", "crop", "--input", "c.json"])
+    assert a.canvas_name == "crop" and a.input == "c.json" and a.port == vc_control.DEFAULT_PORT
 
     # densitometry measure 的默认值（＝§4.1 的常量）与旗标
     a = ap.parse_args(["dens", "measure", "fig.mw.json"])
@@ -120,23 +142,13 @@ def test_parser_hierarchy():
     assert a.include_marker is False and a.include_trimmed is False
     assert ap.parse_args(["dens", "measure", "fig.mw.json", "--include-marker"]).include_marker is True
 
-    # 顶层不再有旧的扁平命令，组内也不会混入别的组的命令
+    # 顶层正好是 spec §4 的命令（旧 workflow 组与扁平命令都不在）
     assert set(ap._subparsers._group_actions[0].choices) == {
-        "figure", "crop", "workbench", "profile", "launch", "workflow", "densitometry", "dens",
-        "selftest", "doctor"}
-    for argv in (["probe", "x.jpg"], ["render", "x.jpg", "--out", "f"],
-                 ["figure", "probe", "x.jpg"], ["crop", "render", "x.jpg", "--out", "f"],
-                 ["figure", "export", "f.vectorcraft", "--artboard", "Workbench"]):
-        with contextlib.redirect_stderr(io.StringIO()):
-            try:
-                ap.parse_args(argv)
-            except SystemExit:
-                pass
-            else:
-                raise AssertionError("该被拒绝的命令通过了：%r" % (argv,))
+        "launch", "pipeline", "canvas", "crop", "workbench", "profile", "figure",
+        "export", "import", "densitometry", "dens", "selftest", "doctor"}
 
     # 组必须带 action：每个组单独出现时 argparse 打 usage 并以 2 退出
-    for group in ("figure", "crop", "workbench", "profile", "densitometry", "dens"):
+    for group in ("canvas", "crop", "workbench", "profile", "figure", "densitometry", "dens"):
         err = io.StringIO()
         with contextlib.redirect_stderr(err):
             try:
@@ -148,38 +160,83 @@ def test_parser_hierarchy():
         assert "usage:" in err.getvalue() and group in err.getvalue(), (group, err.getvalue())
 
 
-def test_legacy_parser_unchanged():
-    ap = gel_photo.build_parser(canvas=False)
-    for argv, func in ((["probe", "x.jpg"], "cmd_probe"),
-                       (["render", "x.jpg", "--out", "f"], "cmd_render"),
-                       (["sync", "f.vectorcraft"], "cmd_sync"),
-                       (["edit", "f.vectorcraft"], "cmd_edit"),
-                       (["export", "old.scene.json"], "_removed_export"),
-                       (["doctor"], "cmd_doctor"),
-                       (["selftest"], "cmd_selftest")):
-        a = ap.parse_args(argv)
-        assert a.func.__name__ == func, (argv, a.func)
-    # 自动识别：旧扁平入口也接受新层级，但老命令仍走扁平 parser
-    with _patched(gel_photo, "cmd_sync", lambda a: 0):
-        rc, _out, _err = _run(["sync", "f.vectorcraft"], canvas=None)
-        assert rc == 0
-        rc, out, _err = _run(["figure", "sync", "f.vectorcraft"], canvas=None)
-        assert rc == 0 and "usage:" not in out
+def test_removed_commands():
+    """spec §9：workflow 组与旧扁平 / 组内 sync·edit·render·export 一律 invalid choice（exit 2）。"""
+    ap = gel_photo.build_parser(canvas=True)
+    rejected = [
+        ["workflow"], ["workflow", "init-canvas", "f.vectorcraft"],
+        ["figure", "render", "x.jpg", "--out", "f.vectorcraft"],
+        ["figure", "edit", "f.vectorcraft"], ["figure", "sync", "f.vectorcraft"],
+        ["figure", "export", "f.vectorcraft"],
+        ["workbench", "sync", "f.vectorcraft"], ["workbench", "edit", "f.vectorcraft"],
+        ["workbench", "export", "f.vectorcraft"],
+        ["workbench", "import", "f.vectorcraft", "--input", "d.json"],
+        ["crop", "sync", "f.vectorcraft"], ["profile", "sync", "f.vectorcraft"],
+        ["probe", "x.jpg"], ["render", "x.jpg", "--out", "f"],
+        ["sync", "f.vectorcraft"], ["edit", "f.vectorcraft"],
+        ["export", "old.scene.json", "--png", "x.png"],
+        ["figure", "export", "f.vectorcraft", "--artboard", "Workbench"],
+    ]
+    for argv in rejected:
+        with contextlib.redirect_stderr(io.StringIO()):
+            try:
+                ap.parse_args(argv)
+            except SystemExit as e:
+                assert e.code == 2, (argv, e.code)
+            else:
+                raise AssertionError("该被拒绝的命令通过了：%r" % (argv,))
+
+
+def test_removed_flag_notices():
+    """spec §9：旧 render 上已经去掉的参数仍报同一句「已经去掉了：…」并以 2 退出。"""
+    for extra in (["--keep-lanes", "1-3"], ["--svg"], ["--no-editor"],
+                  ["--debug", "d.png"], ["--record", "r.json"], ["--splice-gap-cm", "0.2"]):
+        rc, _out, err = _run(["pipeline", "/nonexistent/x.jpg", "--out", "/tmp/x.vectorcraft",
+                              "--gel-size", "/nonexistent/g.json"] + extra)
+        assert rc == 2, (extra, rc)
+        assert "已经去掉了" in err and extra[0] in err, (extra, err)
+        assert err.startswith("[!] ") and "\n" not in err.rstrip("\n"), (extra, err)
 
 
 # ---------------------------------------------------------------- dispatch
 
-def test_shared_sync_and_edit_dispatch():
-    seen = []
-    with _patched(gel_photo, "cmd_sync", lambda a: (seen.append(("sync", a.doc)) or 0)), \
-            _patched(gel_photo, "cmd_edit", lambda a: (seen.append(("edit", a.doc)) or 0)):
-        for group in ("figure", "crop", "workbench", "profile"):
-            rc, _o, err = _run([group, "sync", "f.vectorcraft"])
-            assert rc == 0, (group, err)
-        for group in ("figure", "workbench"):
-            rc, _o, err = _run([group, "edit", "f.vectorcraft", "--label", "3=WT"])
-            assert rc == 0, (group, err)
-    assert seen == [("sync", "f.vectorcraft")] * 4 + [("edit", "f.vectorcraft")] * 2, seen
+def test_export_import_dispatch():
+    """顶层 export / import 把参数原样交给 workflow 处理函数（不连 app、不做校验）。"""
+    from epcraft.cli import stages as stage_cli
+    seen = {}
+    orig_export, orig_import = stage_cli.cmd_export, stage_cli.cmd_import
+    stage_cli.cmd_export = lambda a: (seen.update(export=vars(a)) or 0)
+    stage_cli.cmd_import = lambda a: (seen.update(import_=vars(a)) or 0)
+    try:
+        rc, _o, err = _run(["export", "f.vectorcraft", "--canvas", "all", "--format", "json",
+                            "--out", "x.json", "--dpi", "150", "--port", "7802"])
+        assert rc == 0, err
+        assert seen["export"]["doc"] == "f.vectorcraft"
+        assert seen["export"]["canvas_name"] == "all" and seen["export"]["format"] == "json"
+        assert seen["export"]["out"] == "x.json" and seen["export"]["dpi"] == 150
+        assert seen["export"]["port"] == 7802
+
+        rc, _o, err = _run(["import", "f.vectorcraft", "--canvas", "workbench",
+                            "--input", "lane.json", "--port", "7803"])
+        assert rc == 0, err
+        assert seen["import_"]["doc"] == "f.vectorcraft"
+        assert seen["import_"]["canvas_name"] == "workbench"
+        assert seen["import_"]["input"] == "lane.json" and seen["import_"]["port"] == 7803
+    finally:
+        stage_cli.cmd_export, stage_cli.cmd_import = orig_export, orig_import
+
+    # import 必须点名画板与输入文件（argparse 用法错误，退出 2）
+    for argv, flag in ((["import", "f.vectorcraft", "--canvas", "crop"], "--input"),
+                       (["import", "f.vectorcraft", "--input", "d.json"], "--canvas")):
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err):
+            try:
+                gel_photo.main(argv, canvas=True)
+            except SystemExit as e:
+                assert e.code == 2, (argv, e.code)
+            else:
+                raise AssertionError("%r 缺参数却通过了" % (argv,))
+        assert flag in err.getvalue(), (argv, err.getvalue())
 
 
 def test_error_boundary():
@@ -197,6 +254,8 @@ def test_error_boundary():
 
 def test_launch():
     fake = _FakeClient()
+    inspected = []
+    fake.call = inspected.append
     calls = {}
 
     def connect(port, path=None, launch=True):
@@ -208,6 +267,7 @@ def test_launch():
         rc, out, err = _run(["launch", "--port", "7801"])
         assert rc == 0 and calls == {"port": 7801, "path": None, "launch": True}, (rc, calls, err)
         assert "7801" in out
+        assert inspected == ["ui.inspect"]
 
         with tempfile.TemporaryDirectory() as td:
             doc = os.path.join(td, "fig.vectorcraft")
@@ -221,122 +281,6 @@ def test_launch():
             rc, _o, err = _run(["launch", os.path.join(td, "missing.vectorcraft")])
             assert rc == 2 and "missing.vectorcraft" in err, err
             assert calls["path"] == os.path.abspath(doc), "缺文档时不应调用 connect"
-
-
-# ---------------------------------------------------------------- figure export
-
-def test_figure_export():
-    fake = _FakeClient()
-    with tempfile.TemporaryDirectory() as td:
-        doc = os.path.join(td, "fig.vectorcraft")
-        with open(doc, "wb") as f:
-            f.write(b"document bytes")
-        calls = {"connect": 0}
-
-        def connect(port, path=None, launch=True):
-            calls["connect"] += 1
-            return fake, False
-
-        with _patched(vc_control, "connect", connect), \
-                _patched(canvas_cli, "_ensure_open", lambda client, path: 0):
-            # 默认输出路径 + Figure 画板（按名字找到下标 1）+ 300 dpi
-            rc, out, err = _run(["figure", "export", doc])
-            assert rc == 0, err
-            assert fake.exported[-1] == (os.path.join(td, "fig.png"), 1, 300, "white"), fake.exported[-1]
-            assert os.path.exists(os.path.join(td, "fig.png"))
-
-            # 指定 dpi / 背景 / 输出路径（画板仍固定 Figure）
-            out2 = os.path.join(td, "fig-hi.png")
-            rc, _o, err = _run(["figure", "export", doc, "--out", out2,
-                                "--dpi", "150", "--background", "black"])
-            assert rc == 0, err
-            assert fake.exported[-1] == (out2, 1, 150, "black"), fake.exported[-1]
-
-            # 文档里没有 Figure 画板：报错并列出已有画板
-            nofig = _FakeClient(artboards=[{"name": "Workbench"}, {"name": "Profiles"}])
-            with _patched(vc_control, "connect", lambda *a, **k: (nofig, False)):
-                rc, _o, err = _run(["figure", "export", doc])
-            assert rc == 2 and "Figure" in err and "Workbench" in err, err
-
-            # 输出保护：只允许 .png；失败如果发生在连接 app 之前，app 不应被启动。
-            before = calls["connect"]
-            for bad in (doc, os.path.join(td, "other.vectorcraft"),
-                        os.path.join(td, "lane.json"), os.path.join(td, "no-suffix")):
-                rc, _o, err = _run(["figure", "export", doc, "--out", bad])
-                assert rc == 2, (bad, rc)
-                assert ".png" in err.lower() or "vectorcraft" in err.lower(), (bad, err)
-            assert calls["connect"] == before, "输出保护应在连接 app 之前失败"
-
-            # dpi 必须是正数，同样在连接 app 之前失败
-            for bad_dpi in ("0", "-1"):
-                rc, _o, err = _run(["figure", "export", doc, "--dpi", bad_dpi])
-                assert rc == 2 and "dpi" in err.lower(), (bad_dpi, err)
-            assert calls["connect"] == before, "dpi 校验应在连接 app 之前失败"
-
-            with open(doc, "rb") as f:
-                assert f.read() == b"document bytes"
-
-
-# ---------------------------------------------------------------- workbench IO
-
-def test_workbench_io_delegation():
-    mod = types.ModuleType("workbench_io")
-    seen = {}
-
-    def cmd_export(args):
-        seen["export"] = vars(args)
-        return 0
-
-    def cmd_import(args):
-        seen["import"] = vars(args)
-        return 0
-
-    mod.cmd_export, mod.cmd_import = cmd_export, cmd_import
-    from epcraft import figure as _figure_pkg
-    key = "epcraft.figure.workbench_io"
-    old = sys.modules.get(key)
-    old_attr = getattr(_figure_pkg, "workbench_io", None)
-    sys.modules[key] = mod
-    _figure_pkg.workbench_io = mod
-    try:
-        rc, _o, err = _run(["workbench", "export", "f.vectorcraft", "--port", "7802"])
-        assert rc == 0, err
-        assert seen["export"]["doc"] == "f.vectorcraft"
-        assert seen["export"]["out"] is None and seen["export"]["port"] == 7802
-
-        rc, _o, err = _run(["workbench", "export", "f.vectorcraft", "--out", "lane.json"])
-        assert rc == 0, err
-        assert seen["export"]["out"] == "lane.json"
-
-        rc, _o, err = _run(["workbench", "import", "f.vectorcraft", "--input", "lane.json",
-                            "--no-sync", "--dpi", "200", "--port", "7803"])
-        assert rc == 0, err
-        assert seen["import"]["doc"] == "f.vectorcraft" and seen["import"]["input"] == "lane.json"
-        assert seen["import"]["no_sync"] is True and seen["import"]["dpi"] == 200
-        assert seen["import"]["port"] == 7803
-    finally:
-        if old is None:
-            sys.modules.pop(key, None)
-        else:
-            sys.modules[key] = old
-        if old_attr is None:
-            try:
-                del _figure_pkg.workbench_io
-            except AttributeError:
-                pass
-        else:
-            _figure_pkg.workbench_io = old_attr
-
-    # 缺 --input 是 argparse 用法错误（退出 2）
-    err = io.StringIO()
-    with contextlib.redirect_stderr(err):
-        try:
-            gel_photo.main(["workbench", "import", "f.vectorcraft"], canvas=True)
-        except SystemExit as e:
-            assert e.code == 2, e.code
-        else:
-            raise AssertionError("workbench import 缺 --input 却通过了")
-    assert "--input" in err.getvalue(), err.getvalue()
 
 
 # ---------------------------------------------------------------- densitometry chain (1/5: measure)
@@ -615,7 +559,8 @@ def test_public_entry():
     r = subprocess.run([sys.executable, "-m", "epcraft", "--help"],
                        capture_output=True, text=True, env=env)
     assert r.returncode == 0, (r.returncode, r.stdout, r.stderr)
-    for name in ("figure", "crop", "workbench", "profile", "launch", "doctor", "selftest"):
+    for name in ("launch", "pipeline", "canvas", "crop", "workbench", "profile", "figure",
+                 "export", "import", "doctor", "selftest"):
         assert name in r.stdout, (name, r.stdout, r.stderr)
 
     # 安装形态：发行版的 console script 指向 epcraft.cli:main（签出未安装时跳过）
@@ -628,15 +573,16 @@ def test_public_entry():
         assert any(ep.value == "epcraft.cli:main" for ep in selected), selected
 
     help_text = gel_photo.build_parser(canvas=True).format_help()
-    for name in ("figure", "crop", "workbench", "profile", "launch", "doctor", "selftest"):
+    for name in ("launch", "pipeline", "canvas", "crop", "workbench", "profile", "figure",
+                 "export", "import", "doctor", "selftest"):
         assert name in help_text, (name, help_text)
 
 
 # ---------------------------------------------------------------- 入口
 
 def run():
-    tests = [test_parser_hierarchy, test_legacy_parser_unchanged, test_shared_sync_and_edit_dispatch,
-             test_error_boundary, test_launch, test_figure_export, test_workbench_io_delegation,
+    tests = [test_parser_hierarchy, test_removed_commands, test_removed_flag_notices,
+             test_export_import_dispatch, test_error_boundary, test_launch,
              test_densitometry_cli, test_densitometry_curve_cli, test_public_entry]
     for t in tests:
         t()

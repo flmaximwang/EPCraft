@@ -32,7 +32,7 @@ render 在梯子道的剖面上取显著度**前 N 名**的局部极小（梯子
 | 键 | 含义 |
 |---|---|
 | `labels` | **从左到右**，每条泳道一项：**字符串**，或 `{"text", "angle"}`（名字成为 Figure 上 `label lane n` 的初始文字；`angle` 只改这一条的角度）。`""` = 空白泳道：不画标签、MW 终端表不列。没列到的泳道（`labels` 比泳道少）也当 `""` |
-| `marker_lanes` | **候选梯子泳道**（1 起，按优先顺序，如 `[1, 2, 3]`）。render 依次试：第一条的剖面过了置信闸门就赢（闸门不过，例如胶边损坏、道里只有纹理，就换下一条）；全不过则取断崖比值最好的那条道，照常出结果、整体标低置信（§10a）。**标定只用那一条**（不是多管加权）；之后 marker 泳道由 band 线落在哪条泳道里决定（§5） |
+| `marker_lanes` | **候选梯子泳道**（1 起，按优先顺序，如 `[1, 2, 3]`）。第一次 `workbench marker-band-detect`（Workbench 上还没有 band 线时）依次试：第一条的剖面过了置信闸门就赢（闸门不过，例如胶边损坏、道里只有纹理，就换下一条）；全不过则取断崖比值最好的那条道，照常出结果、整体标低置信（§10a）。候选串记进 `ep-meta.marker_lanes`；检出过之后的重检只认 `ep-meta.marker_lane`，不再猜道（换道用 `--lane N`）。**标定只用那一条**（不是多管加权） |
 
 ## 2. 胶体预设与成品尺寸
 
@@ -299,16 +299,18 @@ marker 标签表、**上一次的泳道中心**（给标签匹配用）、上一
 
 - 坐标一律是胶面 cm（原点 = 胶面左上角），**没有照片像素**。剖面每个胶面图像素行一个样本（300 dpi 下 15 道约 300 KB）。
 - `label` = 文档里当前的标签文字（sync 后就是用户改过的名字）；`null` = 还没名字（`?`）；`""` = 空白道。
-- trimmed 泳道照样有剖面和条带（`"trimmed": true`）。`--no-mw` 不写这个文件。
+- trimmed 泳道照样有剖面和条带（`"trimmed": true`）。
 
 ## 8. Figure 与 Profiles 版式（`figure.py`）
 
 **Figure**：
 
-- **保留段**：没 trim 的泳道里，连续的成一段；段边界 = 与相邻（被 trim 的）泳道中心的**中点**，两端到胶边。
-  梯形泳道相接的段是一个**四边形**（上 / 下边各按胶顶 / 胶底那行的边界裁，不是矩形），拼缝仍按原规则留白；
-  梯形程度为 0 时与矩形版逐像素一致。
-  段与段之间留 **0.15 cm 白缝**（拼缝披露；没有额外的线）。不拉伸、不上下位移、不调色。
+- **保留段**：没 trim 的泳道里，连续的成一段；**每段用泳道自己的 `left_cm..right_cm`**（梯形泳道用胶底那对
+  `left_bottom_cm..right_bottom_cm`），泳道外的胶（第 1 道左边、第 n 道右边，以及任何一道自己的边界之外）**被丢弃**。
+  相邻且都保留的两段**对接**（无白缝、无拼缝线）；被 trim 的泳道隔开的段边界仍留 `SPLICE_GAP_CM = 0.15 cm` 的白缝
+  （拼缝披露；没有额外的线），拼缝规则本身不变。输出宽度 = 各保留段宽度之和 + （段数 − 1）× 0.15 cm。
+  梯形泳道相接的段是一个**四边形**（上 / 下边各按胶顶 / 胶底那行的边界裁，不是矩形），梯形程度为 0 时与矩形版逐像素一致。
+  不拉伸、不上下位移、不调色。
 - **泳道名**：`label lane n` 用**原泳道号**（留下的第 8 道还是 `label lane 8`），Arial 8 pt；
   **按墨迹框摆**：框的底边在胶顶上方 4 pt、框的中线对准泳道中心。角度 0° 时就是「水平居中、基线离胶顶 4 pt」；
   角度 90° 时框宽 = 大写字高，字从胶顶上方 4 pt 起往上竖排。
@@ -321,7 +323,7 @@ marker 标签表、**上一次的泳道中心**（给标签匹配用）、上一
 - **页面规则**：每边留白 = `max(0.43 cm, 文字框越界 + 0.17 cm)`，按**当前**标签的文字、字号与角度量
   （名字改长或转成竖排，页就跟着变宽/变高）。
 
-**Profiles**（`render --profiles stack|strips`，默认 `stack`；版式记在 `ep-meta`，sync 沿用）：
+**Profiles**（`canvas crop-to-workbench` / `workbench lane-position` 记下的 `--profiles stack|strips`，默认 `stack`；版式记在 `ep-meta`，后续阶段沿用）：
 
 - `stack`：每道一行横向曲线，横轴 = 积分窗内的 y，上方标 MW 刻度；每行右侧注满幅灰度级。
 - `strips`：每道一条竖向曲线，纵轴与胶同比例（1 cm = 1 cm），按泳道顺序并排，左边一列 MW 刻度。
@@ -330,70 +332,85 @@ marker 标签表、**上一次的泳道中心**（给标签匹配用）、上一
   `lanes[]` 多带四个梯形端点、`notes` 里多一句「泳道 n 是梯形：胶顶 … → 胶底 …」。
   叫出的带有标记，marker 道带标定点。
 
-## 9. `sync`
+## 9. 阶段命令（原来的一次性 sync）
+
+一次性的 `sync` 已经拆成按画板分工的阶段命令：每个阶段只动自己那几层，所以「用户改到哪就重跑哪」是安全的。恢复用 `pipeline --entry=<stage>`，单跑一个阶段用同名的 `epcraft canvas` / `epcraft crop` / `epcraft workbench` 命令：
 
 ```bash
-epcraft figure sync fig.vectorcraft [--port 7797] [--dry-run] [--dpi 300] [--reset-peaks [N ...]]
-                               [--reset-marker [--lane N]]
+epcraft pipeline fig.vectorcraft --entry=crop-to-workbench   # Crop 框挪过：重裁胶面、重种子 Workbench
+epcraft pipeline fig.vectorcraft --entry=lane-position      # 分隔线由外部坐标重放
+epcraft pipeline fig.vectorcraft --entry=lane-label         # 分隔线定稿：只重做泳道号 / 名字 / trim
+epcraft pipeline fig.vectorcraft --entry=marker-band-detect # 梯子整体偏了：重建 band <MW> 线
+epcraft pipeline fig.vectorcraft --entry=sample-band-detect # 样品刻度：丢掉手改、按纯自动重叫
+epcraft pipeline fig.vectorcraft --entry=workbench-to-figure # 派生 Figure + fig.png + fig.mw.json
+epcraft pipeline fig.vectorcraft --entry=export              # 只重导 PNG
+
+epcraft canvas crop-to-workbench fig.vectorcraft [--dpi 300] [--port 7797]
+epcraft workbench lane-label fig.vectorcraft [--lanes lanes.json] [--trim-lanes 1,14-15] [--label-angle 0] [--port 7797]
+epcraft workbench marker-band-detect fig.vectorcraft [--markers src/epcraft/data/markers.json --preset 3] [--lane N] [--port 7797]
+epcraft workbench sample-band-detect fig.vectorcraft [--reset-peaks [N ...]] [--port 7797]
 ```
 
-### 9a. 做什么
+看门狗规则（`pipeline` 与单阶段命令一样）：每个阶段只写自己那一组对象，别的层一律不动；已经是最新时是 0 个改动（`[i]` 一行，算成功）。`--dpi` 只在 `ep-meta` 没记 dpi 时用。
 
-1. 连上控制口上的 VectorCraft（没有就带 `--control` 启动），文档没开就打开，激活它。
+### 9a. `canvas crop-to-workbench` / `workbench lane-*` 做什么
+
+1. 连上控制口上的 VectorCraft（没在监听就先 `epcraft launch`；`pipeline` 自己**从不**启动 app）。文档没开就打开、激活它；`canvas img-to-crop` 是例外，它要求文档**已经在标签页里打开**。
 2. 读 `document.json` → Workbench 模型（§5）和 Crop 框（`crop.read_frame`）。读不通 → 打印全部要改的地方，**什么都不动**。
 3. **框变了**（`frame_delta` 不是 `None`：有角挪了 >0.5 原图像素）：`ep-meta.photo` 必须还在、`photo_sha1` 对得上，
-   否则报 `照片 <path> 找不到 / 换过了 —— 把原照片放回去，或重新 render`（什么都不动）。用 `crop_face` 按 meta 的 dpi
-   从原图重裁 → 后面分析的就是这张新胶面图（像素尺寸不变：width_cm、height_cm、dpi 都没变）。
+   否则报 `照片 <path> 找不到 / 换过了 —— 把原照片放回去，或新建文档`（什么都不动）。用 `crop_face` 按 meta 的 dpi
+   从原图重裁 → 后面分析的就是这张新胶面图（像素尺寸不变：width_cm、height_cm、dpi 都没变）。这是 `crop-to-workbench` 的活。
 4. 在胶面图上重算剖面、条带、标定（§7）→ `plan_sync` 算出最少的操作。重裁过就在最前面加一个 `relink` 操作
    （Workbench 的 `gel` 图 + 每个 Figure `gel seg k` 里的图）：写临时 PNG → `links.relink {ids, path, preserve:"transforms"}`
    → `links.embed {ids}`，临时文件在撤销组结束后删掉；`ep-meta.crop.frame_px` 改成新框。
-5. 全部操作在**一个**撤销组 `epcraft sync` 里执行（⌘Z 一次撤回整个 sync，含重裁；中途出错整组回滚）。
-6. 存盘（轮询到文件比请求新且能解析），按 `ep-meta` 里的 dpi 重新导出 `fig.png`，重写 `fig.mw.json`（泳道名取当前标签文字）。
+5. 全部操作在**一个**撤销组里执行（⌘Z 一次撤回这一阶段，含重裁；中途出错整组回滚）。
+6. 存盘（轮询到文件比请求新且能解析）；`workbench-to-figure` / `workbench-to-profile` 按 `ep-meta` 里的 dpi 重新导出 `fig.png`，两个 `workbench-to-*` 都重写 `fig.mw.json`（泳道名取当前标签文字）。
 7. 打印改动摘要，例如 `泳道移动：3 +0.15 cm`、`trimmed（不进 Figure）：[14]`、`marker 线：band 35 删除`、
    `裁切框：转 +0.40°，移 +0.05/−0.10 cm，宽 ×1.020（重新裁了胶面图）`（cm = 旧比例下的胶面 cm；框没动就没有这行），
    以及 `已更新：artboard 1, delete …, create …, move …`；有 `?` 泳道时打 `[?] 泳道 [n] 还没有名字`。
 
-`--dry-run` 只打印摘要和操作列表，不动文档（也不会为「活文档比磁盘新」这种情形自己存盘：那种情况直接报错，让用户先 ⌘S）。
-`--dpi` 只在 `ep-meta` 没记 dpi 时用。
-
-**`--reset-marker`：把整把梯子重叫一遍。** band 线是 render 时落下的，正常 sync 只在 ±0.06 cm 内吸附（§7），所以用户挪了 Crop 框或
-改了泳道几何之后，整排线的 y 都会偏、越界的根本吸不上。`sync --reset-marker` 不等这一点：按**当前**胶面图和**当前**泳道几何
+**`workbench marker-band-detect`：把整把梯子重叫一遍。** band 线是 `crop-to-workbench` 时落下的，后面的阶段只在 ±0.06 cm 内吸附（§7），所以用户挪了 Crop 框或
+改了泳道几何之后，整排线的 y 都会偏、越界的根本吸不上。`workbench marker-band-detect DOC [--lane N]` 不等这一点：按**当前**胶面图和**当前**泳道几何
 （`profiles.sample_lane`，斜泳道按行取 L(y)…R(y)）在 marker 道重跑 `pick_marker`，取显著度前 N 名（N = `ep-meta.marker_labels`
 展开出的 MW 槽数），然后直接重建 `band <MW>` 线（名字照旧按标签序列挂，语义同 §5「出生即 MW」）。打印每条的旧/新 y 对照和闸门诊断
 （`picked N/M`、断崖比值、第 N 名显著度），`ep-meta.marker_confidence` 按这次重检重写；不过闸门照现有语义标低置信（§7、§11），
 **不拒绝执行**。`--lane N` 用第 N 条道重检，并把它写成新的 `ep-meta.marker_lane`；不给就用当前 `ep-meta.marker_lane`
-（候选只有这一条；万一将来有多条候选，全不过闸门时按断崖比值挑一条、仍标低置信）。band 线的 delete/create/reshape 与后面的
-标签、Profiles、`fig.png`、`fig.mw.json` 在**同一个** `epcraft sync` 撤销组里，⌘Z 一次全撤。重检结果与现有线一致 → 0 个改动
-（只重写 `marker_confidence`）。`--lane` 不带 `--reset-marker` 报错。
+（候选只有这一条；万一将来有多条候选，全不过闸门时按断崖比值挑一条、仍标低置信）。band 线的 delete/create/reshape 落在**一个**撤销组里，
+⌘Z 一次全撤；随后用 `--entry=workbench-to-figure` 刷新标签、Profiles、`fig.png`、`fig.mw.json`。重检结果与现有线一致 → 0 个改动
+（只重写 `marker_confidence`）。
+
+**`workbench sample-band-detect`：样品刻度重叫。** `--reset-peaks` 清掉命名泳道的样品带 override（不给道号 = 全部），按纯自动重叫、重写 `peak_auto` / `peak_overrides`；它不动 `lanes`、`marker bands` 和 `window`，也不动 ladder。之后同样用 `--entry=workbench-to-figure` 刷新派生画板。
 
 ### 9b. 会变什么、永远不变什么
 
 - 会变：泳道标签的位置（跟泳道中心）、marker 标签的位置（跟 band 线）、新泳道的 `?` 标签、消失的泳道/带的标签被删、
   Figure 的胶段与拼缝、Figure 与 Profiles 画板大小、`analysis` 与 `profiles` 层、trimmed 线的颜色、`ep-meta`、`fig.png`、`fig.mw.json`。
-- 永远不变：标签的文字、字体、字号、颜色、**角度**（用户在 app 里转过的，sync 读到后照它重新落位，只把角度记进 `ep-meta`）；
+  这是 `workbench-to-figure` / `workbench-to-profile` 两个派生阶段的合并行为；`lane-position`、`lane-label`、`marker-band-detect`、
+  `sample-band-detect` 各自只动上表（§9a）列出的那一组。
+- 永远不变：标签的文字、字体、字号、颜色、**角度**（用户在 app 里转过的，派生阶段读到后照它重新落位，只把角度记进 `ep-meta`）；
   `labels` 层里用户自加的文字；Workbench 线的位置与名字（重裁只换线下面的像素，胶面 cm 尺寸不变，线不会掉出胶面）；
   `gel` 图的位置与 `xf`（框没动时像素也不动）；`crop` 框。
 - **幂等**：Workbench 与框都没改、标签已在位时，再跑一次是 0 个操作（`文档已经是最新的（0 个改动）`），只重新存盘和导出。
-  重裁过的 sync 之后再跑一次也是 0 个（框 = meta 里的 `frame_px`）。
-- **旧文档（没有 Crop 画板）第一次 sync**：`ep-meta.photo` 不在了 → `[i] 旧文档没有 Crop 画板（照片 <path> 不在了）；要调裁切就重新 render`，
+  重裁过之后再跑一次也是 0 个（框 = meta 里的 `frame_px`）。
+- **旧文档（没有 Crop 画板）第一次跑派生阶段**：`ep-meta.photo` 不在了 → `[i] 旧文档没有 Crop 画板（照片 <path> 不在了）；要调裁切就新建文档`，
   其余照常。照片在 → 用默认参数重跑 stage 1、框挪 `crop.legacy_page_shift`（旧文档的图是修错位之前裁的，§3）、按 meta dpi 裁出来，与内嵌胶面图比（像素尺寸相同且平均 |Δ灰度| ≤ 2.0 级）：
   对不上 → 同一条提示加 `（当时的裁切参数没记下来）`，照常；对上 → 同一个撤销组里补上 Crop 画板、`photo` / `crop` 图层、预览与框，
-  写 `ep-meta.crop`，摘要 `已补上 Crop 画板`。之后再 sync 是 0 个操作。
-  sync 没有 `--gel-size`：重跑用的预设由胶面 cm（取到 0.01）拼出来，trim 为 0、anchor = bottom。所以当时用了 trim、
+  写 `ep-meta.crop`，摘要 `已补上 Crop 画板`。之后再跑是 0 个操作。
+  这些阶段没有 `--gel-size`：重跑用的预设由胶面 cm（取到 0.01）拼出来，trim 为 0、anchor = bottom。所以当时用了 trim、
   `anchor top/center` 或 `--rect` / `--angle` / `--cue` 的旧文档一般对不上，只会得到那条提示（宁可不补，也不补一个错的框）。
-- **旧文档第一次 sync（V9 起）**：页顶留白改按**大写字高**算（旧版按字号），整张 Figure 会上移约 2.3 pt（0.08 cm）、
-  页高相应变短；标签相对胶面的位置不变。一次之后稳定，再 sync 还是 0 个操作。
+- **旧文档第一次跑（V9 起）**：页顶留白改按**大写字高**算（旧版按字号），整张 Figure 会上移约 2.3 pt（0.08 cm）、
+  页高相应变短；标签相对胶面的位置不变。一次之后稳定，再跑还是 0 个操作。
 - **泳道增删**：名字**按序号搬** —— 第 i 格（从左往右数）永远用上一次第 i 格的名字，不看中心位置、不做容差配对。
   所以拖线、调宽窄、把最外侧线拖到胶边都不改名；删掉一条分隔线时它右边的名字整体前移一格，多出来的最后一格是 `?`。
   （旧版按「半个孔距容差就近配」，拖边这种半个孔距的常见编辑会被判成新泳道 —— Issue #1，已弃用。）
 - **band 线**：删掉 = 去掉这个标定点、它的 Figure 标签也删；新增一条 `band <MW>` = 多一个标定点（但没有对应的 Figure 标签）；
   改名 = 改标定值：旧 MW 的 Figure 标签随之删掉，新值自动得到一条默认标签 `"<MW> kD"`（名字 `label band <MW>`，文字可以再改）；新画的 `band <MW>` 线同样。
-- 实测（V7，IMG_1496）：拖泳道 3、把泳道 14 挪进 `trimmed`、删 `band 35`、泳道 2 改名 WT 并染红 → 一次 sync 约 9 s、一个撤销步；
+- 实测（V7，IMG_1496）：拖泳道 3、把泳道 14 挪进 `trimmed`、删 `band 35`、泳道 2 改名 WT 并染红 → 一次派生阶段约 9 s、一个撤销步；
   WT 保持文字和红色，标签 3 重新居中，泳道 14 和 35 kD 的标签被删，Figure 拆成两段；再跑一次 0 个改动。
 
-### 9c. 只改文字：经控制口改标签（然后 sync）
+### 9c. 只改文字：经控制口改标签（然后刷新 Figure）
 
-改泳道名之类的请求**不需要重跑 render**。最省事是请用户在 Figure 上直接改字；要 agent 来改，**用 `edit`**（§9d），
+改泳道名之类的请求**不需要新建文档**。最省事是请用户在 Figure 上直接改字；要 agent 来改，**用 `workbench lane-label`**（§9d），
 下面的手写脚本只是它做的事的记录。控制口的 `text.setText`
 （对象按**完整名字**找；`document.find` 是子串匹配，`label lane 1` 会命中 `label lane 10`–`15`，别用）：
 
@@ -409,19 +426,19 @@ lab = vc_file.layer_by_name(c.document_json(), "labels")
 node = next((n for n in vc_file.lay_children(lab) if n.get("name") == name), None)
 if node:
     c.execute("text.setText", {"id": node["id"], "text": text})
-else:   # 空白道（lanes.json 里是 ""）没有标签对象：在 labels 层新建一个并命名，sync 会把它放到位
+else:   # 空白道（lanes.json 里是 ""）没有标签对象：在 labels 层新建一个并命名，workbench-to-figure 会把它放到位
     c.execute("layer.setCurrent", {"id": lab["id"]})
     c.execute("select.set", {"ids": []})
     r = c.execute("text.create", {"x": 0, "y": 0, "text": text, "size": 8, "font": "Arial", "justify": "center"})
     c.execute("object.setProps", {"id": r["id"], "name": name})
 EOF
-epcraft figure sync fig.vectorcraft
+epcraft pipeline fig.vectorcraft --entry=workbench-to-figure
 ```
 
-`text.setText` 保留第一段文字的样式（字体、字号、颜色不变）。要改样式也请用户在 app 里改，sync 不会覆盖。
+`text.setText` 保留第一段文字的样式（字体、字号、颜色不变）。要改样式也请用户在 app 里改，派生阶段不会覆盖。
 
-**旋转**一条标签同样不用重跑 render：控制口 `object.rotate {ids, angle, origin}`（`angle` 逆时针、**相对**转；`origin` 给锚点，
-点文字的锚点就是 `xf[4..5]`）。转完 `sync`：读到新角度 → 按墨迹框重新落位、只 `move`，角度记进 `ep-meta`。
+**旋转**一条标签同样不用新建文档：控制口 `object.rotate {ids, angle, origin}`（`angle` 逆时针、**相对**转；`origin` 给锚点，
+点文字的锚点就是 `xf[4..5]`）。转完跑 `pipeline --entry=workbench-to-figure`：读到新角度 → 按墨迹框重新落位、只 `move`，角度记进 `ep-meta`。
 
 ```bash
 PYTHONPATH=src python3 - fig.vectorcraft "label lane 3" 90 <<'EOF'
@@ -436,28 +453,36 @@ n = next(x for x in vc_file.lay_children(vc_file.layer_by_name(c.document_json()
 c.execute("object.rotate", {"ids": [n["id"]], "angle": float(sys.argv[3]),
                             "origin": [n["kind"]["xf"][4], n["kind"]["xf"][5]]})
 EOF
-epcraft figure sync fig.vectorcraft
+epcraft pipeline fig.vectorcraft --entry=workbench-to-figure
 ```
 
 别用 `absolute:true` 去「设成 0°」：0.14 实测 `object.rotate {angle: 0, absolute: true}` 对已经是 90° 的文字是空操作；
 要把转过的标签转回水平，就相对转 −90。
 
-### 9d. `edit`：agent 替用户改（然后自动 sync）
+### 9d. agent 替用户改：`lane-label` / `marker-band-detect`
 
-`epcraft workbench edit fig.vectorcraft [--keep 2-7 | --trim 1,8-15] [--marker-lane N] [--shift-labels K] [--labels a,b,…] [--label N=TEXT …] [--no-sync]`（`figure edit` 是同一条命令的别名）
+`lane-label` 管名字与 trim，`marker-band-detect` 管换梯子：
 
-`doc_edit.plan_edit` 读活文档（`workbench.from_document`，泳道号 = Workbench 上现在的泳道），生成与 `plan_sync` 同一套 op，
-`sync_exec.apply_ops_live(label="epcraft edit")` 一个撤销步落下，然后照常 `sync`（第二个撤销步）。
+```bash
+epcraft workbench lane-label fig.vectorcraft [--lanes lanes.json] [--trim-lanes 1,8-15] \
+        [--shift-labels K] [--label N=TEXT …] [--label-angle 0] [--port 7797]
+epcraft workbench marker-band-detect fig.vectorcraft [--markers … --preset …] [--lane N] [--port 7797]
+```
+
+`lane-label` 读活文档（`workbench.from_document`，泳道号 = Workbench 上现在的泳道），生成与 `plan_sync` 同一套 op，
+落在一个撤销组里，只动 `analysis`（泳道号）、`trimmed`（trim 标记）与 `ep-meta`，**从不挪分隔线**。`marker-band-detect --lane N`
+把 `marker bands` 层的每条线 `reshape` 到泳道 N 并重写 `ep-meta.marker_lane`。两者完成后都用
+`--entry=workbench-to-figure`（需要曲线时再加 `--entry=workbench-to-profile`）刷新派生画板。
 
 | 选项 | 做的事 |
 |---|---|
-| `--keep` / `--trim` | 清空 `trimmed` 层，每条要拿掉的泳道画一条 trim 短线（位置样式同 render）；集合没变 = 0 个操作 |
-| `--marker-lane N` | `marker bands` 层每条线 `reshape` 到泳道 N（两端 = 泳道边 ± 0.15 cm，y = 原中点 y）：标定换到这条梯子 |
+| `--trim-lanes`（`--keep` / `--trim` 已移除） | 清空 `trimmed` 层，每条要拿掉的泳道画一条 trim 短线（位置样式同 crop-to-workbench）；集合没变 = 0 个操作 |
+| `marker-band-detect --lane N`（旧的 `--marker-lane N` 已移除） | `marker bands` 层每条线 `reshape` 到泳道 N（两端 = 泳道边 ± 0.15 cm，y = 原中点 y）：标定换到这条梯子 |
 | `--shift-labels K` | 现在每道的名字整体右移 K 格（负 = 左移），先于下面两项 |
-| `--labels` / `--label N=TEXT` | 有 `label lane n` 对象的 `text.setText`（样式与角度不动）；没有的写进 ep-meta `lane_names`，随后的 sync 按 `lane_angles` 新建 —— 新标签与其它标签同角度 |
+| `--lanes` / `--label N=TEXT` | 有 `label lane n` 对象的 `text.setText`（样式与角度不动）；没有的写进 ep-meta `lane_names`，随后的派生阶段按 `lane_angles` 新建 —— 新标签与其它标签同角度 |
 
-标签对象的号是上一次 sync 的泳道号：按 `prev_centres_cm` 用 `match_lanes` 对到现在的泳道（与 plan_sync 一样）；
-上次 sync 之后才新加的泳道没有对应 → 报「先 sync 一次」。越界、全部 trim → 报错，什么都不改。
+标签对象的号是上一次派生的泳道号：按 `prev_centres_cm` 用 `match_lanes` 对到现在的泳道（与 plan_sync 一样）；
+上次派生之后才新加的泳道没有对应 → 报「先跑一次 workbench-to-figure」。越界、全部 trim → 报错，什么都不改。
 
 ## 10. 命令
 
@@ -471,29 +496,47 @@ epcraft selftest                           # 离线冒烟检查：胶体预设�
 epcraft crop probe photo.jpeg --gel-size src/epcraft/data/gel_size.json [--gel-lanes N] [--rect x0,y0,x1,y1] \
         [--markers src/epcraft/data/markers.json --preset 3 --lanes lanes.json]
 
-# 出文档 + fig.png + fig.mw.json
-epcraft figure render photo.jpeg --out fig.vectorcraft \
+# 一条命令跑到尾：文档 + fig.png + fig.mw.json（先 epcraft launch，pipeline 自己不启动 app）
+epcraft launch
+epcraft pipeline photo.jpeg --out fig.vectorcraft \
         --markers src/epcraft/data/markers.json --preset 3 --lanes lanes.json \
         --gel-size src/epcraft/data/gel_size.json [--trim-lanes 1,2,14-15] [--dpi 300] [--profiles stack|strips] \
-        [--label-angle 90] [--marker-label-angle 0] [--port 7797] [--no-mw]
+        [--label-angle 90] [--marker-label-angle 0] [--port 7797]
 
-# 用户在 VectorCraft 里改完之后
-epcraft figure sync fig.vectorcraft [--dry-run]
+# 单阶段（与 pipeline 的阶段同名）：画板创建（离线）→ 打开文档 → 照片进 Crop → 自动放框 → 裁胶种 Workbench
+epcraft canvas init-canvas fig.vectorcraft
+epcraft launch fig.vectorcraft
+epcraft canvas img-to-crop photo.jpeg --doc fig.vectorcraft --gel-size src/epcraft/data/gel_size.json
+epcraft crop detect fig.vectorcraft
+epcraft canvas crop-to-workbench fig.vectorcraft --markers src/epcraft/data/markers.json --preset 3 --lanes lanes.json
+epcraft workbench lane-position fig.vectorcraft --mode auto
+epcraft workbench lane-label fig.vectorcraft
+epcraft workbench marker-band-detect fig.vectorcraft
+epcraft workbench sample-band-detect fig.vectorcraft
 
-# agent 替用户改 trim / marker 泳道 / 泳道名（§9d），然后自动 sync
-epcraft workbench edit fig.vectorcraft [--keep 2-7] [--marker-lane 2] [--shift-labels 1] [--label 9=M]
+# 用户在 VectorCraft 里改完之后：从「改动归属的那一阶段」续跑
+epcraft pipeline fig.vectorcraft --entry=crop-to-workbench   # 挪了 Crop 框
+epcraft pipeline fig.vectorcraft --entry=lane-label          # 拖了分隔线，只重做号 / 名字 / trim
+epcraft pipeline fig.vectorcraft --entry=marker-band-detect  # 整把梯子偏了
+epcraft pipeline fig.vectorcraft --entry=workbench-to-figure # 派生 Figure + fig.png + fig.mw.json
 
-# 控制口 / 只导出 Figure 画板 / Workbench 数据交换（§13）
+# agent 替用户改 trim / 泳道名 / marker 泳道（§9d）
+epcraft workbench lane-label fig.vectorcraft --trim-lanes 1,8-15 --shift-labels 1 --label 9=M
+epcraft workbench marker-band-detect fig.vectorcraft --lane 2
+
+# 控制口 / 按画板导出 / 画板 JSON 交换（§13）
 epcraft launch [fig.vectorcraft] [--port 7797]
-epcraft figure export fig.vectorcraft [--out fig.png] [--dpi 300] [--background white] [--port 7797]
-epcraft workbench export fig.vectorcraft [--out workbench.json]      # 省略 --out = stdout
-epcraft workbench import fig.vectorcraft --input workbench.json [--no-sync] [--dpi 300]
+epcraft export fig.vectorcraft --canvas figure [--out fig.png] [--dpi 300] [--background white] [--port 7797]
+epcraft export fig.vectorcraft --canvas workbench --format json [--out workbench.json]   # 省略 --out = <stem>.workbench.json
+epcraft import fig.vectorcraft --canvas workbench --input workbench.json [--port 7797]
 
 ```
 
 ## 10a. marker 检出：按序直挂 + 置信标记（取代旧的补位流程）
 
-render 的 marker 道检出**从不拒绝**：候选道逐条试，第一条过闸门的赢（同旧行为）；全不过 → 取断崖比值最好的那条道，
+第一次 `workbench marker-band-detect`（Workbench 上还没有 band 线）的 marker 道检出**从不拒绝**：按候选道
+（`lanes.json` 的 `marker_lanes` + marker 配置的 `marker_lane`，记在 `ep-meta.marker_lanes`）逐条试，第一条过闸门的赢；
+全不过 → 取断崖比值最好的那条道，
 **照样出文档、照样出 band 线与 MW**，只是整体标成 **低置信**。检出与标定是一步：第 k 条检出带（y 升序）
 直接拿标签展开后的第 k 个 MW，落在检出位置上；叫出 k 条就放 k 条线（k < N 时只挂前 k 个）。
 没有配对、没有凑数（不再并线 / 插线凑够 N 条）、也不再有「等用户拖线」这一步。
@@ -506,27 +549,28 @@ render 的 marker 道检出**从不拒绝**：候选道逐条试，第一条过�
   「按断崖比值挑一条道」的依据 —— 它们不改变闸门本身的判定，但确实决定选哪条道。
 - `fig.mw.json`：`calibration.low_confidence: true`（字段更名，语义不变），报告的**第一条注**写明「低置信：
   marker 道未过标准」之类的措辞 —— MW 照常给，只是不背书。
-- **拖线纯是可选纠错**：用户在 Workbench 上把 `band <MW>` 线拖 / 删 / 改名，然后 `sync`，标定与 Figure 标签跟着更新。
-  这不叫「认证」：sync 不清除也不新增低置信标记（它只沿用 render 时记下的 `marker_confidence`）。
-- **停在一两口带也照样交付**：`band <MW>` 线只剩 0 / 1 / 2 条时 sync 不拒绝（旧规则「至少 3 条」已废）。标定点如实写：
+- **拖线纯是可选纠错**：用户在 Workbench 上把 `band <MW>` 线拖 / 删 / 改名，然后跑 `--entry=workbench-to-figure`（或 `marker-band-detect`），标定与 Figure 标签跟着更新。
+  这不叫「认证」：派生阶段不清除也不新增低置信标记（它只沿用 `marker-band-detect` 时记下的 `marker_confidence`）。
+  检出过之后重跑 `marker-band-detect` 只认 `ep-meta.marker_lane` 这一条道，不再在候选道里猜；要换道用 `--lane N`。
+- **停在一两口带也照样交付**：`band <MW>` 线只剩 0 / 1 / 2 条时派生阶段不拒绝（旧规则「至少 3 条」已废）。标定点如实写：
   0 条 → `calibration.points: []`；1 条 → 单点（只是记下来，不拿它估任何 MW）；2 条 → 正常在这两点之间插值。0/1 条插不出值，
   样品带 `mw_kda: null`（终端表里不给数字）、报告注原话「标定点不足 2 条（k 条 band 线）：样品分子量无法估计」。
-  文档里的低置信标记保持不变（sync 不新增也不清除）：render 时条数本来就不够（`picked < need`）的，`fig.mw.json` 里
-  这条「无法估计」的注会排在低置信首注之后；render 时本来是正常的文档，删线只多出这条「无法估计」的注，不会忽然多一个
+  文档里的低置信标记保持不变（派生阶段不新增也不清除）：检出时条数本来就不够（`picked < need`）的，`fig.mw.json` 里
+  这条「无法估计」的注会排在低置信首注之后；原本正常的文档，删线只多出这条「无法估计」的注，不会忽然多一个
   低置信标记 —— 别把它说成新警告。交付时照实说「MW 估计不出」。
   给不出数就说给不出，**不补造标定、不插假线**。
-- **线一条不剩也能读回 marker 道**：`marker_lane` 记在 `ep-meta` 里；`marker bands` 图层 0 条线时 sync 用它，
-  不会因为「量不到线」就失败（`ep-meta` 里也没有才报错，提示重新 render 或补 `marker_lane`）。
+- **线一条不剩也能读回 marker 道**：`marker_lane` 记在 `ep-meta` 里；`marker bands` 图层 0 条线时派生阶段用它，
+  不会因为「量不到线」就失败（`ep-meta` 里也没有才报错，提示补 `marker_lane`）。
 - **劈峰只提示不代劳**（Q17，将错就错）：检出 ≥ 3 条时，若最小相邻间距 < 0.4 × 相邻间距中位数，
   `notes` 加一条 `识别条带偏多：y≈a 与 y≈b 疑似同一带劈成双峰，请微调`。不并峰、不拦截、不替用户改线；
   把这条提示原样转告用户即可。
 
-render 的其它开关（全是 stage 1；出图后也可以在 Crop 画板上调框再 sync）：`--gel-cm`、`--gel-lanes`、`--trim-top-cm` / `--trim-bottom-cm`、`--angle` / `--no-rotate`、
-`--longest`（分析缩略图长边，默认 700）、`--cue dark|chroma|union`、`--ink-thr`、`--rect`。
+`crop detect` / `crop probe`（`canvas img-to-crop` 与 `pipeline` 也收）的其它开关（全是 stage 1；出图后也可以在 Crop 画板上调框再 `--entry=crop-to-workbench`）：`--gel-cm`、`--gel-lanes`、`--trim-top-cm` / `--trim-bottom-cm`、`--angle` / `--no-rotate`、
+`--longest`（分析缩略图长边，默认 700）、`--cue dark|chroma|union`、`--ink-thr`、`--rect`。显式给过的开关记进 `ep-meta.crop.stage1`，之后省略就沿用。
 标签角度：`--label-angle`（泳道名默认值）、`--marker-label-angle`（marker 标签默认值），或 `lanes.json` / `markers.json`
-里每项的 `angle`（度，逆时针；90 = 从下往上读）。sync 不需要角度参数：它从文档读。
-`--out` 给 `.png` 也行（取同名 stem）。已有的 `fig.vectorcraft` 先备份成 `fig.vectorcraft.bak`；
-它在 VectorCraft 里开着且有没存的改动时 render 拒绝（免得覆盖用户的修改）。
+里每项的 `angle`（度，逆时针；90 = 从下往上读）。派生阶段不需要角度参数：它从文档读。
+已有同名 `fig.vectorcraft` 时 `canvas init-canvas` 拒绝覆盖（不建 `.bak`）；`canvas img-to-crop` 要求文档已在标签页里打开，
+会先把标签页里的未存改动存盘再写入。各阶段发现没有实质变化时不写盘（重复跑同一个阶段是 0 个改动）。
 
 ## 11. 已移除 → 用什么代替
 
@@ -534,14 +578,15 @@ render 的其它开关（全是 stage 1；出图后也可以在 Crop 画板上�
 
 | 已移除 | 代替 |
 |---|---|
-| 老扁平 `export` 子命令、`fig.html` 编辑器、`fig.scene.json`、`fig.gel.png` | VectorCraft 里改；`epcraft figure sync` 重新导出 `fig.png`。要单独导出 Figure 用 `epcraft figure export DOC`（只出 PNG） |
+| 老扁平 `export` 子命令、`fig.html` 编辑器、`fig.scene.json`、`fig.gel.png` | VectorCraft 里改；`epcraft pipeline DOC --entry=workbench-to-figure` 重新导出 `fig.png`。要单独导出一个画板用 `epcraft export DOC --canvas {figure,crop,workbench,profile,all}` |
+| `epcraft workflow …` 整组、老扁平 `render` / `sync` / `edit`、`workbench export` / `import` | `epcraft canvas …` 的过渡、按画板分工的 `epcraft crop` / `epcraft workbench` 阶段命令，或 `epcraft pipeline --entry=<stage>`；画板数据用 `epcraft export` / `import --canvas …`（见 `docs/specs/canvas-pipeline.md` §9） |
 | `--svg` | `fig.vectorcraft` 本身是矢量文档；要 SVG 在 VectorCraft 里 File → Export |
 | `--no-editor` | 不再写 HTML 编辑器 |
 | `--debug` 覆盖图 | Workbench 画板（`lanes` / `window` / `marker bands` / `analysis` 图层） |
 | `--record` JSON | Workbench 上的线 + `ep-meta`；数值在 `fig.mw.json` |
 | `--keep-lanes` | `--trim-lanes`（写要拿掉的），或在 `trimmed` 里给那条泳道画一条 trim 标记 |
 | `--marker-policy` | 固定行为：marker 泳道被 trim 时只标定、不画标签 |
-| `--pair-force`、`y_px` 手动标定、`--no-draft` | 配对与凑数都没有了：marker 带检出即挂 MW（按序），条数不符只降置信度（低置信标记见 §10a）。要纠正标定就在 Workbench 上拖 / 删 / 改名 `band <MW>` 线，然后 sync（纯可选） |
+| `--pair-force`、`y_px` 手动标定、`--no-draft` | 配对与凑数都没有了：marker 带检出即挂 MW（按序），条数不符只降置信度（低置信标记见 §10a）。要纠正标定就在 Workbench 上拖 / 删 / 改名 `band <MW>` 线，然后跑 `--entry=workbench-to-figure`（纯可选） |
 | `--mw-method interp` | 没有可选方法：MW 一律在相邻两条 marker 带之间插值，全局拟合被禁止 |
 | `--margin-frac`、`--splice-gap-cm` | 页面规则自动推导；拼缝固定 0.15 cm |
 | `--font`、`--outline` / `--no-outline` | 字体与样式在 VectorCraft 里改（默认 Arial） |
@@ -564,26 +609,27 @@ render 的其它开关（全是 stage 1；出图后也可以在 Crop 画板上�
 | `src/epcraft/gel/profiles.py` | 剖面、叫带、标定、报告 v2（§7） |
 | `src/epcraft/gel/mw.py` | MW 数学、标签 → MW 槽位展开、终端表与写盘 |
 | `src/epcraft/figure/workbench.py` | Workbench 模型：建（`from_image`）、画、读回（`from_document`）、校验、泳道名匹配 |
-| `src/epcraft/figure/figure.py` | Figure / Profiles 画板、整份文档（`build_document`）、sync 增量计划（`plan_sync`） |
-| `src/epcraft/vc/doc_edit.py` | `edit` 的改动计划（`plan_edit`：trim、marker 泳道、泳道名），出与 `plan_sync` 同一套 op |
+| `src/epcraft/figure/figure.py` | Figure / Profiles 画板、整份文档（`build_document`）、增量计划（`plan_sync`） |
+| `src/epcraft/vc/doc_edit.py` | `workbench lane-label` / `marker-band-detect` 的改动计划（`plan_edit`：trim、marker 泳道、泳道名），出与 `plan_sync` 同一套 op |
 | `src/epcraft/vc/file.py` | `.vectorcraft` 读写（内联 / blobs / gzip 三种编码；对象从 `src/epcraft/templates/kinds.vectorcraft` 深拷贝） |
 | `src/epcraft/vc/control.py` | 控制口客户端：连接/启动、对话框、存盘轮询、导出核对、撤销组 |
-| `src/epcraft/vc/sync.py` | 把 `plan_sync` 的操作落到活文档上 |
+| `src/epcraft/vc/sync.py` | 把 `plan_sync` 的操作落到活文档上（阶段共用） |
 | `src/epcraft/cli/doctor.py` | `doctor` |
-| `src/epcraft/cli/canvas.py` | 公开层级命令：`launch`、`figure export`、`workbench export` / `import` 的参数、路径保护与错误边界 |
+| `src/epcraft/cli/canvas.py` | 公开命令树：`launch`、`pipeline`、`canvas` / `crop` / `workbench` 各阶段、`export` / `import` 的参数、路径保护与错误边界（spec `canvas-pipeline.md` §4） |
+| `src/epcraft/cli/stages.py` | 各阶段命令的处理函数接线（`canvas` 过渡、`crop` / `workbench` 阶段、`export` / `import`、`pipeline`） |
 | `src/epcraft/figure/workbench_io.py` | Workbench JSON 的导出 / 导入与整份校验（§13） |
-| `tests/` | 仓库回归测试，从仓库根运行 `PYTHONPATH=src python3 -m tests`。覆盖假控制口上的 sync、裁切框几何与读回、CLI 分发以及 Workbench JSON 往返与校验。 |
+| `tests/` | 仓库回归测试，从仓库根运行 `PYTHONPATH=src python3 -m tests`。覆盖假控制口上的阶段命令、裁切框几何与读回、CLI 分发以及 Workbench JSON 往返与校验。 |
 
 ## 13. Workbench 数据交换（`src/epcraft/figure/workbench_io.py`）
 
-两个公开命令，读写的是**泳道数据**，不是 render 的配置（`lanes.json` / `markers.json`，§1），也不是 MW 报告（`fig.mw.json`，§7）：
+两个公开命令（顶层 `export` / `import` 的 `--canvas workbench` 形式），读写的是**泳道数据**，不是检出配置（`lanes.json` / `markers.json`，§1），也不是 MW 报告（`fig.mw.json`，§7）：
 
 ```bash
-epcraft workbench export fig.vectorcraft [--out workbench.json]   # 省略 --out => JSON 写到 stdout
-epcraft workbench import fig.vectorcraft --input workbench.json [--no-sync] [--dpi 300] [--port 7797]
+epcraft export fig.vectorcraft --canvas workbench --format json [--out workbench.json]   # 省略 --out = <stem>.workbench.json
+epcraft import fig.vectorcraft --canvas workbench --input workbench.json [--port 7797]
 ```
 
-导出连控制口读**活文档**（没开就打开），未存盘的泳道名也会带上；所有几何量都是胶面 cm（原点 = 胶面左上角，与 §4/§5 同一口径）。导入先整份校验，再改活文档，全部操作落在**一个**撤销组 `epcraft workbench import` 里；默认随后 sync（刷新 Figure / Profiles / `fig.png` / `fig.mw.json`），`--no-sync` 则只改文档、不存盘也不刷新。
+导出连控制口读**活文档**（没开就打开），未存盘的泳道名也会带上；所有几何量都是胶面 cm（原点 = 胶面左上角，与 §4/§5 同一口径）。导入先整份校验，再改活文档，全部操作落在**一个**撤销组里，然后存盘；它**不跑下游阶段**，消息会告诉你接下来该跑哪条 `epcraft canvas …` 或 `pipeline --entry=…`（通常是 `--entry=workbench-to-figure` 来刷新 Figure / Profiles / `fig.png` / `fig.mw.json`）。
 
 ### 13a. JSON 格式（`version: 1`）
 
@@ -640,7 +686,7 @@ epcraft workbench import fig.vectorcraft --input workbench.json [--no-sync] [--d
 
 ### 13c. 与其它文件的关系
 
-- 泳道名 = 标签文字；改名字请改这里的 `name` 再导入，或走 `workbench edit --label n=…`（§9d），不要重跑 render。
+- 泳道名 = 标签文字；改名字请改这里的 `name` 再导入，或走 `workbench lane-label --label n=…`（§9d），不要新建文档。
 - `bands[].mw` 必须与 `band <MW>` 线名里的数字同一套（§5）；MW 报告和 Figure 是导入 + sync 之后**派生**出来的，不写回这个文件。
 - 泳道号是**保留 + trimmed 一起**从左往右数；`sample_bands` 不落在 marker 道。
-- 它替代不了 `lanes.json` / `markers.json`：那两个是 render 的种子配置；这份 JSON 只记录 Workbench 当前长什么样。
+- 它替代不了 `lanes.json` / `markers.json`：那两个是检出（`crop-to-workbench`）的种子配置；这份 JSON 只记录 Workbench 当前长什么样。

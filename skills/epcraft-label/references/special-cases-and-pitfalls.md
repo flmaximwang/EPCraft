@@ -28,9 +28,9 @@ stage 1 改用 `N × lane_pitch_cm` 推可见宽度并据此定标，种子梳�
 
 ## 2. marker 泳道不过标准（剖面不像梯子）
 
-render 按 `lanes.json` `marker_lanes`（再加 marker 预设的 `marker_lane`）的顺序逐条试：**第一条过闸门的就是 marker 泳道**。
+第一次 `workbench marker-band-detect`（Workbench 上还没有 band 线时）按 `lanes.json` `marker_lanes`（再加 marker 预设的 `marker_lane`）的顺序逐条试：**第一条过闸门的就是 marker 泳道**。
 「过闸门」= 剖面上显著度前 N 名（N = 标签展开后的 MW 槽位数）满足第 N 名 ≥ 2 × 第 N+1 名、第 N 名 ≥ 1.5 灰度级
-（conventions §7）。每条不过的道打一行 `[!] marker 泳道 n 未过标准：…`（消息里写是哪道闸门、取出了哪几条 y）。
+（conventions §7）。每条不过的道打一行 `[!] marker 候选泳道 n 没过闸门（…）`（消息里写是哪道闸门）。
 **全部不过也不拒绝**：取断崖比值最好的那条道，文档照样出来，band 线按序挂上前 k 个 MW，只把整份标成
 **低置信**（`[!] 低置信`，conventions §10a）：`ep-meta.marker_confidence`（`ok/picked/need/gate/notes`）、
 `fig.mw.json` 的 `calibration.low_confidence: true`、报告首注写明低置信。叫出的条数少于 N 同样只降置信度（`picked < need`）。
@@ -44,13 +44,14 @@ render 按 `lanes.json` `marker_lanes`（再加 marker 预设的 `marker_lane`�
 按 y 值判断是哪种情况：
 
 - **少一条、而且是这条梯子上确实没有的那条**（例如没跑出 35 kD；老批次在 IMG_1497 上就是手改 marker 标签凑的）：
-  现在不拒绝，会按序挂前 k 个 MW 并标低置信（尾部少 MW）。更干净的做法是复制一份 markers.json、删掉那条标签再 render；
-  或换一条完整的梯子泳道。已经 render 出来了，在 Workbench 上**删掉 `band 35` 线**再 sync 也行（它的标定点和 Figure
-  标签一起去掉），不要手改 marker 标签文字。
+  现在不拒绝，会按序挂前 k 个 MW 并标低置信（尾部少 MW）。更干净的做法是复制一份 markers.json、删掉那条标签再重跑
+  `marker-band-detect --markers`；或换一条完整的梯子泳道（`--lane N`）。已经检出来了，在 Workbench 上**删掉 `band 35` 线**
+  再 `pipeline --entry=workbench-to-figure` 也行（它的标定点和 Figure 标签一起去掉），不要手改 marker 标签文字。
 - **胶边损坏**（IMG_1497 泳道 1 压在胶左缘的破损上）：这条道的背景噪声高（1.88 灰度级），淡的 250 kD 被淹掉，只叫出 10/11，
-  于是低置信。列出**所有**梯子孔（`"marker_lanes": [1, 2, 3]`），render 会自动换到泳道 2。
-- **多叫一两条 / 位置明显不对**：先 `probe` 看每道叫出的 y 与噪声；或换梯子孔。已经 render 出来时，在 Workbench 上拖 /
-  删 / 改名 `band <MW>` 线，然后 sync —— 这是可选的核对与纠错，不做也能交付（带低置信标记）。
+  于是低置信。列出**所有**梯子孔（`"marker_lanes": [1, 2, 3]`），第一次 `marker-band-detect` 会自动换到过闸门的泳道；
+  已经检出过的文档用 `marker-band-detect --lane 2` 点名换道。
+- **多叫一两条 / 位置明显不对**：先 `crop probe` 看每道叫出的 y 与噪声；或换梯子孔。已经检出来时，在 Workbench 上拖 /
+  删 / 改名 `band <MW>` 线，然后 `pipeline --entry=workbench-to-figure` —— 这是可选的核对与纠错，不做也能交付（带低置信标记）。
 - **只剩 0 / 1 条 band 线（标定被删没了）**：sync 不拒绝（旧「至少 3 条」规则已废，conventions §10a）：标定点如实记
   `[]` 或单点，样品带**全部** `mw_kda: null`（单点不估，哪怕 y 正好对上）、报告注「标定点不足 2 条…样品分子量无法估计」，
   文档 / Figure / band 表照出；

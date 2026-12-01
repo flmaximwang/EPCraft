@@ -1,0 +1,815 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""workbench —— Workbench 画板的四个原子阶段 + `canvas crop-to-workbench`。
+
+每个命令**只写自己那一层**（spec `canvas-pipeline.md` §6 的 Write 列），所以从任何 `--entry` 续跑都安全：
+
+    canvas crop-to-workbench   Crop 框 → 胶面图、window、泳道分隔线种子、ep-meta
+                               （不画泳道号 / trim / band 线 / 刻度 —— 它们归下面四条）
+    workbench lane-position    只重建 lanes 图层（auto = 重新种子；manual = --positions/--move/--line）
+    workbench lane-label       只重建 analysis（泳道号）与 trimmed（灰短线），+ ep-meta 的泳道名/角度
+    workbench marker-band-detect  只重建 marker bands 图层（重叫梯子）+ ep-meta.marker_lane/confidence
+    workbench sample-band-detect  只重建 sample bands（刻度）+ ep-meta 的 peak_auto / peak_overrides / bands
+
+前一条走磁盘重播种（结构全换，最稳）；后四条走活文档的撤销组（`vc.sync.apply_ops_live`），
+所以 `⌘Z` 能整体撤回，而且**没动的图层一个对象都不会变**（§10.3 的隔离断言就靠这个）。
+"""
+import argparse
+import json
+import math
+import os
+
+from ..gel import crop as crop_geom
+from ..gel import profiles
+from ..gel import session as gel_session
+from ..gel import wells as well_grid
+from ..gel import marker_redetect
+from ..figure import figure
+from ..figure import workbench as wb
+from ..gfx.geometry import load_dims_after
+from ..vc import control as vc_control
+from ..vc import file as vc_file
+from ..vc import sync as sync_exec
+from . import config as wconfig
+from . import document as wdoc
+
+
+PT = vc_file.PT_PER_CM
+_WB_LAYERS = ("gel", "window", "lanes", "trimmed", "analysis", "sample bands", "marker bands")
+
+
+# ---------------------------------------------------------------- 线工具的共用小件
+
+def _layer_nodes(document, layer_name):
+    lay = vc_file.layer_by_name(document, layer_name)
+    if lay is None:
+        return []
+    return [n for _l, n in vc_file.walk({"layers": [lay]})]
+
+
+def _line_nodes(document, layer_name):
+    """图层里能当直线读的对象（与 workbench.from_document 的 lines() 同口径，含组内对象）。"""
+    out = []
+    for n in _layer_nodes(document, layer_name):
+        k = n.get("kind") or {}
+        subs = (k.get("path") or {}).get("subpaths") or []
+        if k.get("type") == "path" and len(subs) == 1 and not subs[0].get("closed"):
+            out.append(n)
+    return out
+
+
+def _mid(n):
+    (x0, y0), (x1, y1) = vc_file.line_ends(n)
+    return (x0 + x1) / 2.0, (y0 + y1) / 2.0, abs(x1 - x0) <= abs(y1 - y0), n
+
+
+def _same_pt(a, b, tol=0.01):
+    return abs(a[0] - b[0]) <= tol and abs(a[1] - b[1]) <= tol
+
+
+def _reshape(node, a, b, ops):
+    got = list(vc_file.line_ends(node))
+    if _same_pt(tuple(got[0]), a) and _same_pt(tuple(got[1]), b):
+        return False
+    ops.append({"op": "reshape", "id": node["id"], "points": [list(a), list(b)], "closed": False})
+    return True
+
+
+def _line_spec(layer, name, a, b, rgb, width):
+    return {"kind": "line", "layer": layer, "name": name,
+            "a": [float(a[0]), float(a[1])], "b": [float(b[0]), float(b[1])],
+            "rgb": list(rgb), "width": float(width)}
+
+
+def _spec_pt(sp, gx, gy):
+    """厘米线的规格 → 文档 pt 的规格（create 走 sync_exec）。"""
+    return dict(sp, a=[gx + sp["a"][0] * PT, gy + sp["a"][1] * PT],
+                b=[gx + sp["b"][0] * PT, gy + sp["b"][1] * PT])
+
+
+def _edge_x(xt, xb, y_cm, height_cm):
+    """分隔线在 y 处的 x：edges 记的是胶顶（y=0）/ 胶底（y=H）两行的值。
+
+    线实际画在积分窗 top..bottom 之间，所以窗口端点要按同一条直线插值 —— 直接拿胶顶 / 胶底的
+    x 去画会把斜线画成另一条斜率，`from_document` 再延长回两行时值就偏了（梯形泳道尤其明显）。
+    """
+    if abs(float(xb) - float(xt)) <= 1e-12:
+        return float(xt)
+    y = min(float(height_cm), max(0.0, float(y_cm)))
+    return float(xt) + (float(xb) - float(xt)) * (y / float(height_cm))
+
+
+def _edges_ops(document, model, edges, top, bottom):
+    """把 lanes 图层的 n+1 条线摆成 edges=[(x_top, x_bottom)]（按 x 排序、多删少补）。
+
+    edges 的两个 x 是**胶顶 / 胶底**两行的值；落笔时插值到 window 的 top / bottom。
+    """
+    gx, gy = vc_file.doc_origin(document)
+    H = float(model["gel"]["height_cm"])
+
+    def drawn(xt, xb):
+        return ((gx + _edge_x(xt, xb, top, H) * PT, gy + top * PT),
+                (gx + _edge_x(xt, xb, bottom, H) * PT, gy + bottom * PT))
+
+    lnodes = sorted(_line_nodes(document, "lanes"), key=lambda n: _mid(n)[0])
+    targets = [drawn(xt, xb) for xt, xb in edges]
+    ops = []
+    for n, (a, b) in zip(lnodes, targets):
+        _reshape(n, a, b, ops)
+    for n in lnodes[len(targets):]:
+        ops.append({"op": "delete", "id": n["id"]})
+    for xt, xb in edges[len(lnodes):]:
+        a, b = drawn(xt, xb)
+        ops.append({"op": "create", "layer": "lanes", "spec": _line_spec(
+            "lanes", "lane", a, b, wb.RGB["lane"], wb.LINE_W)})
+    return ops, lnodes, targets
+
+
+# ---------------------------------------------------------------- 活文档：读 → 计划 → 落 → 存
+
+def live(path, port, what="这一步"):
+    """打开/激活该文档并读回（文档, 模型, 胶面图, client）。"""
+    client, document, blobs = wdoc.live_document(port, path)
+    gel, png = wdoc.gel_png(document, blobs)
+    model, notes = wdoc.model_from(document)
+    return {"client": client, "document": document, "model": model, "notes": notes,
+            "gel": gel, "png": png, "blobs": blobs}
+
+
+def commit(ctx, ops, path, label, quiet_empty=True):
+    """把 ops 落进活文档、存盘。返回摘要 dict（空 → {}）。
+
+    0 个改动时不发撤销组、不存盘：各阶段的「跑两次不变」是**字节级** no-op（spec §10.1 / §10.3），
+    存一次盘也会改写文件（时间戳、对象 id 分配都算改动）。
+    """
+    if not ops:
+        if quiet_empty:
+            print("[i] 已经是最新的（0 个改动）")
+        return {}
+    done = sync_exec.apply_ops_live(ctx["client"], ops, ctx["document"], label=label)
+    print("[i] 已更新：%s（一个撤销步「%s」，⌘Z 可整体撤回）" % (sync_exec.describe(done), label))
+    ctx["client"].save(path)
+    return done
+
+
+def _meta_ops(ctx, patch=None, delete=()):
+    """ep-meta 的一次性 set_text op：合并 patch、删掉 delete 里的键；值没变 → []。
+
+    直接复用 `wdoc.meta_op` 只能合并、不能删键；`--reset-peaks` 清空 override 时需要真的把旧
+    `peak_overrides` 从文本里拿掉（合并一个 pop 过的 dict 不会删掉旧键）。
+    """
+    document = ctx["document"]
+    node = vc_file.meta_node(document)
+    if node is None:
+        raise RuntimeError("文档没有 ep-meta 文字对象 —— 先跑 `epcraft canvas init-canvas <doc>`")
+    old = wdoc.load_meta(document)
+    merged = dict(old, **(patch or {}))
+    for key in delete:
+        merged.pop(key, None)
+    if merged == old:
+        return []
+    return [{"op": "set_text", "id": node["id"],
+             "text": json.dumps(merged, ensure_ascii=False, separators=(",", ":"))}]
+
+
+def meta_patch(ctx, patch):
+    """→ [set_text op] 或 []（ep-meta 合并 patch，值没变就不发）。"""
+    return _meta_ops(ctx, patch)
+
+
+def _dpi(args, meta):
+    return wconfig.dpi(args, meta)
+
+
+def _warning_lines(notes):
+    for n in notes or []:
+        print("[i] %s" % n)
+
+
+# ---------------------------------------------------------------- canvas crop-to-workbench
+
+def _seed_geometry(png, preset, lane_count, pitch_cm):
+    """胶面图 → (泳道几何, 种子信息)：加样孔定相位 / 等距梳子（wells.seed）。"""
+    w, h, gray = profiles.gel_gray(png)
+    ppc = w / float(preset["width_cm"])
+    sd = well_grid.seed(gray, w, h, ppc, lane_count, float(pitch_cm))
+    centres = [sd["first_cm"] + k * sd["pitch_cm"] for k in range(lane_count)]
+    lanes = wb._cells(centres, float(preset["width_cm"]), (), sd["pitch_cm"] / 2.0, sd["pitch_cm"] / 2.0)
+    return lanes, sd
+
+
+def _workbench_model(preset, lanes, marker_lane, marker_labels, meta, trim, lane_names, height_cm):
+    """建一个「只有几何」的 Workbench 模型（0 条 band 线、0 个刻度）。"""
+    width_cm = float(preset["width_cm"])
+    top, bottom = wb.TOP_GUARD_CM, height_cm * (1.0 - wb.BOTTOM_GUARD)
+    for ln in lanes:
+        ln["trimmed"] = ln["trimmed"] if "trimmed" in ln else False
+    m = dict(meta)
+    m["lane_names"] = list(lane_names)
+    m["marker_lane"] = int(marker_lane)
+    m["marker_labels"] = [{"text": _entry_text(e), "mws": list(mw)} for e, mw in _label_mws(marker_labels)]
+    m["prev_centres_cm"] = [round((ln["left_cm"] + ln["right_cm"]) / 2.0, 4) for ln in lanes]
+    m.pop("marker_confidence", None)                      # 这一阶段还没检 band 线，置信交给 marker-band-detect
+    return {"gel": {"width_cm": width_cm, "height_cm": height_cm},
+            "window": {"top_cm": round(float(top), 4), "bottom_cm": round(float(bottom), 4)},
+            "lanes": lanes, "bands": [], "marker_lane": int(marker_lane), "meta": m}
+
+
+def _entry_text(e):
+    return e if isinstance(e, str) else (e or {}).get("text", "")
+
+
+def _label_mws(marker_labels):
+    """marker 标签 → [(entry, mws)]；MW 槽序列由 workbench.marker_mws 展开（并带 = 两个槽）。"""
+    mws, _notes = wb.marker_mws(marker_labels)
+    entries = [e if isinstance(e, dict) else {"text": e} for e in marker_labels]
+    out, i = [], 0
+    for e in entries:
+        rows = max(1, int(e.get("rows", 1)))
+        out.append((e, mws[i:i + rows]))
+        i += rows
+    return out
+
+
+def _clear_workbench(builder, document):
+    """清空 Workbench 管的内容层（gel 保留 Figure 的 `gel seg `；ep-meta 由 set_meta 重写）。"""
+    for name in _WB_LAYERS:
+        lay = vc_file.layer_by_name(document, name)
+        if lay is None:
+            continue
+        kids = vc_file.lay_children(lay)
+        if name == "gel":
+            kids[:] = [n for n in kids if (n.get("name") or "").startswith("gel seg ")]
+        else:
+            kids.clear()
+
+
+def _write_shell(builder, model, gel_key, w_px, h_px):
+    """把「几何 + 胶面图」写进 builder：Workbench 画板、gel 图、window 两线、n+1 条分隔线、ep-meta。"""
+    document = builder["top"]["document"]
+    fr = wb.frame(model, 0.0, 0.0)
+    wdoc.set_board_rect(builder, "Workbench", fr["artboard"])
+    gx, gy = fr["gel_x"], fr["gel_y"]
+    W, H = model["gel"]["width_cm"], model["gel"]["height_cm"]
+    s = W * PT / float(w_px)
+    if abs(h_px * s - H * PT) > max(1.0, 0.01 * H * PT):
+        raise wb.WorkbenchError("胶面图 %dx%d px 与胶面 %.3f×%.3f cm 的宽高比不符"
+                               % (w_px, h_px, W, H))
+    X = lambda cm: gx + cm * PT          # noqa: E731
+    Y = lambda cm: gy + cm * PT          # noqa: E731
+    kids = vc_file.lay_children
+    kids(vc_file.layer_by_name(document, "gel")).append(
+        vc_file.image(builder, "gel", gel_key, w_px, h_px, gx, gy, s))
+    win = model["window"]
+    for nm in ("top", "bottom"):
+        y = Y(win[nm + "_cm"])
+        kids(vc_file.layer_by_name(document, "window")).append(
+            vc_file.line(builder, nm, (X(-wb.GRAB_CM), y), (X(W + wb.GRAB_CM), y), wb.RGB["window"], wb.LINE_W))
+    for x_t, x_b in wb.lane_edges(model, win["top_cm"], win["bottom_cm"], H):
+        kids(vc_file.layer_by_name(document, "lanes")).append(
+            vc_file.line(builder, "lane", (X(x_t), Y(win["top_cm"])), (X(x_b), Y(win["bottom_cm"])),
+                         wb.RGB["lane"], wb.LINE_W))
+    wdoc.set_meta(builder, model["meta"])
+    return fr
+
+
+def _seed_state(photo, frame, dpi, gel, preset):
+    """把「这张 Workbench 胶面图是拿什么输入烘出来的」记成一份可比较的快照。
+
+    只比 Crop 框 / 照片 / dpi / 胶体几何 / 预设不够：`crop detect` 会先把检测结果写进
+    ep-meta.crop.frame_px，之后 crop-to-workbench 再拿它跟自己比永远是「同一条框」。所以真正
+    代表「已经烘过」的是这份快照，而不是 ep-meta 里当前那份（可能刚被前一个阶段改过）。
+    """
+    return {"photo_sha1": crop_geom.photo_sha1(photo),
+            "frame_px": [[round(float(x), 6), round(float(y), 6)] for x, y in frame],
+            "dpi": int(dpi),
+            "gel": {k: gel.get(k) for k in ("width_cm", "height_cm", "lane_count", "lane_pitch_cm")},
+            "preset": {k: preset.get(k) for k in
+                       ("width_cm", "height_cm", "trim_top_cm", "trim_bottom_cm", "anchor")}}
+
+
+def _seed_matches(seed, baked):
+    """两份烘焙快照是否等价（app 存读一轮会把 tuple 变 list、int 变 float）。"""
+    if not isinstance(baked, dict):
+        return False
+    try:
+        return (json.loads(json.dumps(seed, sort_keys=True))
+                == json.loads(json.dumps(baked, sort_keys=True)))
+    except (TypeError, ValueError):
+        return False
+
+
+def cmd_crop_to_workbench(args):
+    """`epcraft canvas crop-to-workbench DOC`：按 Crop 框裁胶 → 重播种 Workbench 的几何层。
+
+    Crop 框与上次落盘的框一致时**整个阶段是 no-op**：用户随后在 Workbench 上手工挪的泳道、
+    band 线、刻度都原样保留（spec §10.1 的「第二次跑每个阶段 0 个改动」；§10.2 的续跑语义）。
+    只有显式旗标带来的配置变化会写回 ep-meta，不碰任何内容层。
+    """
+    path = wdoc.require_path(args.doc, "crop-to-workbench")
+    port = int(getattr(args, "port", vc_control.DEFAULT_PORT))
+    client = wdoc.prepare_write(port, path)
+    builder = wdoc.load_builder(path)
+    document = builder["top"]["document"]
+    wdoc.require_init(builder)
+    meta = wdoc.load_meta(document)
+    dpi = _dpi(args, meta)
+    photo = wconfig.photo_of(meta)
+    preset = wconfig.preset_of(args, meta)
+    gel = meta.get("gel") or {}
+    for key in ("width_cm", "height_cm", "lane_count", "lane_pitch_cm"):
+        if key not in gel:
+            raise RuntimeError("ep-meta 的 gel 缺 %s —— 先跑 `epcraft canvas img-to-crop`" % key)
+    width_cm, height_cm = float(gel["width_cm"]), float(gel["height_cm"])
+    lane_count = int(gel["lane_count"])
+    pitch = float(gel["lane_pitch_cm"])
+    face_aspect = height_cm / width_cm
+    crop = meta.get("crop") or {}
+    want_sha = meta.get("photo_sha1") or crop.get("photo_sha1")
+    if want_sha and crop_geom.photo_sha1(photo) != want_sha:
+        raise RuntimeError("照片 %s 换过了（sha1 与 img-to-crop 时不同 —— Crop 框是相对旧照片画的）"
+                           "—— 把旧照片放回去，或重跑 `epcraft canvas img-to-crop`" % photo)
+
+    frame, errs = crop_geom.read_frame(document, meta, face_aspect)
+    if errs:
+        raise RuntimeError("Crop 画板有 %d 处要改（什么都没动）：\n- %s" % (len(errs), "\n- ".join(errs)))
+    if frame is None:
+        raise RuntimeError("读不到 Crop 裁切框 —— 先跑 `epcraft crop detect` 或在 VectorCraft 里放好它")
+    size0 = (meta.get("crop") or {}).get("photo_size")
+    if not size0 or len(size0) != 2:
+        raise RuntimeError("ep-meta 的 crop 缺 photo_size —— 重跑 `epcraft canvas img-to-crop`")
+
+    # 2) 泳道种子 + 配置记忆（重建与「只更新配置」两条路径共用）
+    lane_names, names_from_cfg = wconfig.lane_names(args, meta, lane_count)
+    angles = wconfig.lane_angles(args, meta, lane_count, names_from_config=names_from_cfg)
+    trim, trim_explicit = wconfig.trim_lanes(args, meta, lane_count)
+    mk = wconfig.marker_config(args, meta)
+    from ..config import load_markers
+    _mcfg, mk_labels, mk_note = load_markers(mk["path"], mk["preset"])
+    cand = wconfig.marker_lanes(args, meta, lane_count, lanes_path=getattr(args, "lanes", None), marker_cfg=mk)
+    label_angles = wconfig.label_angles(args, meta)
+    layout = wconfig.profiles_layout(args, meta)
+    patch = {"dpi": dpi,
+             "profiles_layout": layout, "label_angle": label_angles,
+             "lane_angles": angles,
+             "trim_lanes": trim, "lane_names": [_named(name) for name in lane_names],
+             "marker_config": dict(mk), "marker_lanes": list(cand),
+             "crop": dict(crop, frame_px=[list(p) for p in frame])}
+    if (getattr(args, "label_angle", None) is None
+            and getattr(args, "marker_label_angle", None) is None and not meta.get("label_angle")):
+        patch.pop("label_angle")
+    if not names_from_cfg and not any(a is not None for a in angles):
+        patch.pop("lane_angles")
+    seed = _seed_state(photo, frame, dpi, gel, preset)
+    seed_ok = _seed_matches(seed, meta.get("workbench_seed"))
+    patch["workbench_seed"] = seed
+    if seed_ok:
+        patch["crop"] = dict(crop)                        # 同一条框不重写（int/float 往返也算改动）
+    want_px = (int(round(width_cm / 2.54 * dpi)), int(round(height_cm / 2.54 * dpi)))
+    gel_node = vc_file.gel_node(document)
+    up_to_date = bool(
+        seed_ok and gel_node is not None
+        and int(gel_node["kind"].get("width") or 0) == want_px[0]
+        and int(gel_node["kind"].get("height") or 0) == want_px[1]
+        and int(meta.get("dpi") or 0) == dpi)
+    if up_to_date:
+        changed = {k: v for k, v in patch.items() if meta.get(k) != v}
+        if changed:
+            meta.update(changed)
+            wdoc.set_meta(builder, meta)
+            wdoc.commit_document(client, builder, path)
+            print("[i] Crop 框没变，Workbench 保持原样；只更新配置：%s" % "、".join(sorted(changed)))
+        else:
+            print("[i] Workbench 已按当前 Crop 框建好（0 个改动；手工调整原样保留）")
+        return 0
+
+    # 3) Crop 框变了（或第一次跑）：按新框重裁并重建 Workbench 的几何层
+    ang, box = crop_geom.stage1_from_frame(frame, size0, lambda a: load_dims_after(photo, a)[1], face_aspect)
+    png = crop_geom.crop_face(photo, ang, box, width_cm, height_cm, dpi)
+    if vc_file.png_size(png) != want_px:
+        raise RuntimeError("裁出的胶面图 %dx%d px，期望 %dx%d（%d dpi）—— 检查 preset 宽高与 dpi"
+                           % (vc_file.png_size(png) + want_px + (dpi,)))
+    height_cm = vc_file.png_size(png)[1] * width_cm / float(vc_file.png_size(png)[0])
+    print("[i] 按 Crop 框重新裁切：转 %.3f°、%d×%d px（%d dpi）" % (ang, want_px[0], want_px[1], dpi))
+    face = dict(preset, width_cm=width_cm)
+    lanes, sd = _seed_geometry(png, face, lane_count, pitch)
+    for i, ln in enumerate(lanes):
+        ln["trimmed"] = (i + 1) in set(trim)
+    # 重裁 / 换几何后旧的检测缓存全部失效：sample-band-detect 若还拿着旧 peak_auto，会以为
+    # 用户把新图上的所有带都删了而把它们全 suppress（真实 pipeline 复跑 6→0 的根因）。
+    for key in ("peak_auto", "peak_overrides", "bands", "marker_confidence"):
+        meta.pop(key, None)
+    meta.update(patch)
+    model = _workbench_model(face, lanes, cand[0], mk_labels, meta, trim, lane_names, height_cm)
+    model["meta"].update(patch)
+
+    # 4) 写盘：清空 Workbench 内容层 → 胶面图 + window + 泳道线 + ep-meta
+    key, w_px, h_px = vc_file.add_image(builder, png)
+    _clear_workbench(builder, document)
+    _write_shell(builder, model, key, w_px, h_px)
+    wdoc.commit_document(client, builder, path)
+
+    print("[i] 泳道种子：%s，%d 道，孔距 %.3f cm，首道中心 %.3f cm（孔深 %.0f 灰度级）%s" % (
+        {"wells": "按加样孔定相", "even": "看不清孔，预设间距居中"}.get(sd["source"], sd["source"]),
+        lane_count, sd["pitch_cm"], sd["first_cm"], sd["depth"], ("；" + sd["note"]) if sd["note"] else ""))
+    print("[i] marker 配置：%s；泳道 %s 候选；要 %d 条梯子"
+          % (mk_note, cand, wb.rows_needed(mk_labels)))
+    print("Workbench 已按 Crop 框重建：%d 条泳道，%d dpi；泳道号 / trim / band 线 / 刻度留给"
+          " `workbench lane-label` / `marker-band-detect` / `sample-band-detect`" % (len(lanes), dpi))
+    print("下一步：`epcraft workbench lane-label %s`" % path)
+    return 0
+
+# ================================================================ lane-position
+
+def _positions_spec(value):
+    """--positions：JSON 文件路径或内联 JSON → [x | [x_top, x_bottom]]（cm）。"""
+    text = value
+    if os.path.isfile(str(value)):
+        with open(str(value), "r", encoding="utf-8") as f:
+            text = f.read()
+    try:
+        data = json.loads(text)
+    except ValueError as e:
+        raise RuntimeError("--positions 不是合法 JSON（%s）：%s" % (e, str(value)[:120]))
+    lanes = data.get("lanes") if isinstance(data, dict) else data
+    if isinstance(lanes, dict):
+        lanes = lanes.get("positions") or lanes.get("lanes")
+    if not isinstance(lanes, list) or len(lanes) < 2:
+        raise RuntimeError("--positions 要是 n+1 条分隔线的数组（每项 x，或 [x_top, x_bottom]）")
+    out = []
+    for item in lanes:
+        if isinstance(item, (int, float)):
+            out.append((float(item), float(item)))
+        elif isinstance(item, (list, tuple)) and len(item) == 2:
+            out.append((float(item[0]), float(item[1])))
+        elif isinstance(item, dict) and "x" in item:
+            x = float(item["x"])
+            xb = float(item.get("x_bottom", x))
+            out.append((x, xb))
+        else:
+            raise RuntimeError("--positions 的每一项要是数字、[x_top, x_bottom] 或 {\"x\": …}（收到 %r）" % (item,))
+    return out
+
+
+def _parse_index(value, what, count):
+    """`IDX=X` / `IDX=X_TOP,X_BOTTOM` → (idx, payload)。idx 是 1 起的分隔线号。"""
+    key, sep, rest = str(value).partition("=")
+    if not sep or not key.strip().isdigit():
+        raise RuntimeError("%s 要写成 %s（收到 %r）" % (what, "IDX=…", value))
+    idx = int(key)
+    if not 1 <= idx <= count:
+        raise RuntimeError("%s 的第 %d 条越界：本胶只有 1–%d 条分隔线" % (what, idx, count))
+    return idx, rest.strip()
+
+
+def _parse_move(value):
+    """`--move 4=+0.03` → (4, 0.03)。"""
+    idx, rest = _parse_index(value, "--move", 10 ** 6)
+    try:
+        return idx, float(rest)
+    except ValueError:
+        raise RuntimeError("--move 的位移要是数字（收到 %r）" % (rest,))
+
+
+def _parse_line(value):
+    """`--line 4=1.20` 或 `--line 4=1.20,1.24` → (4, (x_top, x_bottom))。"""
+    idx, rest = _parse_index(value, "--line", 10 ** 6)
+    parts = [p for p in rest.replace(" ", ",").split(",") if p]
+    try:
+        xs = [float(p) for p in parts]
+    except ValueError:
+        raise RuntimeError("--line 的 x 要是数字（收到 %r）" % (rest,))
+    if len(xs) == 1:
+        return idx, (xs[0], xs[0])
+    if len(xs) == 2:
+        return idx, (xs[0], xs[1])
+    raise RuntimeError("--line 要写 x 或 x_top,x_bottom（收到 %r）" % (rest,))
+
+
+def _validate_edges(edges, model):
+    """n+1 条分隔线：条数对、x 在 0..width_cm、胶顶与胶底的顺序一致、不相交。"""
+    W = float(model["gel"]["width_cm"])
+    H = float(model["gel"]["height_cm"])
+    n = len(model["lanes"])
+    if len(edges) != n + 1:
+        raise RuntimeError("要给 %d 条分隔线（%d 条泳道），收到 %d 条" % (n + 1, n, len(edges)))
+    for i, (xt, xb) in enumerate(edges, 1):
+        for where, x in (("胶顶", xt), ("胶底", xb)):
+            if not (-1e-9 <= x <= W + 1e-9):
+                raise RuntimeError("第 %d 条分隔线在%s的 x = %.4f cm 出了胶面（0–%.3f cm）" % (i, where, x, W))
+    if any(edges[i + 1][0] <= edges[i][0] for i in range(len(edges) - 1)):
+        raise RuntimeError("分隔线在胶顶那一行没有严格从左到右排好 —— 检查顺序（第 1 条最左）")
+    if any(edges[i + 1][1] <= edges[i][1] for i in range(len(edges) - 1)):
+        raise RuntimeError("分隔线在胶底那一行没有严格从左到右排好 —— 检查顺序（第 1 条最左）")
+    crossings = wb._edge_crossings(edges, H)
+    if crossings:
+        raise RuntimeError("分隔线在胶面内相交（%s）—— 把它们摆直或删掉一条"
+                           % "，".join("第 %d 与第 %d 条 y≈%.2f cm" % (a, b, y) for a, b, y in crossings[:5]))
+    return edges
+
+
+def _lanes_from_edges(edges, model):
+    """n+1 条分隔线 → 泳道 dict（相邻两条夹一道；两端 x 不同 = 梯形，写四个端点键）。"""
+    lanes = []
+    for i, (a, b) in enumerate(zip(edges, edges[1:])):
+        ln = {"left_cm": round(a[0], 4), "right_cm": round(b[0], 4), "trimmed": False}
+        if abs(a[1] - a[0]) > 1e-9 or abs(b[1] - b[0]) > 1e-9:
+            ln.update(left_top_cm=round(a[0], 4), left_bottom_cm=round(a[1], 4),
+                      right_top_cm=round(b[0], 4), right_bottom_cm=round(b[1], 4))
+        lanes.append(ln)
+    for j, old in enumerate(model["lanes"]):
+        if j < len(lanes):
+            lanes[j]["trimmed"] = bool(old.get("trimmed"))
+    if edges[1][0] - edges[0][0] < 0.02 or edges[-1][0] - edges[-2][0] < 0.02:
+        raise RuntimeError("首道或末道的胶顶边宽不足 0.02 cm —— 分隔线摆得太近了")
+    return lanes
+
+
+def _auto_edges(name, model, png, args, meta):
+    """auto 模式：按当前胶面图重新种子（加样孔定相，看不清孔就按预设间距居中）。"""
+    preset = wconfig.preset_of(args, meta) if getattr(args, "gel_size", None) else (meta.get("preset") or {})
+    lane_count = len(model["lanes"])
+    pitch = float((meta.get("gel") or {}).get("lane_pitch_cm")
+                  or preset.get("lane_pitch_cm") or 0.0)
+    if pitch <= 0:
+        raise RuntimeError("ep-meta 里没有 lane_pitch_cm 也没有 --gel-size —— 给一个预设")
+    lanes, sd = _seed_geometry(png, {"width_cm": model["gel"]["width_cm"]}, lane_count, pitch)
+    edges = [(ln["left_cm"], ln["left_cm"]) for ln in lanes] + [(lanes[-1]["right_cm"], lanes[-1]["right_cm"])]
+    print("[i] 泳道种子（auto）：%s，孔距 %.3f cm，首道中心 %.3f cm%s"
+          % ({"wells": "按加样孔定相", "even": "看不清孔，预设间距居中"}.get(sd["source"], sd["source"]),
+             sd["pitch_cm"], sd["first_cm"], ("；" + sd["note"]) if sd["note"] else ""))
+    return edges
+
+
+def cmd_lane_position(args):
+    """`epcraft workbench lane-position DOC [--mode auto|manual]`：只重建 lanes 图层。"""
+    path = wdoc.require_path(args.doc, "workbench lane-position")
+    port = int(getattr(args, "port", vc_control.DEFAULT_PORT))
+    ctx = live(path, port)
+    model = ctx["model"]
+    meta = model["meta"]
+    _warning_lines(ctx["notes"])
+    H = float(model["gel"]["height_cm"])
+    n = len(model["lanes"])
+    cur = wb.lane_edges(model)                       # 胶顶 / 胶底两行上的现行分隔线
+    mode = getattr(args, "mode", "auto")
+    if mode == "manual":
+        edges = [(float(a), float(b)) for a, b in cur]
+        if getattr(args, "positions", None):
+            edges = _positions_spec(args.positions)
+        for value in getattr(args, "line", None) or []:
+            idx, xy = _parse_line(value)
+            if idx > n + 1:
+                raise RuntimeError("--line 的第 %d 条越界：本胶只有 1–%d 条分隔线" % (idx, n + 1))
+            edges[idx - 1] = xy
+        for value in getattr(args, "move", None) or []:
+            idx, dx = _parse_move(value)
+            if idx > n + 1:
+                raise RuntimeError("--move 的第 %d 条越界：本胶只有 1–%d 条分隔线" % (idx, n + 1))
+            xt, xb = edges[idx - 1]
+            edges[idx - 1] = (xt + dx, xb + dx)
+    else:
+        if getattr(args, "positions", None) or getattr(args, "move", None) or getattr(args, "line", None):
+            raise RuntimeError("--positions / --move / --line 只配 --mode manual（现在 mode=auto）")
+        edges = _auto_edges(path, model, ctx["png"], args, meta)
+    edges = _validate_edges(edges, model)
+    lanes = _lanes_from_edges(edges, model)
+
+    window = model["window"]
+    top, bottom = float(window["top_cm"]), float(window["bottom_cm"])
+    ops, lnodes, targets = _edges_ops(ctx["document"], model, edges, top, bottom)
+    summary = {"ops": len(ops), "changed": len([op for op in ops if op["op"] != "create"])}
+    patch = {"prev_centres_cm": [round((ln["left_cm"] + ln["right_cm"]) / 2.0, 4) for ln in lanes],
+             "lane_geometry": {"edges": [[xt, xb] for xt, xb in edges]}}
+    ops += meta_patch(ctx, patch)
+    if ops:
+        commit(ctx, ops, path, "epcraft lane-position")
+        print("[i] 泳道分隔线：%d 条（%s）" % (len(edges),
+              "只剩竖线" if all(abs(a - b) < 1e-9 for a, b in edges) else "有梯形边（两端 x 不同）"))
+    else:
+        print("[i] 泳道分隔线已经是这样了（0 个改动）")
+    return 0
+
+
+# ================================================================ lane-label
+
+def _tag_specs(model, gx, gy):
+    """analysis 层的 `tag <i>` 规格（胶顶上沿 4 pt）。"""
+    H = float(model["gel"]["height_cm"])
+    out = []
+    for i, ln in enumerate(model["lanes"], 1):
+        out.append({"kind": "text", "layer": "analysis", "name": "tag %d" % i, "text": str(i),
+                    "size": 6.0, "x": gx + wb.lane_centre_at(ln, 0.0, H) * PT, "y": gy - 4,
+                    "justify": "Center", "rgb": (0.35, 0.35, 0.35)})
+    return out
+
+
+def _trim_specs(model, trim, gx, gy):
+    """trimmed 层的灰短线（画在胶顶那一行的边宽上，位置与 add_workbench 逐点一致）。"""
+    H = float(model["gel"]["height_cm"])
+    out = []
+    for i in sorted(set(int(t) for t in trim)):
+        if not 1 <= i <= len(model["lanes"]):
+            raise RuntimeError("要拿掉的泳道 %d 超出 1–%d" % (i, len(model["lanes"])))
+        ln = model["lanes"][i - 1]
+        a, b = ln["left_cm"], ln["right_cm"]
+        q = (b - a) / 4.0
+        out.append(_line_spec("trimmed", "trim", (gx + (a + q) * PT, gy - wb.TRIM_Y_CM * PT),
+                              (gx + (b - q) * PT, gy - wb.TRIM_Y_CM * PT),
+                              wb.RGB["trimmed"], 1.5))
+    return out
+
+
+def _same_specs_like(current, want, layer):
+    """图层里的对象与目标规格是否一一对上（名字 + 几何/文字），用来判「要不要重建」。"""
+    if len(current) != len(want):
+        return False
+    cur = sorted(current, key=lambda n: (n.get("name") or "", n["id"]))
+    tgt = sorted(want, key=lambda sp: (sp.get("name") or "", str(sp.get("a")) + str(sp.get("b")) + str(sp.get("text"))))
+    if [n.get("name") for n in cur] != [sp.get("name") for sp in tgt]:
+        return False
+    for n, sp in zip(cur, tgt):
+        if sp["kind"] == "text":
+            info = vc_file.text_info(n)
+            if abs(info["x"] - sp["x"]) > 0.01 or abs(info["y"] - sp["y"]) > 0.01 or info["text"] != sp["text"]:
+                return False
+        else:
+            (x0, y0), (x1, y1) = vc_file.line_ends(n)
+            if not (_same_pt((x0, y0), sp["a"]) and _same_pt((x1, y1), sp["b"])):
+                return False
+    return True
+
+
+def _replace_layer_ops(ctx, layer, want):
+    """整层重建 → [delete…, create…]（内容一样就 []）。"""
+    document = ctx["document"]
+    cur = _lane_children(document, layer)
+    if _same_specs_like(cur, want, layer):
+        return []
+    ops = [{"op": "delete", "id": n["id"]} for n in cur]
+    ops += [{"op": "create", "layer": layer, "spec": sp} for sp in want]
+    return ops
+
+
+def _lane_children(document, layer):
+    lay = vc_file.layer_by_name(document, layer)
+    return list(vc_file.lay_children(lay)) if lay else []
+
+
+def cmd_lane_label(args):
+    """`epcraft workbench lane-label DOC`：泳道号 / 名字 / trimmed；**不动** lanes 分隔线。"""
+    path = wdoc.require_path(args.doc, "workbench lane-label")
+    port = int(getattr(args, "port", vc_control.DEFAULT_PORT))
+    ctx = live(path, port)
+    model, meta = ctx["model"], ctx["model"]["meta"]
+    _warning_lines(ctx["notes"])
+    n = len(model["lanes"])
+    gx, gy = vc_file.doc_origin(ctx["document"])
+
+    # 泳道名：命令行 --lanes / --label / --shift-labels，其次 ep-meta
+    names, names_from_cfg = wconfig.lane_names(args, meta, n)
+    names = list(names)
+    from ..vc import doc_edit
+    cur = doc_edit.current_names(ctx["document"], model)
+    if getattr(args, "shift_labels", 0):
+        names = doc_edit.shifted([names[i] if i < len(names) else (cur[i] if i < len(cur) else "")
+                                  for i in range(n)], int(args.shift_labels))
+        names = [v or "" for v in names]
+    if getattr(args, "labels", None) is not None:
+        lab = [t.strip() for t in args.labels.split(",")]
+        if len(lab) > n:
+            raise RuntimeError("--labels 有 %d 个名字，Workbench 上只有 %d 条泳道" % (len(lab), n))
+        names = lab + [""] * (n - len(lab))
+    for item in getattr(args, "label", None) or []:
+        k, sep, t = item.partition("=")
+        if not sep or not k.strip().isdigit():
+            raise RuntimeError("--label 要写成 泳道号=名字，如 --label 9=M（收到 %r）" % item)
+        idx = int(k)
+        if not 1 <= idx <= n:
+            raise RuntimeError("--label 的泳道号 %d 超出 1–%d" % (idx, n))
+        names[idx - 1] = t
+
+    trim, trim_explicit = wconfig.trim_lanes(args, meta, n)
+    if len(trim) == n:
+        raise wb.WorkbenchError("所有泳道都在 trimmed 里 —— Figure 至少要留一条")
+    angles = wconfig.lane_angles(args, meta, n, names_from_config=names_from_cfg)
+    label_angles = wconfig.label_angles(args, meta)
+
+    ops = []
+    ops += _replace_layer_ops(ctx, "analysis", _tag_specs(model, gx, gy))
+    ops += _replace_layer_ops(ctx, "trimmed", _trim_specs(model, trim, gx, gy))
+    patch = {"lane_names": [_named(v) for v in names], "trim_lanes": trim}
+    if names_from_cfg or any(a is not None for a in angles):
+        patch["lane_angles"] = angles
+    if (getattr(args, "label_angle", None) is not None
+            or getattr(args, "marker_label_angle", None) is not None or meta.get("label_angle")):
+        patch["label_angle"] = label_angles
+    ops += meta_patch(ctx, patch)
+    if ops:
+        commit(ctx, ops, path, "epcraft lane-label")
+    else:
+        print("[i] 泳道号 / 名字 / trimmed 已经是这样了（0 个改动）")
+    print("[i] 泳道名：%s；trimmed（不进 Figure）：%s"
+          % ("，".join("%d=%s" % (i, v or "（空）") for i, v in enumerate(names, 1)) or "（无）",
+             trim or "无"))
+    return 0
+
+
+def _named(value):
+    """ep-meta 的 lane_names：没名字 = None（Figure 上新建标签时写成占位 "?"），不是空串。"""
+    return None if value is None else str(value).strip()
+
+
+# ================================================================ marker-band-detect
+
+def _marker_model(model, labels):
+    """显式 --markers / --preset：把 ep-meta.marker_labels 换成新配置展开的 MW 槽。
+
+    marker_redetect.plan 从 meta.marker_labels[].mws 取槽序列（并带的 rows 当时已展开）；只换
+    检测用的标签而不换它，会出现「这次按新标签落线、下一次又按旧 meta 重算」，永远不收敛。
+    """
+    entries = [{"text": _entry_text(e), "mws": list(mw)} for e, mw in _label_mws(labels)]
+    return dict(model, meta=dict(model["meta"], marker_labels=entries))
+
+
+def cmd_marker_band_detect(args):
+    """`epcraft workbench marker-band-detect DOC`：只重建 marker bands 图层。
+
+    检测 / 候选道 / 闸门 / 新旧 band 线的语义全部复用 `gel.marker_redetect.plan`：它按
+    ep-meta.marker_lane（或 --lane）重叫峰、按「出生即 MW」挂槽，并给出只改 marker bands 的
+    reshape / create / delete 操作 —— 同 MW 同 y 的线一个对象都不动（幂等）。
+    """
+    path = wdoc.require_path(args.doc, "workbench marker-band-detect")
+    port = int(getattr(args, "port", vc_control.DEFAULT_PORT))
+    ctx = live(path, port)
+    model, meta = ctx["model"], ctx["model"]["meta"]
+    _warning_lines(ctx["notes"])
+    n = len(model["lanes"])
+    cfg = wconfig.marker_config(args, meta)
+    from ..config import load_markers
+    _mcfg, labels, mk_note = load_markers(cfg["path"], cfg["preset"])
+    cand = wconfig.marker_lanes(args, meta, n, lanes_path=getattr(args, "lanes", None), marker_cfg=cfg)
+    mws, mnotes = wb.marker_mws(labels)
+    if not mws:
+        raise RuntimeError("marker 标签里没有 MW 数字 —— 检查 %s" % cfg["path"])
+    explicit = getattr(args, "markers", None) is not None or getattr(args, "preset", None) is not None
+    if explicit:
+        model = _marker_model(model, labels)
+    rk = marker_redetect.plan(model, ctx["png"], lane=getattr(args, "lane", None),
+                              document=ctx["document"])
+    for line in marker_redetect.format_plan(rk):
+        print(line)
+    for note in list(mnotes) + list(rk.get("notes") or []):
+        print("[i] %s" % note)
+    patch = {"marker_lane": rk["lane"], "marker_confidence": rk["confidence"],
+             "marker_config": dict(cfg), "marker_lanes": list(cand)}
+    if explicit:
+        patch["marker_labels"] = list(model["meta"]["marker_labels"])
+    ops = list(rk.get("ops") or [])
+    ops += meta_patch(ctx, patch)
+    commit(ctx, ops, path, "epcraft marker-band-detect")
+    print("[i] marker 泳道 %d：%d 条 band 线（%s）" % (rk["lane"], len(rk["bands"]), mk_note))
+    return 0
+
+
+# ================================================================ sample-band-detect
+
+def cmd_sample_band_detect(args):
+    """`epcraft workbench sample-band-detect DOC`：只重建 sample bands 刻度与 peak_* 元数据。"""
+    path = wdoc.require_path(args.doc, "workbench sample-band-detect")
+    port = int(getattr(args, "port", vc_control.DEFAULT_PORT))
+    ctx = live(path, port)
+    model, meta = ctx["model"], ctx["model"]["meta"]
+    _warning_lines(ctx["notes"])
+    n = len(model["lanes"])
+    reset_lanes, reset_all, warns = gel_session.peak_reset_lanes(model, getattr(args, "reset_peaks", None))
+    for w in warns:
+        print("[!] %s" % w)
+    overrides, more = gel_session.peak_override_state(model, wb.sample_ticks(ctx["document"]), reset_lanes)
+    for w in more:
+        print("[!] %s" % w)
+    raw = {}
+    report = gel_session.mark_low_confidence(
+        model, profiles.analyze(model, ctx["png"], [None] * n, overrides=overrides or None, raw=raw))
+    bands_patch = gel_session.meta_state(model, raw)
+    if overrides:
+        bands_patch["peak_overrides"] = overrides
+
+    gx, gy = vc_file.doc_origin(ctx["document"])
+    H = float(model["gel"]["height_cm"])
+    want = []
+    for ln in report["lanes"]:
+        if ln["marker"]:
+            continue
+        for k, b in enumerate(sorted(ln["bands"], key=lambda x: x["y_cm"]), 1):
+            cx = wb.lane_centre_at(model["lanes"][ln["lane"] - 1], b["y_cm"], H)
+            want.append(_line_spec("sample bands", "peak %d.%d" % (ln["lane"], k),
+                                   (gx + (cx - 0.08) * PT, gy + b["y_cm"] * PT),
+                                   (gx + (cx + 0.08) * PT, gy + b["y_cm"] * PT), (0.1, 0.6, 0.1), wb.LINE_W))
+    ops = _replace_layer_ops(ctx, "sample bands", want)
+    ops += _meta_ops(ctx, bands_patch, delete=() if overrides else ("peak_overrides",))
+    commit(ctx, ops, path, "epcraft sample-band-detect")
+    print("[i] 样品带刻度：%d 条%s" % (len(want),
+          "（--reset-peaks 清了%s的 override）" % ("全部道" if reset_all else "道 %s " % "、".join(
+              str(v) for v in sorted(reset_lanes)) if reset_lanes else " 0 道") if reset_lanes or reset_all else ""))
+    return 0

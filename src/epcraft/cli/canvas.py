@@ -1,67 +1,33 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""canvas_cli.py —— 公开 `epcraft` 的画板分组命令里「不属于旧扁平 CLI」的那几条。
+"""canvas_cli.py —— 公开 `epcraft` 的 argparse 骨架（spec `docs/specs/canvas-pipeline.md` §4）。
 
-`gel_photo.build_parser(canvas=True)` 先建好 figure / crop / workbench / profile 四个组以及共用的
-probe / render / sync / edit 叶子命令，再调用这里的 `add_commands(sub, groups)` 补上：
+本模块只注册命令树与参数；每个阶段的实现都在 `stages.py`，`epcraft pipeline` 复用同一批
+处理函数，所以「一条命令跑到底」与「单阶段命令」走的是同一份代码。
 
-    epcraft launch [DOC] [--port PORT]
-    epcraft figure export DOC [--artboard NAME] [--out PATH] [--dpi DPI] [--background C] [--port PORT]
-    epcraft workbench export DOC [--out PATH] [--port PORT]
-    epcraft workbench import DOC --input PATH [--no-sync] [--dpi DPI] [--port PORT]
+    epcraft launch [DOC] [--port]
+    epcraft pipeline TARGET [--out] [--mode] [--entry]
+    epcraft canvas {init-canvas,img-to-crop,crop-to-workbench,workbench-to-profile,workbench-to-figure}
+    epcraft crop {detect,probe}
+    epcraft workbench {lane-position,lane-label,marker-band-detect,sample-band-detect}
+    epcraft profile / epcraft figure      空组，为后续扩展留位置
+    epcraft export DOC --canvas {crop,workbench,profile,figure,all} [--format png|json]
+    epcraft import DOC --canvas {crop,workbench} --input PATH
 
-Workbench 数据交换的实现由 workbench_io.py 负责（延迟 import：两个文件分开演进，也避免循环依赖）；
-活文档、stage 1 与 peak override 的工具函数在 gel_session.py。本模块只做参数、路径保护与错误边界；
-业务错误统一抛 RuntimeError / OSError / ValueError，由 gel_photo.main 打一行 `[!] …` 并返回 2。
+业务错误统一抛 RuntimeError / OSError / ValueError，由 `gel_photo.main` 打一行 `[!] …` 并返回 2。
 """
-import argparse
 import os
-import sys
 
 from ..gel import session as gel_session
 from ..vc import control as vc_control
 
-FIGURE_ARTBOARD = "Figure"
-FIGURE_OUT_SUFFIX = ".png"
 
-
-# ---------------------------------------------------------------- 共用小工具
-
-def _abs_doc(doc):
-    path = os.path.abspath(doc)
-    if not os.path.exists(path):
-        raise RuntimeError("找不到 %s" % path)
-    return path
-
+# ---------------------------------------------------------------- launch
 
 def _ensure_open(client, path):
     """让 VectorCraft 打开并激活 path；返回文档下标（自检替换这个名字，实现见 gel_session.ensure_open）。"""
     return gel_session.ensure_open(client, path)
 
-
-def _resolve_artboard(artboards, name):
-    names = [a.get("name") for a in artboards]
-    hits = [i for i, n in enumerate(names) if n == name]
-    if not hits:
-        raise RuntimeError("文档里没有叫 %r 的画板；现有画板：%s" % (name, names or "（无）"))
-    if len(hits) > 1:
-        raise RuntimeError("文档里有 %d 个叫 %r 的画板，无法确定导出哪一个" % (len(hits), name))
-    return hits[0]
-
-
-def _export_out(doc_path, out):
-    """figure export 的输出路径：默认 <doc stem>.png；必须是 .png，且绝不能覆盖源文档或任意 JSON。"""
-    if out is None:
-        out = os.path.splitext(doc_path)[0] + FIGURE_OUT_SUFFIX
-    out = os.path.abspath(out)
-    if not out.lower().endswith(FIGURE_OUT_SUFFIX):
-        raise ValueError("--out 必须是 .png 路径（收到 %s）" % out)
-    if os.path.realpath(out) == os.path.realpath(doc_path):
-        raise ValueError("--out 不能指向源文档 %s（PNG 不能覆盖 .vectorcraft）" % doc_path)
-    return out
-
-
-# ---------------------------------------------------------------- launch
 
 def cmd_launch(args):
     """连上控制口；没有就带 --control 启动 VectorCraft。给了 DOC 就打开/激活它。"""
@@ -71,84 +37,175 @@ def cmd_launch(args):
     client, launched = vc_control.connect(args.port, path=path, launch=True)
     if path:
         _ensure_open(client, path)
+    else:
+        client.call("ui.inspect")
     print("[i] VectorCraft 控制口 %d 已就绪（%s）%s" % (
         args.port, "本次启动" if launched else "复用已有实例",
         "，已打开 %s" % path if path else ""))
     return 0
 
 
-# ---------------------------------------------------------------- figure export
+# ---------------------------------------------------------------- 注册小工具
 
-def cmd_figure_export(args):
-    path = _abs_doc(args.doc)
-    if args.dpi <= 0:
-        raise ValueError("--dpi 必须是正数（收到 %s）" % args.dpi)
-    out = _export_out(path, args.out)
-    client, _launched = vc_control.connect(args.port, path=path, launch=True)
-    _ensure_open(client, path)
-    artboards = (client.inspect(0) or {}).get("artboards") or []
-    # 公开命令只导出 Figure 画板；按名字解析下标，不暴露任意画板选择。
-    idx = _resolve_artboard(artboards, FIGURE_ARTBOARD)
-    w, h, dpi = client.export_png(out, idx, args.dpi, background=args.background)
-    print("输出 %s（画板 %s，%d×%d px, %d dpi）" % (out, FIGURE_ARTBOARD, w, h, round(dpi)))
-    return 0
+def _port(a):
+    a.add_argument("--port", type=int, default=vc_control.DEFAULT_PORT,
+                   help="VectorCraft 控制口（默认 %d）" % vc_control.DEFAULT_PORT)
 
 
-# ---------------------------------------------------------------- Workbench 数据交换
-
-def cmd_workbench_export(args):
-    from ..figure import workbench_io
-    return workbench_io.cmd_export(args)
-
-
-def cmd_workbench_import(args):
-    from ..figure import workbench_io
-    return workbench_io.cmd_import(args)
+def _doc_stage(stages, name, help_text, func, dpi=True):
+    """一个过渡/阶段命令：位置参数 doc，加可选的 --dpi 与 --port。"""
+    p = stages.add_parser(name, help=help_text)
+    p.add_argument("doc", help="init-canvas 写出的 fig.vectorcraft")
+    if dpi:
+        p.add_argument("--dpi", type=int, help="覆盖 ep-meta 的 dpi")
+    _port(p)
+    p.set_defaults(func=func)
+    return p
 
 
 # ---------------------------------------------------------------- 注册
 
-def add_commands(sub, groups, sync=None):
-    """在公开 CLI 骨架上补 workflow / launch / export / import。
+def add_commands(sub, probe=None):
+    """注册 spec §4 的顶层命令树。
 
-    sync = 本层的 sync 处理函数（gel_photo.cmd_sync），注入给 workbench import 做「导入后跟着 sync」，
-    这样 workbench_io 不必反过来 import gel_photo（CLI 胶水层的单向依赖）。
+    probe = `gel_photo._add_probe_parser`（由上层注入，避免 CLI 胶水层的循环依赖）。
     """
-    from .workflow import add_commands as add_workflow
-    add_workflow(sub, figure_export=cmd_figure_export)
-    from .densitometry import add_commands as add_densitometry
-    add_densitometry(sub)
+    from . import stages
+
     lp = sub.add_parser("launch", help="启动或连接 VectorCraft 控制口；可选打开一份文档")
     lp.add_argument("doc", nargs="?", help="要打开的 fig.vectorcraft（省略则只启动/连接）")
-    lp.add_argument("--port", type=int, default=vc_control.DEFAULT_PORT,
-                    help="VectorCraft 控制口（默认 %d）" % vc_control.DEFAULT_PORT)
+    _port(lp)
     lp.set_defaults(func=cmd_launch)
 
-    figure = groups.get("figure")
-    if figure is not None:
-        fe = figure.add_parser("export", help="把 Figure 画板导出为 PNG（不覆盖源文档）")
-        fe.add_argument("doc", help="render 写出的 fig.vectorcraft")
-        fe.add_argument("--out", help="PNG 输出路径（必须是 .png；默认与文档同 stem 的 .png）")
-        fe.add_argument("--dpi", type=int, default=300, help="导出 dpi（默认 300）")
-        fe.add_argument("--background", default="white", help="导出背景色（默认 white）")
-        fe.add_argument("--port", type=int, default=vc_control.DEFAULT_PORT,
-                        help="VectorCraft 控制口（默认 %d）" % vc_control.DEFAULT_PORT)
-        fe.set_defaults(func=cmd_figure_export)
+    pn = sub.add_parser("pipeline", help="从 --entry 一路跑到终点（阶段名与 canvas/crop/workbench 同名）")
+    pn.add_argument("target", help="照片（init-canvas 入口）或 fig.vectorcraft（其后各入口）")
+    pn.add_argument("--out", help="init-canvas 的 .vectorcraft 输出（默认照片同目录同 stem）")
+    pn.add_argument("--mode", default="label", help="管线模式（当前只有 label）")
+    pn.add_argument("--entry", default="init-canvas",
+                    help="从哪个阶段开始（默认 init-canvas）")
+    pn.add_argument("--image", help="--entry=img-to-crop 时的照片")
+    pn.add_argument("--dpi", type=int, default=None, help="导出 dpi（缺省用 ep-meta.dpi，默认 300）")
+    gel_session.add_detect_args(pn)
+    pn.set_defaults(longest=None, cue=None, no_rotate=None)
+    pn.add_argument("--markers", help="marker 配置或预设库 JSON")
+    pn.add_argument("--preset", help="marker 预设编号或关键字")
+    pn.add_argument("--lanes", help="泳道名配置 JSON")
+    pn.add_argument("--trim-lanes", help="不进 Figure 的泳道号，如 1,15")
+    pn.add_argument("--profiles", choices=("stack", "strips"), default=None, help="Profiles 版式")
+    pn.add_argument("--label-angle", type=float, default=None, help="泳道名角度（度）")
+    pn.add_argument("--marker-label-angle", type=float, default=None, help="marker 标签角度（度）")
+    pn.add_argument("--lane", type=int, dest="lane", metavar="N", help="marker 泳道号（marker-band-detect 用）")
+    pn.add_argument("--reset-peaks", nargs="*", type=int, default=None, metavar="N",
+                    help="sample-band-detect：清掉这些道的样品带 override（给空 = 全部）")
+    pn.add_argument("--background", default="white", help="PNG 导出背景（默认 white）")
+    _port(pn)
+    pn.set_defaults(func=stages.cmd_pipeline)
 
-    workbench = groups.get("workbench")
-    if workbench is not None:
-        we = workbench.add_parser("export", help="把 Workbench 的泳道/窗口/带数据导出为带版本的 JSON")
-        we.add_argument("doc", help="render 写出的 fig.vectorcraft")
-        we.add_argument("--out", help="输出 JSON 路径（省略 = 写到标准输出）")
-        we.add_argument("--port", type=int, default=vc_control.DEFAULT_PORT,
-                        help="VectorCraft 控制口（默认 %d）" % vc_control.DEFAULT_PORT)
-        we.set_defaults(func=cmd_workbench_export)
+    cv = sub.add_parser("canvas", help="画板创建与画板间搬运")
+    cvs = cv.add_subparsers(dest="action", required=True)
+    p = cvs.add_parser("init-canvas", help="离线建一份含四块空画板的新文档（不启动 app）")
+    p.add_argument("doc", help="要新建的 fig.vectorcraft（已存在则拒绝）")
+    p.add_argument("--dpi", type=int, default=300, help="导出 dpi（默认 300）")
+    p.set_defaults(func=stages.cmd_init_canvas)
+    p = cvs.add_parser("img-to-crop", help="把照片放到 Crop 画板（要求该文档已在标签页打开）")
+    p.add_argument("image", help="凝胶照片")
+    p.add_argument("--doc", required=True, help="init-canvas 写出的 fig.vectorcraft")
+    p.add_argument("--dpi", type=int, help="覆盖 ep-meta 的 dpi")
+    _port(p)
+    gel_session.add_detect_args(p)
+    p.set_defaults(func=stages.cmd_img_to_crop, longest=None, cue=None, no_rotate=None)
+    p = _doc_stage(cvs, "crop-to-workbench", "按 Crop 框裁胶并种子化 Workbench",
+                   stages.cmd_crop_to_workbench)
+    p.add_argument("--gel-size", help="胶体预设 JSON（ep-meta 里没记预设时给）")
+    p.add_argument("--gel-cm", help="覆盖预设宽高，如 8.6x6.25")
+    p.add_argument("--gel-lanes", type=int, default=None, help="照片只含 N 条泳道时给 N")
+    p.add_argument("--markers", help="marker 配置或预设库 JSON（缺省用 ep-meta.marker_config）")
+    p.add_argument("--preset", help="marker 预设编号或关键字")
+    p.add_argument("--lanes", help="泳道名配置 JSON（缺省用 ep-meta.lane_names）")
+    p.add_argument("--trim-lanes", help="不进 Figure 的泳道号，如 1,14-15")
+    p.add_argument("--profiles", choices=("stack", "strips"), default=None,
+                   help="Profiles 版式（缺省用 ep-meta.profiles_layout，默认 stack）")
+    p.add_argument("--label-angle", type=float, default=None, help="泳道名角度（度）")
+    p.add_argument("--marker-label-angle", type=float, default=None, help="marker 标签角度（度）")
+    _doc_stage(cvs, "workbench-to-profile", "从 Workbench 重建 Profiles",
+               stages.cmd_workbench_to_profile)
+    _doc_stage(cvs, "workbench-to-figure", "从 Workbench 重建 Figure（只保留泳道内部）",
+               stages.cmd_workbench_to_figure)
 
-        wi = workbench.add_parser("import", help="从 JSON 恢复 Workbench 数据并校验后再写入")
-        wi.add_argument("doc", help="render 写出的 fig.vectorcraft")
-        wi.add_argument("--input", required=True, metavar="PATH", help="workbench export 写出的 JSON")
-        wi.add_argument("--no-sync", action="store_true", help="只改文档，不跟着 sync")
-        wi.add_argument("--dpi", type=int, default=300, help="ep-meta 里没记 dpi 时用它")
-        wi.add_argument("--port", type=int, default=vc_control.DEFAULT_PORT,
-                        help="VectorCraft 控制口（默认 %d）" % vc_control.DEFAULT_PORT)
-        wi.set_defaults(func=cmd_workbench_import, sync=sync)   # workbench_io 用 args.sync 接 sync 处理函数
+    cr = sub.add_parser("crop", help="Crop 画板自身的操作")
+    crs = cr.add_subparsers(dest="action", required=True)
+    p = crs.add_parser("detect", help="探测胶面并放置可编辑的 Crop 框")
+    p.add_argument("doc", help="init-canvas 写出的 fig.vectorcraft")
+    p.add_argument("--dpi", type=int, help="覆盖 ep-meta 的 dpi")
+    _port(p)
+    gel_session.add_detect_args(p)
+    p.set_defaults(func=stages.cmd_crop_detect, longest=None, cue=None, no_rotate=None)
+    if probe is not None:
+        probe(crs)
+
+    wb = sub.add_parser("workbench", help="Workbench 画板自身的操作（每个命令只动自己那一层）")
+    wbs = wb.add_subparsers(dest="action", required=True)
+    p = wbs.add_parser("lane-position", help="放置/重算泳道分隔线（auto 或 manual）")
+    p.add_argument("doc", help="fig.vectorcraft")
+    p.add_argument("--mode", choices=("auto", "manual"), default="auto",
+                   help="auto = 按加样孔/孔距重算；manual = 用 --positions/--move/--line")
+    p.add_argument("--positions", help="manual 模式的 n+1 条分隔线（JSON 文件或内联 JSON）")
+    p.add_argument("--move", action="append", metavar="IDX=DX", help="单条线微调：--move 4=+0.03")
+    p.add_argument("--line", action="append", metavar="IDX=X_TOP,X_BOTTOM", help="单条线绝对替换")
+    p.add_argument("--gel-size", help="auto 模式重新种子时用的胶体预设（缺省用 ep-meta.preset）")
+    _port(p)
+    p.set_defaults(func=stages.cmd_lane_position)
+    p = wbs.add_parser("lane-label", help="同步泳道数字 / 名称 / trimmed 标记（不动分隔线）")
+    p.add_argument("doc", help="fig.vectorcraft")
+    p.add_argument("--lanes", help="泳道名配置 JSON")
+    p.add_argument("--trim-lanes", help="不进 Figure 的泳道号，如 1,14-15")
+    p.add_argument("--labels", help="泳道名，从泳道 1 起、逗号分隔（空道写成两个逗号之间什么都没有）")
+    p.add_argument("--label", action="append", metavar="N=TEXT", help="单改一条泳道名，可重复：--label 9=M")
+    p.add_argument("--shift-labels", type=int, default=0, metavar="K",
+                   help="泳道名整体右移 K 格（负数左移）；先移，再套 --lanes / --labels / --label")
+    p.add_argument("--label-angle", type=float, default=None, help="泳道名角度（度）")
+    p.add_argument("--marker-label-angle", type=float, default=None, help="marker 标签角度（度）")
+    _port(p)
+    p.set_defaults(func=stages.cmd_lane_label)
+    p = wbs.add_parser("marker-band-detect", help="重检 marker 梯子（只动 marker bands）")
+    p.add_argument("doc", help="fig.vectorcraft")
+    p.add_argument("--markers", help="marker 配置或预设库 JSON")
+    p.add_argument("--preset", help="预设编号或关键字")
+    p.add_argument("--lane", type=int, metavar="N", help="用第 N 条泳道当 marker 道")
+    _port(p)
+    p.set_defaults(func=stages.cmd_marker_band_detect)
+    p = wbs.add_parser("sample-band-detect", help="重叫样品带（只动 sample bands）")
+    p.add_argument("doc", help="fig.vectorcraft")
+    p.add_argument("--reset-peaks", nargs="*", type=int, default=None, metavar="N",
+                   help="清掉这些道的样品带 override（给空 = 全部）")
+    _port(p)
+    p.set_defaults(func=stages.cmd_sample_band_detect)
+
+    # Profiles / Figure 没有需要手动调整的内容：保留空组，为后续扩展留位置。
+    for name, help_text in (("profile", "Profiles 画板（由 canvas workbench-to-profile 生成）"),
+                            ("figure", "Figure 画板（由 canvas workbench-to-figure 生成）")):
+        grp = sub.add_parser(name, help=help_text)
+        grp.add_subparsers(dest="action", required=True)
+
+    ex = sub.add_parser("export", help="按画板把文档导出为 PNG 或 JSON")
+    ex.add_argument("doc", help="fig.vectorcraft")
+    ex.add_argument("--canvas", default="figure", dest="canvas_name",
+                    choices=("crop", "workbench", "profile", "figure", "all"),
+                    help="导出哪块画板（默认 figure）")
+    ex.add_argument("--format", default="png", choices=("png", "json"), help="输出格式（默认 png）")
+    ex.add_argument("--out", help="输出文件或目录")
+    ex.add_argument("--dpi", type=int, help="导出 dpi（Figure 默认 300，其它画板默认 ep-meta.dpi）")
+    ex.add_argument("--background", default="white", help="导出背景色（默认 white）")
+    _port(ex)
+    ex.set_defaults(func=stages.cmd_export)
+
+    im = sub.add_parser("import", help="把 JSON 写回 crop 或 workbench 画板（不触下游）")
+    im.add_argument("doc", help="fig.vectorcraft")
+    im.add_argument("--canvas", required=True, dest="canvas_name", choices=("crop", "workbench"),
+                    help="写回哪块画板")
+    im.add_argument("--input", required=True, metavar="PATH", help="export --format json 写出的 JSON")
+    _port(im)
+    im.set_defaults(func=stages.cmd_import)
+
+    from .densitometry import add_commands as add_densitometry
+    add_densitometry(sub)

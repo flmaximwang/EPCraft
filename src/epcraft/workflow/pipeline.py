@@ -1,0 +1,173 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""pipeline —— `epcraft pipeline <target> [--out DOC] [--mode label] [--entry STAGE]`（spec §5）。
+
+一层是「一条命令跑到底」：`pipeline` 只加三样东西 —— **阶段链**、**控制口前置**、**标签页规则**；
+每个阶段仍然调用与单阶段命令**同一个**处理函数对象（`stages.py` 里那张表），所以不存在第二份实现。
+
+阶段串（`--entry` 只认这些名字）：
+
+    init-canvas → img-to-crop → crop → crop-to-workbench → lane-position → lane-label
+                → marker-band-detect → sample-band-detect → workbench-to-profile
+                → workbench-to-figure → export
+
+- **绝不启动 VectorCraft**（spec §2.2）：第一步就查控制口是否在监听，没有就退 2 并打印
+  `VectorCraft 没在控制口 <port> 上监听 —— 先跑 epcraft launch`；`init-canvas` 那一阶段本身离线，
+  但整条 pipeline 仍然要求 app 已在跑（建完的文档要开进标签页）。
+- **标签页**（spec §5.3）：`--entry=img-to-crop` 要求文档**已经**开着（否则退 2 并点名文件）；
+  `crop` 及以后复用已开的标签页、没开就打开并激活；`init-canvas` 建完用已有 client 打开并激活。
+- **任一阶段抛错即停**，消息前缀写明是哪个阶段（`pipeline：<stage>：<原因>`），后面的阶段不再跑。
+- `--entry=init-canvas` 的 target 是**照片**，`--out` 决定文档路径（默认照片同目录同 stem + `.vectorcraft`）；
+  其余入口 target 是**文档**，`--out` 被拒；`--entry=img-to-crop` 还要 `--image`（照片不再从 target 取）。
+"""
+import argparse
+import os
+
+from ..vc import control as vc_control
+from . import config as wconfig
+from . import document as wdoc
+from . import export as wexport
+
+
+STAGES = (
+    "init-canvas", "img-to-crop", "crop", "crop-to-workbench", "lane-position", "lane-label",
+    "marker-band-detect", "sample-band-detect", "workbench-to-profile", "workbench-to-figure", "export",
+)
+
+STAGE_HELP = "、".join(STAGES)
+
+
+# ---------------------------------------------------------------- 阶段 → 处理函数
+
+def _handlers():
+    """阶段名 → 处理函数（与单阶段命令共用同一份）。惰性 import，免得 CLI 层循环依赖。"""
+    from . import canvases, detect, workbench as wworkbench, transitions
+    return {
+        "init-canvas": canvases.cmd_init_canvas,
+        "img-to-crop": canvases.cmd_img_to_crop,
+        "crop": detect.cmd_crop_detect,
+        "crop-to-workbench": wworkbench.cmd_crop_to_workbench,
+        "lane-position": wworkbench.cmd_lane_position,
+        "lane-label": wworkbench.cmd_lane_label,
+        "marker-band-detect": wworkbench.cmd_marker_band_detect,
+        "sample-band-detect": wworkbench.cmd_sample_band_detect,
+        "workbench-to-profile": transitions.cmd_workbench_to_profile,
+        "workbench-to-figure": transitions.cmd_workbench_to_figure,
+        "export": _export_stage,
+    }
+
+
+def _export_stage(args):
+    """终点：默认导 Figure PNG + `<stem>.mw.json`（spec §5.1 的最后一段）。"""
+    ns = argparse.Namespace(doc=args.doc, canvas_name="figure", format="png",
+                            out=getattr(args, "out_png", None), dpi=getattr(args, "dpi", None),
+                            background=getattr(args, "background", None) or "white",
+                            port=getattr(args, "port", vc_control.DEFAULT_PORT))
+    return wexport.cmd_export(ns)
+
+
+# ---------------------------------------------------------------- 参数整理
+
+def _doc_path(entry, target, out):
+    """`--entry=init-canvas` 的 target 是照片 → 文档路径；其后 target 就是文档。"""
+    if entry == "init-canvas":
+        photo = os.path.abspath(target)
+        if not os.path.isfile(photo):
+            raise RuntimeError("照片找不到：%s" % photo)
+        if out:
+            doc = os.path.abspath(out)
+            if not doc.lower().endswith(".vectorcraft"):
+                doc = os.path.splitext(doc)[0] + ".vectorcraft"
+        else:
+            doc = os.path.splitext(photo)[0] + ".vectorcraft"
+        return photo, doc
+    doc = os.path.abspath(target)
+    if out:
+        raise RuntimeError("--out 只配 --entry=init-canvas（后面的阶段改的是已有文档）")
+    if not os.path.isfile(doc):
+        raise RuntimeError("文档不存在：%s" % doc)
+    return None, doc
+
+
+def _stage_args(base, stage, doc, image=None):
+    """每个阶段拿到的 Namespace：保留全局旗标（port / dpi / 配置），补上该阶段的 doc。
+
+    各阶段的 handler 只读自己的旗标。检测配置缺省时使用 ep-meta。
+    """
+    ns = argparse.Namespace(**vars(base))
+    ns.doc = doc
+    if image is not None:
+        ns.image = image
+    for key in ("gel_size", "gel_cm", "gel_lanes", "trim_top_cm", "trim_bottom_cm", "angle",
+                "no_rotate", "longest", "cue", "ink_thr", "rect", "markers", "preset", "lanes",
+                "trim_lanes", "profiles", "label_angle", "marker_label_angle", "lane",
+                "reset_peaks", "background"):
+        if not hasattr(ns, key):
+            setattr(ns, key, None)
+    if stage == "export":
+        ns.out_png = None
+    return ns
+
+
+def _stage_prefix(stage):
+    return "[i] 阶段 %s：" % stage
+
+
+# ---------------------------------------------------------------- 命令
+
+def cmd_pipeline(args):
+    """`epcraft pipeline …`：从 `--entry` 一路跑到 export。"""
+    entry = getattr(args, "entry", "init-canvas")
+    mode = getattr(args, "mode", "label")
+    port = int(getattr(args, "port", vc_control.DEFAULT_PORT))
+    if entry not in STAGES:
+        raise RuntimeError("--entry 只认 %s（收到 %r）" % (STAGE_HELP, entry))
+    if mode != "label":
+        raise RuntimeError("--mode 现在只支持 label（收到 %r）" % (mode,))
+
+    client = wdoc.connect_existing(port)
+    photo, doc = _doc_path(entry, args.target, getattr(args, "out", None))
+    handlers = _handlers()
+    order = STAGES[STAGES.index(entry):]
+    existing = entry == "init-canvas" and os.path.lexists(doc)
+
+    if entry == "img-to-crop":
+        wdoc.require_tab(client, doc)
+        if not getattr(args, "image", None):
+            raise RuntimeError("--entry=img-to-crop 要给 --image <照片>（target 这时是文档）")
+        photo = os.path.abspath(args.image)
+        if not os.path.isfile(photo):
+            raise RuntimeError("照片找不到：%s" % photo)
+    elif existing:
+        builder = wdoc.load_builder(doc)
+        wdoc.require_init(builder)
+        meta = wdoc.load_meta(builder)
+        previous_photo = meta.get("photo") or meta.get("pipeline_photo")
+        if not previous_photo or os.path.realpath(previous_photo) != os.path.realpath(photo):
+            raise RuntimeError("文档已存在且不属于这张照片：%s —— 另给 --out" % doc)
+    elif entry != "init-canvas":
+        wdoc.ensure_tab(client, doc)
+    print("[i] pipeline：%s → export（%d 个阶段，控制口 %d 已就绪）" % (entry, len(order), port))
+
+    base = argparse.Namespace(**vars(args))
+    base.port = port
+    for stage in order:
+        print(_stage_prefix(stage))
+        nargs = _stage_args(base, stage, doc, image=photo if stage == "img-to-crop" else None)
+        try:
+            if stage == "init-canvas":
+                nargs.pipeline_photo = photo
+                if existing:
+                    print("[i] 已有这张照片的文档：0 个改动")
+                    rc = 0
+                else:
+                    rc = handlers[stage](nargs)
+                wdoc.ensure_tab(client, doc)
+            else:
+                rc = handlers[stage](nargs)
+        except (RuntimeError, OSError, ValueError) as e:
+            raise RuntimeError("pipeline：%s：%s" % (stage, e)) from e
+        if rc not in (0, None):
+            raise RuntimeError("pipeline：%s 返回 %r" % (stage, rc))
+    print("[i] pipeline 完成：%s" % doc)
+    return 0

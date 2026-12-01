@@ -10,6 +10,7 @@
 |---|---|---|---|
 | [`gel-prior.md`](specs/gel-prior.md) | `src/epcraft` + `skills/epcraft-label` | Implemented | Mandatory gel preset prior & three-stage frozen pipeline |
 | [`vectorcraft.md`](specs/vectorcraft.md) | `src/epcraft` + `skills/epcraft-label` | Implemented | VectorCraft editing surface, `.vectorcraft` document & `sync` |
+| [`canvas-pipeline.md`](specs/canvas-pipeline.md) | `src/epcraft` + `skills/epcraft-label` | Accepted | Canvas state machine, one-command-per-transition CLI and `pipeline`/`export`/`import` |
 | [`crop-artboard.md`](specs/crop-artboard.md) | `src/epcraft` + `skills/epcraft-label` | Implemented | `Crop` artboard & in-place re-crop |
 | [`crop-frame-rotation.md`](specs/crop-frame-rotation.md) | `src/epcraft` + `skills/epcraft-label` | Implemented | `bbox_angle` representation for rotated crop frames |
 | [`densitometry.md`](specs/densitometry.md) | `src/epcraft` + `skills/epcraft-quantify` | Implemented | Offline SDS-PAGE densitometry & quantification chain |
