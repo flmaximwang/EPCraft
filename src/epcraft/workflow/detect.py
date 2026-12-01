@@ -2,17 +2,17 @@
 # -*- coding: utf-8 -*-
 """detect —— `crop detect`：在照片上自动找一个胶面框，放成 Crop 画板上的可编辑矩形。
 
-这一步只做「检测 + 放框」，不裁、不建 Workbench（spec `canvas-pipeline.md` §6 `crop detect` 那一行）：
+这一步只做「检测 + 放框」，不裁、不建 02 - Lanes（spec `five-canvas-quad-rectification.md`）：
 
     读        ep-meta.photo（照片路径）、ep-meta.crop.stage1（上一轮的检测旗标）
     写        crop 图层（**一个**闭合矩形）+ ep-meta.crop{frame_px, stage1}
-    不碰      photo 图层、Workbench 及以后的所有画板
+    不碰      photo 图层、02 - Lanes 及以后的所有画板
 
 检测本身复用 stage 1（`gel_session.gel_face` 的「认胶面 + 按预设定形」），只是把结果换成原图 px
 的四角（`crop.frame_from_stage1`），再按 img-to-crop 已经摆好的预览图坐标写成 pt
 （`document.frame_to_pt`，photo 图 xf 的正变换 = `crop.read_frame` 的逆）。
 
-框是用户可以在 app 里拖 / 转 / 等比缩放的；真正的裁切发生在 `canvas crop-to-workbench`
+框是用户可以在 app 里拖 / 转 / 等比缩放的；真正的裁切发生在 `canvas crop-to-lanes`
 （它按**当前**的框重裁），所以这里只写框与 ep-meta。
 """
 import contextlib
@@ -97,7 +97,7 @@ def cmd_crop_detect(args):
     fp = result["spec"]["frame_px"]
     print("[i] Crop 框已放在原图 px (%.1f, %.1f)–(%.1f, %.1f)（%d dpi）：在 VectorCraft 里拖 / 转 / 等比缩放它，"
           % (fp[0][0], fp[0][1], fp[2][0], fp[2][1], wconfig.dpi(result.get("args"), meta)))
-    print("    然后跑 `epcraft canvas crop-to-workbench %s`" % path)
+    print("    然后跑 `epcraft canvas crop-to-lanes %s`" % path)
     return 0
 
 

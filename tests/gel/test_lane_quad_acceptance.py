@@ -11,7 +11,8 @@ bounded by two open anchor polylines, `left_points` / `right_points`, whose firs
 are the lane's top / bottom edge. A separator is a plain path (no `live`), so users can add
 anchors; 2 anchors are a straight side (rectangle or trapezoid), 3+ a bent side. A lane is
 `warped` when either side has 3+ anchors or its two top (or two bottom) anchors sit at different
-y; flat 2-point trapezoids stay `warped=False` and keep the `clip_quad` Figure path.
+y; flat 2-point trapezoids stay `warped=False` (`lanes.py` only uses the flag to pick the sampling
+path — the five-canvas Figure rectifies a slanted lane through `03 - Transformation` regardless).
 
 What is asserted
 ----------------
@@ -31,14 +32,22 @@ What is asserted
 6. validate(): a quad that is too narrow at the top or at the bottom, and a quad whose two
    edges cross, are refused; a folded side (anchor y not strictly increasing) is refused with
    the lane and the side named.
-7. Figure: the gel clip is a quadrilateral (not a rectangle); its top edge is the seam from the
-   top-row centres and its bottom edge the seam from the bottom-row centres, so a trimmed
-   neighbour still splices by the midpoint rule; a lane label sits at the lane's gel-top centre.
-8. Regression: a rectangular model produces the geometry captured from the current
-   implementation (fixture `ep-t27_rect_golden.json`), the clip stays a live rectangle, and a
-   re-plan is empty.
-9. Sync: two trapezoids with the same bounding box but different vertices are distinguished
-   (the clip is reshaped to the new vertices), and the second plan is empty.
+7. Figure / five-canvas: `03 - Transformation` rectifies **every** lane into a straight column of
+   its gel-top width (`|right_top − left_top|`, trimmed lanes included) and the Figure cuts the
+   kept runs out of that one image, so `gel seg k` is a plain **rectangle** — the trapezoid never
+   reaches the Figure as a `clip_quad`. Each strip is `Σ lane widths` wide at the top *and* the
+   bottom, `Y_bot` tall (the top well cap `0 .. Y_top` stays inside 03), and its inner image maps
+   the strip's left edge back to the run's first boundary in the rectified image. Labels and the
+   `peak` lines sit on the rectified column centres, on 03 as well; `clip_quad` / `clip_image` are
+   not emitted by `figure.build_document` any more.
+8. Regression: the workbench writer still matches the captured geometry byte for byte
+   (`wb_layers`), the rectangular Figure keeps its clip polygons / labels / profiles (compared
+   board-relative to the fixture, because the 4-board layout became 5 boards), the new parts
+   (transformed gel, ep-meta `transform`) are pinned explicitly, and the clip stays a live
+   rectangle.
+9. Sync: two trapezoids with the same bounding box but different **per-row widths** are
+   distinguished (the rectified columns differ, and sync re-cuts / moves the strips to the new
+   rectangles), and the second plan is empty.
 10. Workbench IO: the export is `version 2` and carries `left_points` / `right_points` only (no
     `window`, no x aliases on the wire); a v1 payload is refused by version instead of being
     silently reinterpreted. A slanted export round-trips (import = no ops when the document
@@ -230,48 +239,117 @@ def _centres(model, y_cm, height_cm):
             for ln in model["lanes"]]
 
 
-def _expected_segs(model, keep, gap_cm):
-    """Independent re-derivation of the Figure strips.
+def _lane_top_width(ln):
+    """Width of the lane at the gel top: |right_top − left_top| — the rectified column width.
 
-    Boundaries are the lanes' **own** edges: the first anchors of the run's two sides at the gel
-    top, the last anchors at the gel bottom (canvas-pipeline spec §7 rule that drops the gel outside
-    the lane grid). The gel image is placed at `dst − src_x0_top`, so source x maps to
-    `dst + (x − src_x0_top)`; a strip therefore occupies `dst .. dst + (t1 − t0)` at the top and
-    `dst + (b0 − t0) .. dst + (b1 − t0)` at the bottom. The splice gap is derived **per row**: the
-    next strip starts far enough right that the narrowest of the two gaps (top/bottom) is exactly
-    `gap_cm`, so slanted strips never overlap."""
-    W = float(model["gel"]["width_cm"])
-    n = len(model["lanes"])
-    ks = sorted(set(int(k) for k in keep))
+    `five-canvas-quad-rectification.md` §3 lays every lane down as a column of exactly this width,
+    so the strip in the Figure is a rectangle whose width is the **sum of these**, independent of
+    how far the sides slant apart at the gel bottom."""
+    return abs(float(_pts(ln, "right")[0][0]) - float(_pts(ln, "left")[0][0]))
+
+
+def _median(vals):
+    s = sorted(vals)
+    n = len(s)
+    return s[n // 2] if n % 2 else 0.5 * (s[n // 2 - 1] + s[n // 2])
+
+
+def _lane_y_span(model):
+    """(Y_top, Y_bot) the way §3 derives them: median of the lanes' first / last anchor y.
+
+    The same multiset as the separators' first / last anchors (an interior separator is the right
+    side of one lane and the left side of the next), so the median is the writer's global span."""
+    tops, bots = [], []
+    for ln in model["lanes"]:
+        for side in ("left", "right"):
+            pts = _pts(ln, side)
+            tops.append(float(pts[0][1]))
+            bots.append(float(pts[-1][1]))
+    return _median(tops), _median(bots)
+
+
+def _expected_trans(model, keep, gap_cm):
+    """Independent re-derivation of the five-canvas Figure strips.
+
+    `03 - Transformation` holds the whole rectified gel as straight columns in lane order, starting
+    at the gel's left edge, **trimmed lanes included**: `src_x0 .. src_x1` below are cm in that
+    rectified image, i.e. cumulative `_lane_top_width`. The Figure cuts the kept runs out of it, so
+    a strip is a plain rectangle `[dst, dst + Σwidth] × [0, Y_bot]`; the splice gap is a uniform
+    white break (nothing slants in the rectified image, so there is no per-row widening left)."""
+    widths = [_lane_top_width(ln) for ln in model["lanes"]]
+    edges = [0.0]
+    for w in widths:
+        edges.append(edges[-1] + w)
     runs = []
-    for k in ks:
+    for k in sorted(set(int(k) for k in keep)):
         if runs and k == runs[-1][-1] + 1:
             runs[-1].append(k)
         else:
             runs.append([k])
-
-    def edge(where, first, last, last_index):
-        def side(ln, which):
-            pts = _pts(ln, which)
-            return float(pts[0][0] if where == "top" else pts[-1][0])
-        return side(model["lanes"][first - 1], "left"), side(model["lanes"][last - 1], "right")
-
-    out, prev, cursor = [], None, 0.0
-    for i, run in enumerate(runs):
-        first, last = run[0], run[-1]
-        t0, t1 = edge("top", first, last, n)
-        b0, b1 = edge("bottom", first, last, n)
-        if prev is not None:
-            # previous strip's farthest right edge vs this strip's farthest-left bottom edge
-            cursor = prev["dst"] + gap_cm + max(prev["t1"] - prev["t0"],
-                                                (prev["b1"] - prev["t0"]) - (b0 - t0))
-        seg = {"lanes": run, "dst": cursor, "t0": t0, "t1": t1, "b0": b0, "b1": b1,
-               "top_w": t1 - t0}
-        out.append(seg)
-        prev = seg
-    total = max(max(s["dst"] + (s["t1"] - s["t0"]), s["dst"] + (s["b1"] - s["t0"]))
-                for s in out)
+    y_top, y_bot = _lane_y_span(model)
+    out, cursor = [], 0.0
+    for run in runs:
+        x0, x1 = edges[run[0] - 1], edges[run[-1]]
+        out.append({"lanes": run, "dst": cursor, "src_x0": x0, "src_x1": x1,
+                    "width": x1 - x0, "y_top": y_top, "y_bot": y_bot})
+        cursor += (x1 - x0) + gap_cm
+    total = out[-1]["dst"] + out[-1]["width"] if out else 0.0
     return out, round(total, 6)
+
+
+def _transformed_node(document):
+    return vc_file.transformed_gel_node(document)
+
+
+def _ep_meta(document):
+    lay = vc_file.layer_by_name(document, "ep-meta")
+    assert lay is not None, "文档没有 ep-meta 图层"
+    return next(n for n in vc_file.lay_children(lay) if n.get("name") == "ep-meta")
+
+
+def _assert_plan_idempotent(doc, model, report, png=None, what="刚 render 完"):
+    """A freshly rendered document must re-plan to nothing **geometric**.
+
+    `build_document` stores the derived `transform` block in ep-meta (§3: lanes-to-transform
+    writes it), while `plan_sync` derives its ep-meta text from the model alone and therefore
+    hands back text without it. That one text is the only allowed difference: pin it exactly
+    (`transform` is the sole missing key), apply it, and demand an empty second plan. If the
+    writer ever re-adds the block, `ops` is simply empty and this still holds."""
+    ops, _meta = figure.plan_sync(doc, model, report, png=png)
+    meta_node = _ep_meta(doc)
+    rest = [o for o in ops if not (o.get("op") == "set_text" and o.get("id") == meta_node.get("id"))]
+    assert rest == [], "%s re-plan 改了几何：%r" % (what, rest[:3])
+    if ops:
+        got = json.loads(vc_file.text_info(meta_node)["text"])
+        want = json.loads(ops[0]["text"])
+        assert "transform" in got and "transform" not in want, (sorted(got), sorted(want))
+        assert {k: v for k, v in got.items() if k != "transform"} == want, (got, want)
+        top = {"document": copy.deepcopy(doc)}
+        figure.apply_ops_json(top, ops)
+        doc = top["document"]
+        ops2, _m2 = figure.plan_sync(doc, model, report, png=png)
+        assert ops2 == [], "%s 二次 re-plan 不幂等：%r" % (what, ops2[:3])
+    return ops
+
+
+def _shifted(items, dx, dy):
+    """Shift a `_reduced` layer by (dx, dy) pt — board-relative comparison without the fixture
+    having to be re-captured for the new 5-board layout."""
+    out = []
+    for it in items:
+        it = copy.deepcopy(it)
+        if it["kind"] == "text":
+            it["x"], it["y"] = round(it["x"] + dx, 6), round(it["y"] + dy, 6)
+        elif it["kind"] == "image":
+            it["xf"][4] += dx
+            it["xf"][5] += dy
+        elif it["kind"] == "clip-group":
+            it["clip"] = [[[p[0] + dx, p[1] + dy] for p in poly] for poly in it["clip"]]
+            it["image"] = []
+        else:
+            it["anchors"] = [[p[0] + dx, p[1] + dy] for p in it["anchors"]]
+        out.append(it)
+    return out
 
 
 def _anchors(node):
@@ -686,75 +764,138 @@ def check_validate_quad_rules():
 # ---------------------------------------------------------------- 6/7. Figure
 
 def check_quad_clip_and_seams():
-    """Quad clip: top edge from the top-row seams, bottom edge from the bottom-row seams."""
+    """Five-canvas Figure: 03 rectifies the lanes, the Figure cuts plain rectangles.
+
+    `five-canvas-quad-rectification.md` §3/§4.1: the slanted lane 3 never reaches the Figure as a
+    quadrilateral. `03 - Transformation` carries one `transformed gel` whose columns are the lanes'
+    **gel-top** widths (2.10 / 1.05 / 1.05 / 1.25 cm, `W_out = 4.40`, `Y_bot = 3.0`) and `gel seg k`
+    is a live-rectangle clip group of that image, as wide as the run's `Σ` lane widths and `Y_bot`
+    tall. The strip's left edge maps back to the run's first boundary (0.0 = lane 1's left edge in
+    the rectified image, i.e. raw 0.20 cm: the gel outside the lane grid is still dropped).
+    `clip_quad` / `clip_image` must not appear anywhere."""
     g = _golden()
     png = base64.b64decode(g["png1_b64"])
     model = _model_quad()
     doc, _doc = _fig_for(model, g["report"], png)
-    segs = _segs(doc)
-    assert [n["name"] for n in segs] == ["gel seg 1", "gel seg 2"], [n["name"] for n in segs]
     keep = [1, 2, 4]                                     # lane 3 is trimmed in the golden model
-    want, gel_w = _expected_segs(model, keep, figure.SPLICE_GAP_CM)
-    assert len(want) == len(segs)
-    # the Figure gel face origin: seg 1's left edge is the gel's left edge
-    gx, gy = _clip_anchors(segs[0])[0]
-    Hpt = model["gel"]["height_cm"] * PT
-    for node, seg in zip(segs, want):
-        tl, tr, br, bl = _clip_anchors(node)
-        want_tl = (gx + seg["dst"] * PT, gy)
-        want_tr = (gx + (seg["dst"] + (seg["t1"] - seg["t0"])) * PT, gy)
-        want_br = (gx + (seg["dst"] + (seg["b1"] - seg["t0"])) * PT, gy + Hpt)
-        want_bl = (gx + (seg["dst"] + (seg["b0"] - seg["t0"])) * PT, gy + Hpt)
-        for got, exp, what in ((tl, want_tl, "TL"), (tr, want_tr, "TR"), (br, want_br, "BR"),
-                               (bl, want_bl, "BL")):
-            assert _near(got[0], exp[0]) and _near(got[1], exp[1]), \
-                "%s 的 %s = %r，应为 %r" % (node["name"], what, got, exp)
-        # the clip is a quadrilateral exactly when the expected edges differ per row
-        top_w, bot_w = abs(tr[0] - tl[0]), abs(br[0] - bl[0])
-        want_top, want_bot = (seg["t1"] - seg["t0"]) * PT, (seg["b1"] - seg["b0"]) * PT
-        assert _near(top_w, want_top) and _near(bot_w, want_bot), \
-            "%s 的宽 %.3f/%.3f 应为 %.3f/%.3f" % (node["name"], top_w, bot_w, want_top, want_bot)
-        live = _clip_path(node)["kind"].get("live")
-        if abs(want_top - want_bot) > 1e-6:
-            assert live is None or live.get("shape") != "rectangle", \
-                "%s 的剪切路径仍是 live 矩形：%r" % (node["name"], live)
-        else:
-            assert live is not None and live.get("shape") == "rectangle", \
-                "%s 两边等宽，剪切路径应仍是 live 矩形（导出才逐像素一致）：%r" % (node["name"], live)
-    # the first strip's right edge is lane 2's **own** right boundary (canvas-pipeline spec §7:
-    # the gel outside the lanes is dropped): 2.30 at the top, 2.60 at the bottom. Relative to the
-    # Figure gel origin it sits at (2.30 − 0.20) = 2.10 and (2.60 − 0.20) = 2.40 cm, because the
-    # strip starts at lane 1's left edge (0.20), not at the gel edge (0.0).
-    ct = _centres(model, 0.0, model["gel"]["height_cm"])
-    cb = _centres(model, model["gel"]["height_cm"], model["gel"]["height_cm"])
-    assert _near((ct[1] + ct[2]) / 2.0, 2.30) and _near((cb[1] + cb[2]) / 2.0, 2.45), (ct, cb)
+    want, gel_w = _expected_trans(model, keep, figure.SPLICE_GAP_CM)
+    y_top, y_bot = _lane_y_span(model)
+    assert _near(y_top, 0.0) and _near(y_bot, model["gel"]["height_cm"]), (y_top, y_bot)
+    W_out = sum(_lane_top_width(ln) for ln in model["lanes"])
     left_cm = float(_pts(model["lanes"][0], "left")[0][0])
-    assert _near(left_cm, 0.20), left_cm
-    tl, tr, br, bl = _clip_anchors(segs[0])
-    assert _near((tr[0] - gx) / PT, 2.30 - left_cm), (tr, left_cm)
-    assert _near((br[0] - gx) / PT, 2.60 - left_cm), (br, left_cm)
+    right_cm = float(_pts(model["lanes"][-1], "right")[0][0])
+    assert _near(W_out, right_cm - left_cm, 1e-9), (W_out, left_cm, right_cm)
+    assert _near(gel_w, sum(w["width"] for w in want) + figure.SPLICE_GAP_CM * (len(want) - 1))
+    # --- 03 - Transformation: ONE rectified image of the whole gel, all lanes side by side
+    t_img = _transformed_node(doc)
+    assert t_img is not None, "03 - Transformation 上没有 transformed gel"
+    assert t_img.get("name") == workbench.TRANSFORMED_NAME == "transformed gel"
+    assert t_img["kind"].get("type") == "image" and t_img["kind"].get("key"), t_img["kind"]
+    t_layer = [lay["name"] for lay in doc["layers"]
+               if any(n.get("id") == t_img.get("id") for n in vc_file.lay_children(lay))]
+    assert t_layer == ["transformed"], "transformed gel 不在 transformed 图层：%r" % (t_layer,)
+    board = next(a for a in doc["artboards"] if a["name"] == "Transformation")["rect"]
+    t_xf = t_img["kind"]["xf"]
+    assert board["x0"] <= t_xf[4] <= board["x1"] and board["y0"] <= t_xf[5] <= board["y1"], (board, t_xf)
+    # ... at the gel's own resolution, covering every lane (trimmed lane 3 included)
+    raw = [n for n in vc_file.lay_children(vc_file.layer_by_name(doc, "gel"))
+           if n["kind"].get("type") == "image" and n.get("name") == "gel"][0]
+    ppc = raw["kind"]["width"] / float(model["gel"]["width_cm"])
+    assert abs(t_img["kind"]["width"] - W_out * ppc) <= 1.0 and \
+        abs(t_img["kind"]["height"] - y_bot * ppc) <= 1.0, \
+        "transformed gel %dx%d px 应为 %.3fx%.3f cm × %.3f px/cm（含被 trim 的道）" % (
+            t_img["kind"]["width"], t_img["kind"]["height"], W_out, y_bot, ppc)
+    # --- Figure: rectangular strips of that image, never a quad of the raw gel
+    segs = _segs(doc)
+    assert [n["name"] for n in segs] == ["gel seg %d" % (i + 1) for i in range(len(segs))], \
+        [n["name"] for n in segs]
+    assert len(segs) == len(want) == 2, [n["name"] for n in segs]
+    gx, gy = _clip_anchors(segs[0])[0]                   # the Figure gel face origin
+    Hpt = y_bot * PT
+    for node, seg in zip(segs, want):
+        assert node["kind"].get("type") == "group" and node["kind"].get("clip") is True, node["kind"]
+        tl, tr, br, bl = _clip_anchors(node)
+        exp = [(gx + seg["dst"] * PT, gy),
+               (gx + (seg["dst"] + seg["width"]) * PT, gy),
+               (gx + (seg["dst"] + seg["width"]) * PT, gy + Hpt),
+               (gx + seg["dst"] * PT, gy + Hpt)]
+        for got, e, what in zip((tl, tr, br, bl), exp, ("TL", "TR", "BR", "BL")):
+            assert _near(got[0], e[0]) and _near(got[1], e[1]), \
+                "%s 的 %s = %r，应为 %r" % (node["name"], what, got, e)
+        # straight column: top width == bottom width == Σ lane top widths of the run
+        assert _near((tr[0] - tl[0]) / PT, seg["width"], 1e-9), (node["name"], tr, tl)
+        assert _near((br[0] - bl[0]) / PT, seg["width"], 1e-9), (node["name"], br, bl)
+        assert _near((tr[0] - tl[0]) / PT, (br[0] - bl[0]) / PT, 1e-9), \
+            "%s 的上下两边不等宽：不是直柱" % node["name"]
+        assert _near((bl[1] - tl[1]) / PT, y_bot), "%s 的高度应为 Y_bot：%r" % (node["name"], bl[1] - tl[1])
+        live = _clip_path(node)["kind"].get("live")
+        assert live is not None and live.get("shape") == "rectangle", \
+            "%s 的剪切路径不是 live 矩形：%r" % (node["name"], live)
+        # the clip's image is 03's blob, positioned so that the strip's left edge is src_x0
+        img = _clip_image(node)
+        assert img["kind"].get("key") == t_img["kind"].get("key"), \
+            "%s 引用的不是 transformed gel：%r != %r" % (
+                node["name"], img["kind"].get("key"), t_img["kind"].get("key"))
+        assert (img["kind"]["width"], img["kind"]["height"]) == \
+            (t_img["kind"]["width"], t_img["kind"]["height"]), img["kind"]
+        xf = img["kind"]["xf"]
+        assert _near(xf[4], tl[0] - seg["src_x0"] * PT) and _near(xf[5], tl[1]), (xf, tl, seg)
+        assert _near((tl[0] - xf[4]) / PT, seg["src_x0"], 1e-9), \
+            "%s 的左边映回拉直图 %.6f cm，应为 %.6f" % (node["name"], (tl[0] - xf[4]) / PT, seg["src_x0"])
+        assert _near((tr[0] - xf[4]) / PT, seg["src_x1"], 1e-9), \
+            "%s 的右边映回拉直图 %.6f cm，应为 %.6f" % (node["name"], (tr[0] - xf[4]) / PT, seg["src_x1"])
+    # the run boundaries are the lanes' own edges: 0.0 (lane 1 left) .. 2.10 (lane 2 right), then
+    # 3.15 (lane 4 left) .. 4.40 — not the old midpoint rule and not the gel's outer margin
+    assert _near(want[0]["src_x0"], 0.0) and _near(want[0]["src_x1"], 2.10), want[0]
+    assert _near(want[1]["src_x0"], 3.15) and _near(want[1]["src_x1"], W_out), want[1]
+    assert _near(left_cm, 0.20) and _near(right_cm, 4.60), (left_cm, right_cm)
+    # the old trapezoid bottom width (lane 2 at the gel bottom: 2.30 − 0.20 = 2.10 vs 2.60 − 0.20
+    # = 2.40) is gone — the strip is 2.10 wide at **both** rows
+    tl, tr, br, _bl = _clip_anchors(segs[0])
+    assert _near((tr[0] - tl[0]) / PT, 2.10) and _near((br[0] - tl[0]) / PT, 2.10), (tr, br, tl)
+    # no quad clip and no clip_image anywhere in the five-canvas document
+    for lay in doc["layers"]:
+        for n in vc_file.lay_children(lay):
+            k = n["kind"]
+            assert k.get("type") != "clip_image", "%s 还是 clip_image" % n.get("name")
+            if k.get("type") == "clip":
+                assert "quad" not in k, "%s 还是 clip_quad" % n.get("name")
+                assert k.get("live", {}).get("shape") == "rectangle", \
+                    "%s 的剪切路径不是矩形：%r" % (n.get("name"), k.get("live"))
+    # the Figure artboard fits the rectified gel (width W_out, height Y_bot) with its margins
+    fig = next(a for a in doc["artboards"] if a["name"] == "Figure")["rect"]
+    assert (fig["x1"] - fig["x0"]) / PT >= gel_w and (fig["y1"] - fig["y0"]) / PT >= y_bot, fig
+    _assert_plan_idempotent(doc, model, g["report"], what="刚 render 的梯形文档")
 
 
 def check_splice_gap_never_overlaps_trapezoid_strips():
-    """A trimmed lane between two trapezoid runs: the 0.15 cm break survives at both rows.
+    """A trimmed lane between two trapezoid runs: after rectification the break is exactly 0.15 cm.
 
-    Lane 2's right edge slants 2.30 → 2.60 and lane 3 is trimmed, so a layout that only adds up the
-    top widths puts lane 4's left edge at 2.25 cm while lane 2's bottom already reaches 2.40 cm —
-    the strips overlap by 0.15 cm at the gel bottom and the white break disappears. The gap is a
-    real distance, so the next run starts after the farthest of the previous run's two right edges.
-    """
+    This used to be the hard case of the quad layout: lane 2's right edge slants 2.30 → 2.60 and
+    lane 3 is trimmed, so a layout that only added the **top** widths put lane 4's left edge at
+    2.25 cm while lane 2's bottom already reached 2.40 cm — an overlap of 0.15 cm and a white
+    break that vanished at the gel bottom. The five-canvas Figure no longer sees a slanted edge:
+    03 rectifies lane 2 into a 2.10 cm column, so the splice is the same distance at the top and
+    at the bottom (the now-uniform break is the point of the change)."""
     g = _golden()
     png = base64.b64decode(g["png1_b64"])
-    doc, _d = _fig_for(_model_quad(), g["report"], png)
+    model = _model_quad()
+    doc, _d = _fig_for(model, g["report"], png)
     segs = _segs(doc)
-    assert len(segs) == 2, [n["name"] for n in segs]
+    assert len(segs) == 2, [n.get("name") for n in segs]
+    want, _w = _expected_trans(model, [1, 2, 4], figure.SPLICE_GAP_CM)
     a, b = _clip_anchors(segs[0]), _clip_anchors(segs[1])
     gap_top = (b[0][0] - a[1][0]) / PT
     gap_bottom = (b[3][0] - a[2][0]) / PT
-    assert gap_top >= figure.SPLICE_GAP_CM - 1e-9 and gap_bottom >= figure.SPLICE_GAP_CM - 1e-9, \
-        "梯形段在胶底叠在一起：上行缝 %.4f cm，下行缝 %.4f cm（应 ≥ %.2f）" % (
-            gap_top, gap_bottom, figure.SPLICE_GAP_CM)
-    assert _near(min(gap_top, gap_bottom), figure.SPLICE_GAP_CM), (gap_top, gap_bottom)
+    assert _near(gap_top, figure.SPLICE_GAP_CM, 1e-9) and \
+        _near(gap_bottom, figure.SPLICE_GAP_CM, 1e-9), \
+        "拉直后拼缝应上下都是 %.2f cm，实际上行 %.4f / 下行 %.4f" % (
+            figure.SPLICE_GAP_CM, gap_top, gap_bottom)
+    assert _near(gap_top, gap_bottom, 1e-9), "拼缝上下不等（段还是斜的）：%.6f / %.6f" % (gap_top, gap_bottom)
+    # the widths are the rectified column sums, so the second run starts at 2.10 + 0.15 = 2.25
+    assert _near((a[1][0] - a[0][0]) / PT, 2.10) and _near((b[1][0] - b[0][0]) / PT, 1.25), (a, b)
+    assert _near(want[1]["dst"], 2.25) and _near((b[0][0] - a[0][0]) / PT, want[1]["dst"], 1e-9), \
+        (b[0][0] - a[0][0]) / PT
 
 
 def _model_double_slant():
@@ -770,37 +911,76 @@ def _model_double_slant():
 
 
 def check_lane_label_sits_at_top_centre():
+    """Labels / tags / `peak` lines sit on the **rectified column centres**, not on the raw quad.
+
+    Lane 2's four corners average to 1.80 cm, its gel-top centre is 1.575 cm and its rectified
+    column centre is `(0.0 + 1.05 + 1.575) / 2` in 03's frame — three different numbers, so this
+    pins which one the writer must use. Under the five-canvas architecture the lane labels stay on
+    the Figure gel (rectified columns), the `tag n` guides stay on 02 (raw gel-top centres) and the
+    `t-tag n` / `peak n.k` guides moved to 03 (rectified columns)."""
     g = _golden()
     png = base64.b64decode(g["png1_b64"])
     model = _model_double_slant()
     doc, _doc = _fig_for(model, g["report"], png)
+    want, _gel_w = _expected_trans(model, [1, 2, 4], figure.SPLICE_GAP_CM)
+    _y_top, y_bot = _lane_y_span(model)
+    # rectified column centres: cumulative gel-top widths, in 03's frame
+    cs, acc = [], 0.0
+    for ln in model["lanes"]:
+        w = _lane_top_width(ln)
+        cs.append(acc + w / 2.0)
+        acc += w
+    assert _near(cs[1], 1.575, 1e-9) and _near(cs[3], 3.775, 1e-9), cs
+    t_img = _transformed_node(doc)
+    tx, ty = t_img["kind"]["xf"][4], t_img["kind"]["xf"][5]
     gx = _clip_anchors(_segs(doc)[0])[0][0]
-    labels = {n["name"]: vc_file.text_info(n)
-              for n in vc_file.lay_children(vc_file.layer_by_name(doc, "labels"))
-              if n["kind"].get("type") == "text"}
-    want, _w = _expected_segs(model, [1, 2, 4], figure.SPLICE_GAP_CM)
-    ct = _centres(model, 0.0, model["gel"]["height_cm"])
+    labels = _lane_labels(doc)
     average = [(_pts(ln, "left")[0][0] + _pts(ln, "left")[-1][0]
                 + _pts(ln, "right")[0][0] + _pts(ln, "right")[-1][0]) / 4.0 for ln in model["lanes"]]
     for lane in (1, 2, 4):
         seg = [x for x in want if lane in x["lanes"]][0]
-        want_x = gx + (seg["dst"] + (ct[lane - 1] - seg["t0"])) * PT
-        got = labels["label lane %d" % lane]["x"]
-        assert _near(got, want_x, 0.02), "泳道 %d 标签 x = %r，应为胶顶中心 %r（四角中心 %r）" % (
-            lane, got, want_x, gx + (seg["dst"] + (average[lane - 1] - seg["t0"])) * PT)
+        want_x = gx + (seg["dst"] + (cs[lane - 1] - seg["src_x0"])) * PT
+        got = labels[lane]["x"]
+        assert _near(got, want_x, 0.02), \
+            "泳道 %d 标签 x = %r，应为拉直列中心 %r（四角中心 %r）" % (
+                lane, got, want_x, gx + (seg["dst"] + (average[lane - 1] - seg["src_x0"])) * PT)
+    seg2 = [x for x in want if 2 in x["lanes"]][0]
+    assert not _near(labels[2]["x"],
+                     gx + (seg2["dst"] + (average[1] - seg2["src_x0"])) * PT, 0.02), \
+        "标签落在了四角平均 x 上：%r" % (labels[2]["x"],)
     # the trimmed lane keeps no label
     assert "label lane 3" not in labels, sorted(labels)
-    # the analysis tags (lane numbers above the gel, on the Workbench board) use the same
-    # gel-top centres; their origin is the Workbench gel image, not the Figure gel
+    # `tag n` on 02 - Lanes still uses the raw gel-top centres (Workbench gel frame)
     wb_gel = [n for n in vc_file.lay_children(vc_file.layer_by_name(doc, "gel"))
               if n["kind"].get("type") == "image" and n.get("name") == "gel"][0]
     wx = wb_gel["kind"]["xf"][4]
-    tags = {n["name"]: vc_file.text_info(n) for n in vc_file.lay_children(
+    ct = _centres(model, 0.0, y_bot)
+    texts = {n["name"]: vc_file.text_info(n) for n in vc_file.lay_children(
         vc_file.layer_by_name(doc, "analysis")) if n["kind"].get("type") == "text"}
     for lane in (1, 2, 3, 4):
-        assert _near(tags["tag %d" % lane]["x"], wx + ct[lane - 1] * PT, 0.02), \
-            "tag %d 不在胶顶中心：%r 应为 %r" % (lane, tags["tag %d" % lane]["x"],
+        assert _near(texts["tag %d" % lane]["x"], wx + ct[lane - 1] * PT, 0.02), \
+            "tag %d 不在胶顶中心：%r 应为 %r" % (lane, texts["tag %d" % lane]["x"],
                                              wx + ct[lane - 1] * PT)
+        # ... and `t-tag n` on 03 marks the same lane at its **rectified** column centre
+        ttag = "t-tag %d" % lane
+        assert ttag in texts, sorted(texts)
+        assert _near(texts[ttag]["x"], tx + cs[lane - 1] * PT, 0.02), \
+            "%s x = %r，应为 03 列中心 %r" % (ttag, texts[ttag]["x"], tx + cs[lane - 1] * PT)
+    # `peak n.k` sample-band lines moved to 03 with the transformed gel: centred on the column
+    peaks = {n["name"]: vc_file.line_ends(n) for n in vc_file.lay_children(
+        vc_file.layer_by_name(doc, "sample bands")) if n["kind"].get("type") == "path"}
+    by_lane = {ln["lane"]: ln["bands"] for ln in g["report"]["lanes"]}
+    for lane in (2, 4):
+        for k, band in enumerate(by_lane[lane], 1):
+            nm = "peak %d.%d" % (lane, k)
+            if nm not in peaks:
+                continue
+            (xa, ya), (xb, _yb) = peaks[nm]
+            assert _near((xa + xb) / 2.0, tx + cs[lane - 1] * PT, 0.08 * PT), \
+                "%s 不居中：%r 应为 %r" % (nm, (xa + xb) / 2.0, tx + cs[lane - 1] * PT)
+            assert _near(ya, ty + float(band["y_cm"]) * PT, 0.02), \
+                "%s 的 y 不在条带 %.3f cm 上：%r" % (nm, band["y_cm"], ya)
+            assert _near(xb - xa, 0.16 * PT, 0.01 * PT), "%s 的线长 %.4f cm" % (nm, (xb - xa) / PT)
 
 
 def check_lane_angle_none_inherits_global():
@@ -921,15 +1101,22 @@ def check_spec_10_6_fifteen_lanes_trim_ends():
     got_px = (tr[0] - tl[0]) / 72.0 * 300.0
     want_px = want_cm / 2.54 * 300.0
     assert abs(got_px - want_px) <= 1.0, "导出宽 %.3f px，期望 %.3f px（差 > 1 px）" % (got_px, want_px)
-    # the gel left of lane 2 / right of lane 14 is gone: the clip maps source 1.0 .. 14.0 cm
+    # the gel left of lane 2 / right of lane 14 is gone: the clip maps source 1.0 .. 14.0 cm in
+    # 03's rectified image (15 columns of 1.0 cm, trimmed lane 1 included, so lane 2 starts at 1.0)
+    t_img = _transformed_node(doc)
+    assert t_img is not None
+    assert abs(t_img["kind"]["width"] - 1500.0) <= 1.0 and \
+        abs(t_img["kind"]["height"] - 300.0) <= 1.0, \
+        "03 的拉直图 %dx%d px，应含全部 15 道（1500x300）" % (
+            t_img["kind"]["width"], t_img["kind"]["height"])
     img = _clip_image(segs[0])
+    assert img["kind"].get("key") == t_img["kind"].get("key")
     assert _near((tl[0] - img["kind"]["xf"][4]) / PT, 1.0, 1e-6), \
         "胶面左缘没落在第 2 道左边：源 x = %.4f cm" % ((tl[0] - img["kind"]["xf"][4]) / PT,)
     assert _near((tr[0] - img["kind"]["xf"][4]) / PT, 14.0, 1e-6), \
         "胶面右缘没落在第 14 道右边：源 x = %.4f cm" % ((tr[0] - img["kind"]["xf"][4]) / PT,)
     # a rendered document re-plans to nothing (idempotence of the same acceptance fixture)
-    ops, _m = figure.plan_sync(doc, model, _rep)
-    assert ops == [], "15 道 trim 1,15 刚 render 完 re-plan 不幂等：%r" % (ops[:3],)
+    _assert_plan_idempotent(doc, model, _rep, what="15 道 trim 1,15 刚 render 完")
 
 
 def check_spec_10_6_internal_trim_keeps_gap():
@@ -966,85 +1153,196 @@ def check_spec_10_6_internal_trim_keeps_gap():
     got_px = (b[1][0] - a[0][0]) / 72.0 * 300.0
     want_px = want_cm / 2.54 * 300.0
     assert abs(got_px - want_px) <= 1.0, "导出宽 %.3f px，期望 %.3f px（差 > 1 px）" % (got_px, want_px)
-    ops, _m = figure.plan_sync(doc, model, rep)
-    assert ops == [], "中间 trim 刚 render 完 re-plan 不幂等：%r" % (ops[:3],)
+    _assert_plan_idempotent(doc, model, rep, what="中间 trim 刚 render 完")
 
 
 def check_rect_render_is_unchanged():
-    """Trapezoid degree 0 → the Figure follows the **lane-interior** rule (deliberate change).
+    """A rectangular model still renders the same Figure, now through 03 - Transformation.
 
-    This check used to compare the whole Figure against geometry captured from the pre-change
-    implementation, which cut segments at the midpoints between neighbouring lane centres and so
-    kept the gel margins left of lane 1 and right of the last lane. canvas-pipeline spec §7 drops
-    that gel: a rectangular run is now exactly `left_cm(第 1 道) .. right_cm(最后一道)`. The stored
-    `fig_layers` reduction is re-captured with the polyline model, so the whole Figure is compared
-    again (the Workbench writer was already guarded byte for byte by `wb_layers`)."""
+    The fixture (`ep-t27_rect_golden.json`) was captured for the old 4-board layout, so its absolute
+    coordinates cannot be compared with the 5-board page any more. What must not move is therefore
+    compared **board-relative**: the Figure's labels and the Profiles board against their own board
+    origin, the `gel seg 1` clip polygon (the lane-interior rule is unchanged), and the `analysis`
+    guides of 02 against the Lanes origin. The Workbench writer is still byte for byte
+    (`wb_layers`). The parts the change does add are pinned explicitly: 03's transformed gel, the
+    rectangular strip of that image, the guides that moved to 03, and the ep-meta `transform`
+    block."""
     g = _golden()
     png = base64.b64decode(g["png1_b64"])
     model = _model_rect()
     doc, _doc = _fig_for(model, g["report"], png)
     keep = [i for i, ln in enumerate(model["lanes"], 1) if not ln["trimmed"]]
-    want, gel_w = _expected_segs(model, keep, figure.SPLICE_GAP_CM)
-    assert _near(gel_w, sum(_pts(ln, "right")[0][0] - _pts(ln, "left")[0][0]
-                            for ln in model["lanes"] if not ln["trimmed"])
+    want, gel_w = _expected_trans(model, keep, figure.SPLICE_GAP_CM)
+    assert _near(gel_w, sum(_lane_top_width(ln) for ln in model["lanes"] if not ln["trimmed"])
                  + (len(want) - 1) * figure.SPLICE_GAP_CM), gel_w
+    W_out = sum(_lane_top_width(ln) for ln in model["lanes"])
     segs = _segs(doc)
-    assert len(segs) == len(want), [n["name"] for n in segs]
+    assert len(segs) == len(want), [n.get("name") for n in segs]
     gx, gy = _clip_anchors(segs[0])[0]
     for node, seg in zip(segs, want):
         tl, tr, br, bl = _clip_anchors(node)
         assert _near((tl[0] - gx) / PT, seg["dst"]) and _near((tr[0] - gx) / PT,
-                                                              seg["dst"] + (seg["t1"] - seg["t0"])), \
+                                                              seg["dst"] + seg["width"]), \
             "%s 的宽度不符合泳道内部规则：%r" % (node["name"], (tl, tr))
-        assert _near((tr[0] - tl[0]) / PT, seg["top_w"]), (node["name"], tr, tl)
+        assert _near((br[0] - bl[0]) / PT, seg["width"]), "矩形的下边宽度变了：%r" % (node["name"],)
     fig = next(a for a in doc["artboards"] if a["name"] == "Figure")
-    assert _near((fig["rect"]["x1"] - fig["rect"]["x0"]) / PT >= gel_w, True)
+    assert (fig["rect"]["x1"] - fig["rect"]["x0"]) / PT >= gel_w, fig
     # a rectangle clip must stay a live rectangle (that is what makes the export pixel-identical)
     for node in [n for n in vc_file.lay_children(vc_file.layer_by_name(doc, "gel"))
                  if (n.get("name") or "").startswith("gel seg ")]:
         clip = next(c for c in node["kind"]["children"] if c["kind"].get("clipping"))
         assert clip["kind"]["live"].get("shape") == "rectangle", \
             "矩形情况下的剪切路径成了普通路径：%r" % (clip["kind"].get("live"),)
-    # the Workbench writer is captured too (and the whole Figure, re-captured for polyline lanes)
+    # --- 03 - Transformation is new: the whole gel rectified at the gel's own resolution
+    t_img = _transformed_node(doc)
+    assert t_img is not None and t_img["kind"].get("key"), "03 上没有 transformed gel"
+    raw = [n for n in vc_file.lay_children(vc_file.layer_by_name(doc, "gel"))
+           if n["kind"].get("type") == "image" and n.get("name") == "gel"][0]
+    ppc = raw["kind"]["width"] / float(model["gel"]["width_cm"])
+    assert abs(t_img["kind"]["width"] - W_out * ppc) <= 1.0, (t_img["kind"]["width"], W_out, ppc)
+    assert _clip_image(segs[0])["kind"].get("key") == t_img["kind"].get("key")
+    # --- the golden parts that must not move, compared relative to their own board
+    got = _reduced(doc)
+    gold_gel = g["fig_layers"]["gel"]
+    gold_seg = next(it for it in gold_gel if it["kind"] == "clip-group" and it["name"] == "gel seg 1")
+    gx0, gy0 = gold_seg["clip"][0][0]
+    dx, dy = gx - gx0, gy - gy0
+    _compare_reduced({"labels": got["labels"]},
+                     {"labels": _shifted(g["fig_layers"]["labels"], dx, dy)}, "Figure 标签")
+    # (the raw `gel` image goes with the Workbench copy, compared byte for byte through wb_layers;
+    # its old absolute y is outside every board of the golden page, so only the clips are compared)
+    _compare_reduced({"gel": [it for it in _shifted(got["gel"], 0.0, 0.0) if it["kind"] == "clip-group"]},
+                     {"gel": [it for it in _shifted(gold_gel, dx, dy) if it["kind"] == "clip-group"]},
+                     "Figure 胶段剪切路径")
+    # the raw gel is still drawn on 02 - Lanes (the Workbench copy), not on the Figure board
+    lanes_rect = next(a["rect"] for a in doc["artboards"] if a["name"] == "Lanes")
+    assert lanes_rect["y0"] <= raw["kind"]["xf"][5] <= lanes_rect["y1"], (lanes_rect, raw["kind"]["xf"])
+    # the Profiles board moves with the left column (its x0 is max board width + gap): compare it
+    # relative to its own origin; the layout rounds to 0.01 pt, hence the 0.02 pt tolerance below
+    prof_rect = next(a["rect"] for a in doc["artboards"] if a["name"] == "Profiles")
+    old_prof = next(a["rect"]["x0"] for a in g["fig_doc"]["artboards"] if a["name"] == "Profiles")
+    gold_prof = _shifted(g["fig_layers"]["profiles"], prof_rect["x0"] - old_prof, 0.0)
+    assert len(got["profiles"]) == len(gold_prof), (len(got["profiles"]), len(gold_prof))
+    for a, b in zip(got["profiles"], gold_prof):         # fixture paths carry no name: compare order
+        assert a["kind"] == b["kind"], (a, b)
+        if b["kind"] == "text":
+            assert a["text"] == b["text"] and _near(a["x"], b["x"], 0.02) and \
+                _near(a["y"], b["y"], 0.02), (a, b)
+        else:
+            assert len(a["anchors"]) == len(b["anchors"]) and all(
+                _near(p[0], q[0], 0.02) and _near(p[1], q[1], 0.02)
+                for p, q in zip(a["anchors"], b["anchors"])), (a["name"], a["anchors"][:2], b["anchors"][:2])
+    for it in got["profiles"]:
+        pts = [it["anchors"][0]] if it["kind"] == "path" else []
+        for p in pts:
+            assert prof_rect["x0"] <= p[0] <= prof_rect["x1"] and prof_rect["y0"] <= p[1] <= prof_rect["y1"], \
+                "Profiles 内容跑出画板了：%r / %r" % (p, prof_rect)
+    # `tag n` / `edge n.k` stayed on 02 - Lanes (raw gel-top centres), shifted down with the board
+    lanes_y = next(a["rect"]["y0"] for a in doc["artboards"] if a["name"] == "Lanes")
+    old_wb_y = next(a["rect"]["y0"] for a in g["fig_doc"]["artboards"] if a["name"] == "Workbench")
+    old_analysis = [it for it in g["fig_layers"]["analysis"] if not (it["name"] or "").startswith("t-tag")]
+    new_analysis = [it for it in got["analysis"] if not (it["name"] or "").startswith("t-tag")]
+    _compare_reduced({"analysis": new_analysis},
+                     {"analysis": _shifted(old_analysis, 0.0, lanes_y - old_wb_y)}, "02 引导线")
+    # the new guides on 03: one `t-tag n` per lane at the rectified column centres, and the bands
+    t_xf = t_img["kind"]["xf"]
+    cs, acc = [], 0.0
+    for ln in model["lanes"]:
+        w = _lane_top_width(ln)
+        cs.append(acc + w / 2.0)
+        acc += w
+    texts = {n["name"]: vc_file.text_info(n) for n in vc_file.lay_children(
+        vc_file.layer_by_name(doc, "analysis")) if n["kind"].get("type") == "text"}
+    for lane in range(1, len(model["lanes"]) + 1):
+        assert "t-tag %d" % lane in texts, sorted(texts)
+        assert _near(texts["t-tag %d" % lane]["x"], t_xf[4] + cs[lane - 1] * PT, 0.02), lane
+    bands = [b for ln in g["report"]["lanes"] if ln.get("marker") for b in ln["bands"]]
+    band_nodes = vc_file.lay_children(vc_file.layer_by_name(doc, "marker bands"))
+    assert len(band_nodes) == len(bands), (len(band_nodes), len(bands))
+    got_y = sorted(vc_file.line_ends(n)[0][1] for n in band_nodes)
+    want_y = sorted(t_xf[5] + float(b["y_cm"]) * PT for b in bands)
+    # (the marker lines sit on the snapped band row, within 0.02 cm of the reported y_cm)
+    assert all(_near(a, b, 0.02 * PT) for a, b in zip(got_y, want_y)), (got_y, want_y)
+    peaks = [n for n in vc_file.lay_children(vc_file.layer_by_name(doc, "sample bands"))
+             if n["kind"].get("type") == "path"]
+    assert peaks, "03 上没有 peak 采样线"
+    assert all(t_xf[4] <= vc_file.line_ends(n)[0][0] <= t_xf[4] + W_out * PT for n in peaks)
+    # --- ep-meta: the same model metadata plus §3's `transform` block
+    doc_meta = json.loads(got["ep-meta"][0]["text"])
+    gold_meta = json.loads(g["fig_layers"]["ep-meta"][0]["text"])
+    assert set(doc_meta) - set(gold_meta) == {"transform"}, (sorted(doc_meta), sorted(gold_meta))
+    assert {k: v for k, v in doc_meta.items() if k != "transform"} == gold_meta
+    t_meta = doc_meta["transform"]
+    assert _near(t_meta["ref_span_cm"][0], 0.0) and _near(t_meta["ref_span_cm"][1], 3.0), t_meta
+    widths = [_lane_top_width(ln) for ln in model["lanes"]]
+    assert len(t_meta["lane_widths_cm"]) == len(widths) and all(
+        _near(v, w) for v, w in zip(t_meta["lane_widths_cm"], widths)), t_meta
+    assert _near(t_meta["out_size_cm"][0], W_out) and _near(t_meta["out_size_cm"][1], 3.0), t_meta
+    assert t_meta["warped_lanes"] == [] and t_meta["blob_key"] == t_img["kind"]["key"], t_meta
+    # the Workbench writer is still captured byte for byte (05's `transformed` layer is new and
+    # empty in a standalone workbench document — the transformed png only exists in a Figure doc)
     wbdoc, _d = _wb_for(model, png)
-    _compare_reduced(_reduced(wbdoc), g["wb_layers"], "Workbench")
-    _compare_reduced(_reduced(doc), g["fig_layers"], "Figure")
-    # and re-planning the unchanged document does nothing
-    ops, _meta = figure.plan_sync(doc, model, g["report"])
-    assert ops == [], ops[:3]
+    wb_got = _reduced(wbdoc)
+    assert wb_got.pop("transformed", None) == [], wb_got.get("transformed")
+    _compare_reduced(wb_got, g["wb_layers"], "Workbench")
+    _assert_plan_idempotent(doc, model, g["report"], what="矩形文档")
 
 
 def check_sync_distinguishes_equal_bbox_trapezoids():
+    """Same bounding box, different per-row widths → different rectified columns, new rectangles.
+
+    `_model_quad()` splits the middle at 2.30 cm at the gel top, `_model_quad_swapped()` at 2.60:
+    both keep `W_out = 4.40` and `H_out = 3.0`, so the Figure's outer box is identical and only the
+    lanes' **top-row** widths change (1.05 / 1.05 vs 1.05 / 1.35, lane 1 / lane 2). Under
+    `five-canvas-quad-rectification.md` that difference lives in 03: the rectified PNG bytes differ
+    and the strips must be re-cut (`reshape`) / moved, not left alone."""
     g = _golden()
     png = base64.b64decode(g["png1_b64"])
     m_a, m_b = _model_quad(), _model_quad_swapped()
+    ta, tb = figure.trans_meta(m_a), figure.trans_meta(m_b)
+    assert _near(ta[3], tb[3]) and _near(ta[4], tb[4]), (ta, tb)      # same W_out / H_out
+    assert ta[2] != tb[2], "两种斜法的拉直列区间相同：%r" % (ta[2],)
+    assert [_lane_top_width(ln) for ln in m_a["lanes"]] != \
+        [_lane_top_width(ln) for ln in m_b["lanes"]], "两种斜法的顶边宽相同"
+    _blob_a, size_a, key_a = figure.rectify_gel(png, m_a)
+    _blob_b, size_b, key_b = figure.rectify_gel(png, m_b)
+    assert size_a == size_b, (size_a, size_b)                        # same outer box ...
+    assert key_a != key_b, "两种斜法的拉直图字节相同（列没变）"        # ... different columns
     doc_a, _d = _fig_for(m_a, g["report"], png)
     report_b = profiles.analyze(m_b, png, ["M", "1", "2", "3"])
     ops, _meta = figure.plan_sync(doc_a, m_b, report_b)
-    # expected seg 1 vertices for the swapped slant: top-right 2.45, bottom-right 2.30
-    want, _w = _expected_segs(m_b, [1, 2, 4], figure.SPLICE_GAP_CM)
+    want, _w = _expected_trans(m_b, [1, 2, 4], figure.SPLICE_GAP_CM)
+    assert _near(want[0]["width"], 2.40) and _near(want[1]["dst"], 2.55), want
     seg1 = [n for n in _segs(doc_a) if n.get("name") == "gel seg 1"][0]
     gx, gy = _clip_anchors(seg1)[0]
-    Hpt = m_b["gel"]["height_cm"] * PT
-    s = want[0]
-    exp = [(gx + s["dst"] * PT, gy),
-           (gx + (s["dst"] + (s["t1"] - s["t0"])) * PT, gy),
-           (gx + (s["dst"] + (s["b1"] - s["t0"])) * PT, gy + Hpt),
-           (gx + (s["dst"] + (s["b0"] - s["t0"])) * PT, gy + Hpt)]
-    reshapes = [o for o in ops if o["op"] == "reshape"]
-    assert reshapes, "两个梯形 bbox 相同、顶点不同，sync 却没reshape：%r" % (ops[:5],)
-    hit = [o for o in reshapes if len(o["points"]) == 4 and
-           all(_near(p[0], q[0]) and _near(p[1], q[1]) for p, q in zip(o["points"], exp))]
-    assert hit, "没有把胶段剪成新梯形：%r / 期望 %r" % ([o["points"] for o in reshapes[:2]], exp)
-    # applying it and planning again converges
+    _y_top, y_bot = _lane_y_span(m_b)
+    Hpt = y_bot * PT
+    reshapes = [o for o in ops if o["op"] == "reshape" and len(o["points"]) == 4]
+    assert len(reshapes) >= len(want), "sync 没重切胶段：%r" % (ops[:5],)
+    for seg in want:
+        exp = [[gx + seg["dst"] * PT, gy],
+               [gx + (seg["dst"] + seg["width"]) * PT, gy],
+               [gx + (seg["dst"] + seg["width"]) * PT, gy + Hpt],
+               [gx + seg["dst"] * PT, gy + Hpt]]
+        hit = [o for o in reshapes
+               if all(_near(p[0], q[0]) and _near(p[1], q[1]) for p, q in zip(o["points"], exp))]
+        assert hit, "没有把胶段重切成 %r：%r" % (exp, [o["points"] for o in reshapes[:3]])
+    # applying the plan converges, and the moved image now maps from the second run's new column
     top = {"document": copy.deepcopy(doc_a)}
     figure.apply_ops_json(top, ops)
     doc_a2 = top["document"]
-    ops2, _m2 = figure.plan_sync(doc_a2, m_b, report_b)
-    assert ops2 == [], ops2[:3]
-    # the first plan on the document that already matches is empty
+    segs2 = _segs(doc_a2)
+    assert len(segs2) == 2, [n.get("name") for n in segs2]
+    tl, tr, _br, _bl = _clip_anchors(segs2[1])
+    img = _clip_image(segs2[1])
+    assert _near((tl[0] - img["kind"]["xf"][4]) / PT, want[1]["src_x0"]), \
+        "移完图片后源 x = %.6f cm，应为 %.6f" % ((tl[0] - img["kind"]["xf"][4]) / PT,
+                                                want[1]["src_x0"])
+    assert _near((tr[0] - tl[0]) / PT, want[1]["width"]), (tr, tl)
+    assert figure.plan_sync(doc_a2, m_b, report_b)[0] == [], "apply 后还是不收敛"
+    # the first plan on a document that already matches only rewrites ep-meta (see helper)
     doc_b, _d = _fig_for(m_b, report_b, png)
-    assert figure.plan_sync(doc_b, m_b, report_b)[0] == []
+    _assert_plan_idempotent(doc_b, m_b, report_b, what="两种斜法里刚 render 的文档")
 
 
 # ---------------------------------------------------------------- 9. IO
@@ -1266,8 +1564,7 @@ def check_quad_survives_render_and_readback():
             assert _near(ln[k], want[k], 1e-3), (i, k, ln[k], want[k])
         assert ln["trimmed"] == want["trimmed"] and ln["warped"] == want["warped"], (i, ln, want)
     assert not workbench.validate(back), workbench.validate(back)
-    ops, _m = figure.plan_sync(doc, quad, g["report"])
-    assert ops == [], "刚 render 的梯形文档 re-plan 不幂等：%r" % (ops[:4],)
+    _assert_plan_idempotent(doc, quad, g["report"], what="刚 render 的梯形文档")
 
 
 # ---------------------------------------------------------------- 12. zero-slant regression
@@ -1278,8 +1575,12 @@ def check_zero_slant_quad_renders_like_a_rectangle():
     The old model could carry four `*_top_cm` / `*_bottom_cm` keys with both rows equal ("trapezoid
     degree 0"). The polyline model has one shape only, so the equivalent check is: flattening the
     trapezoid (setting each side's bottom anchor x to its top anchor x) leaves exactly the
-    rectangle's lanes, measurements and rendered bytes — no anchor-row bookkeeping leaks into the
-    rectangle path, and the clip stays a live rectangle."""
+    rectangle's lanes, measurements, rectified **pixels** and page geometry — no anchor-row
+    bookkeeping leaks into the rectangle path, and the clip stays a live rectangle.
+
+    The comparison is on decoded pixels, not on the PNG container: `warp.rgba_to_png` embeds
+    magick's `date:create` / `date:modify` text chunks, so two calls in the same second are equal
+    while two calls across a second boundary are not (the bytes of one call are still stable)."""
     g = _golden()
     png = base64.b64decode(g["png1_b64"])
     m_r = _model_rect()
@@ -1301,13 +1602,29 @@ def check_zero_slant_quad_renders_like_a_rectangle():
         assert a["profile"] == b["profile"], "零斜度的梯形采样结果与矩形不同（泳道 %d）" % a["lane"]
         assert a["noise"] == b["noise"] and a["bands"] == b["bands"], (a["lane"], a["noise"], b["noise"])
         assert a["warped"] is False, a
-    # rendering (which only looks at y/grey) must be byte-identical
-    b_z = vc_file.dumps(figure.build_document(m_z, rep_z, png, "t27"))
-    b_r = vc_file.dumps(figure.build_document(m_r, rep_r, png, "t27"))
-    assert b_z == b_r, "零斜度的梯形模型导出与矩形不是逐字节一致（%d vs %d 字节）" % (len(b_z), len(b_r))
+    # 03 - Transformation: zero slant must rectify to exactly the rectangle's pixels
+    t_z, size_z, _kz = figure.rectify_gel(png, m_z)
+    t_r, size_r, _kr = figure.rectify_gel(png, m_r)
+    assert size_z == size_r, (size_z, size_r)
+    wz, hz, rgb_z = profiles.gel_rgb(t_z)
+    wr, hr, rgb_r = profiles.gel_rgb(t_r)
+    assert (wz, hz) == (wr, hr) and rgb_z == rgb_r, \
+        "零斜度的拉直图像素与矩形不同（%dx%d vs %dx%d）" % (wz, hz, wr, hr)
+    # ... and the page geometry is identical (same layers, clips, labels, ep-meta minus the blob key)
+    doc_z = vc_file.loads(vc_file.dumps(figure.build_document(m_z, rep_z, png, "t27")))[0]["document"]
+    doc_r = vc_file.loads(vc_file.dumps(figure.build_document(m_r, rep_r, png, "t27")))[0]["document"]
+    rz, rr = _reduced(doc_z), _reduced(doc_r)
+    meta_z, meta_r = json.loads(rz.pop("ep-meta")[0]["text"]), json.loads(rr.pop("ep-meta")[0]["text"])
+    tr_z, tr_r = meta_z.pop("transform"), meta_r.pop("transform")
+    assert tr_z.pop("blob_key") and tr_r.pop("blob_key")
+    assert meta_z == meta_r and tr_z == tr_r, (meta_z, meta_r, tr_z, tr_r)
+    _compare_reduced(rz, rr, "零斜度 vs 矩形")
+    assert len(doc_z["artboards"]) == len(doc_r["artboards"]) and all(
+        a["name"] == b["name"] and _near(a["rect"]["x0"], b["rect"]["x0"]) and
+        _near(a["rect"]["y0"], b["rect"]["y0"]) for a, b in
+        zip(doc_z["artboards"], doc_r["artboards"])), (doc_z["artboards"], doc_r["artboards"])
     # and the rectangle keeps the live-rectangle clip path when rendered from anchor polylines
-    top, _blobs = vc_file.loads(b_z)
-    rendered = top["document"]
+    rendered = doc_z
     for node in [n for n in vc_file.lay_children(vc_file.layer_by_name(rendered, "gel"))
                  if (n.get("name") or "").startswith("gel seg ")]:
         clip = next(c for c in node["kind"]["children"] if c["kind"].get("clipping"))
@@ -1450,8 +1767,7 @@ def check_edge_specs_and_fresh_plan_sync():
             ga, gb = got[row]
             assert _near(ga[0], want[0][0]) and _near(ga[1], want[0][1]) and \
                 _near(gb[0], want[1][0]) and _near(gb[1], want[1][1]), (i, row, (ga, gb), want)
-    ops, _m = figure.plan_sync(doc, model, g["report"])
-    assert ops == [], "刚 render 的文档 re-plan 不幂等：%r" % (ops[:3],)
+    _assert_plan_idempotent(doc, model, g["report"], what="刚 render 的文档")
 
 
 CHECKS = (

@@ -28,7 +28,8 @@ from epcraft.vc import control as vc_control
 class _FakeClient:
     def __init__(self, artboards=None):
         self.artboards = artboards if artboards is not None else [
-            {"name": "Workbench"}, {"name": "Figure"}, {"name": "Profiles"}]
+            {"name": "Crop"}, {"name": "Lanes"}, {"name": "Transformation"},
+            {"name": "Figure"}, {"name": "Profiles"}]
         self.exported = []
         self.opened = []
         self.activated = []
@@ -78,27 +79,30 @@ def test_parser_hierarchy():
         (["launch"], "launch", None, "cmd_launch"),
         (["launch", "fig.vectorcraft", "--port", "7800"], "launch", None, "cmd_launch"),
         (["pipeline", "x.jpg"], "pipeline", None, "cmd_pipeline"),
-        (["pipeline", "fig.vectorcraft", "--entry", "crop-to-workbench"], "pipeline", None, "cmd_pipeline"),
+        (["pipeline", "fig.vectorcraft", "--entry", "transform-to-figure"], "pipeline", None,
+         "cmd_pipeline"),
         (["canvas", "init-canvas", "f.vectorcraft"], "canvas", "init-canvas", "cmd_init_canvas"),
         (["canvas", "img-to-crop", "x.jpg", "--doc", "f.vectorcraft"], "canvas", "img-to-crop",
          "cmd_img_to_crop"),
-        (["canvas", "crop-to-workbench", "f.vectorcraft"], "canvas", "crop-to-workbench",
-         "cmd_crop_to_workbench"),
-        (["canvas", "workbench-to-profile", "f.vectorcraft"], "canvas", "workbench-to-profile",
-         "cmd_workbench_to_profile"),
-        (["canvas", "workbench-to-figure", "f.vectorcraft"], "canvas", "workbench-to-figure",
-         "cmd_workbench_to_figure"),
+        (["canvas", "crop-to-lanes", "f.vectorcraft"], "canvas", "crop-to-lanes",
+         "cmd_crop_to_lanes"),
+        (["canvas", "lanes-to-transform", "f.vectorcraft"], "canvas", "lanes-to-transform",
+         "cmd_lanes_to_transform"),
+        (["canvas", "transform-to-profile", "f.vectorcraft"], "canvas", "transform-to-profile",
+         "cmd_transform_to_profile"),
+        (["canvas", "transform-to-figure", "f.vectorcraft"], "canvas", "transform-to-figure",
+         "cmd_transform_to_figure"),
         (["crop", "detect", "f.vectorcraft"], "crop", "detect", "cmd_crop_detect"),
         (["crop", "probe", "x.jpg"], "crop", "probe", "cmd_probe"),
-        (["workbench", "lane-position", "f.vectorcraft"], "workbench", "lane-position",
+        (["lanes", "lane-position", "f.vectorcraft"], "lanes", "lane-position",
          "cmd_lane_position"),
-        (["workbench", "lane-label", "f.vectorcraft"], "workbench", "lane-label", "cmd_lane_label"),
-        (["workbench", "marker-band-detect", "f.vectorcraft"], "workbench", "marker-band-detect",
+        (["lanes", "lane-label", "f.vectorcraft"], "lanes", "lane-label", "cmd_lane_label"),
+        (["transform", "marker-band-detect", "f.vectorcraft"], "transform", "marker-band-detect",
          "cmd_marker_band_detect"),
-        (["workbench", "sample-band-detect", "f.vectorcraft"], "workbench", "sample-band-detect",
+        (["transform", "sample-band-detect", "f.vectorcraft"], "transform", "sample-band-detect",
          "cmd_sample_band_detect"),
         (["export", "f.vectorcraft"], "export", None, "cmd_export"),
-        (["import", "f.vectorcraft", "--canvas", "workbench", "--input", "d.json"],
+        (["import", "f.vectorcraft", "--canvas", "lanes", "--input", "d.json"],
          "import", None, "cmd_import"),
         (["densitometry", "measure", "fig.mw.json"], "densitometry", "measure", "cmd_measure"),
         (["dens", "measure", "fig.mw.json", "--lanes", "2-4"], "dens", "measure", "cmd_measure"),
@@ -120,15 +124,17 @@ def test_parser_hierarchy():
     assert a.trim_lanes is None and a.reset_peaks is None
     a = ap.parse_args(["canvas", "init-canvas", "f.vectorcraft"])
     assert a.doc == "f.vectorcraft" and a.dpi == 300
-    a = ap.parse_args(["canvas", "crop-to-workbench", "f.vectorcraft"])
+    a = ap.parse_args(["canvas", "crop-to-lanes", "f.vectorcraft"])
     assert a.dpi is None and a.profiles is None and a.port == vc_control.DEFAULT_PORT
-    a = ap.parse_args(["workbench", "lane-position", "f.vectorcraft"])
+    a = ap.parse_args(["canvas", "lanes-to-transform", "f.vectorcraft"])
+    assert not hasattr(a, "dpi") and a.port == vc_control.DEFAULT_PORT
+    a = ap.parse_args(["lanes", "lane-position", "f.vectorcraft"])
     assert a.mode == "auto" and a.positions is None and a.move is None and a.line is None
-    a = ap.parse_args(["workbench", "lane-label", "f.vectorcraft"])
+    a = ap.parse_args(["lanes", "lane-label", "f.vectorcraft"])
     assert a.shift_labels == 0 and a.lanes is None
-    a = ap.parse_args(["workbench", "marker-band-detect", "f.vectorcraft"])
+    a = ap.parse_args(["transform", "marker-band-detect", "f.vectorcraft"])
     assert a.lane is None and a.markers is None and a.preset is None
-    a = ap.parse_args(["workbench", "sample-band-detect", "f.vectorcraft"])
+    a = ap.parse_args(["transform", "sample-band-detect", "f.vectorcraft"])
     assert a.reset_peaks is None
     a = ap.parse_args(["export", "f.vectorcraft"])
     assert a.canvas_name == "figure" and a.format == "png" and a.dpi is None
@@ -144,11 +150,12 @@ def test_parser_hierarchy():
 
     # 顶层正好是 spec §4 的命令（旧 workflow 组与扁平命令都不在）
     assert set(ap._subparsers._group_actions[0].choices) == {
-        "launch", "pipeline", "canvas", "crop", "workbench", "profile", "figure",
+        "launch", "pipeline", "canvas", "crop", "lanes", "transform", "profile", "figure",
         "export", "import", "densitometry", "dens", "selftest", "doctor"}
 
     # 组必须带 action：每个组单独出现时 argparse 打 usage 并以 2 退出
-    for group in ("canvas", "crop", "workbench", "profile", "figure", "densitometry", "dens"):
+    for group in ("canvas", "crop", "lanes", "transform", "profile", "figure", "densitometry",
+                  "dens"):
         err = io.StringIO()
         with contextlib.redirect_stderr(err):
             try:
@@ -168,9 +175,19 @@ def test_removed_commands():
         ["figure", "render", "x.jpg", "--out", "f.vectorcraft"],
         ["figure", "edit", "f.vectorcraft"], ["figure", "sync", "f.vectorcraft"],
         ["figure", "export", "f.vectorcraft"],
-        ["workbench", "sync", "f.vectorcraft"], ["workbench", "edit", "f.vectorcraft"],
-        ["workbench", "export", "f.vectorcraft"],
+        # 旧 workbench 组整组删除：阶段搬到了 canvas / lanes / transform
+        ["workbench"], ["workbench", "sync", "f.vectorcraft"],
+        ["workbench", "edit", "f.vectorcraft"], ["workbench", "export", "f.vectorcraft"],
         ["workbench", "import", "f.vectorcraft", "--input", "d.json"],
+        ["workbench", "lane-position", "f.vectorcraft"],
+        ["workbench", "lane-label", "f.vectorcraft"],
+        ["workbench", "marker-band-detect", "f.vectorcraft"],
+        ["workbench", "sample-band-detect", "f.vectorcraft"],
+        # 旧画板名（workbench）也一并消失
+        ["canvas", "crop-to-workbench", "f.vectorcraft"],
+        ["canvas", "workbench-to-figure", "f.vectorcraft"],
+        ["canvas", "workbench-to-profile", "f.vectorcraft"],
+        ["import", "f.vectorcraft", "--canvas", "workbench", "--input", "d.json"],
         ["crop", "sync", "f.vectorcraft"], ["profile", "sync", "f.vectorcraft"],
         ["probe", "x.jpg"], ["render", "x.jpg", "--out", "f"],
         ["sync", "f.vectorcraft"], ["edit", "f.vectorcraft"],
@@ -216,11 +233,11 @@ def test_export_import_dispatch():
         assert seen["export"]["out"] == "x.json" and seen["export"]["dpi"] == 150
         assert seen["export"]["port"] == 7802
 
-        rc, _o, err = _run(["import", "f.vectorcraft", "--canvas", "workbench",
+        rc, _o, err = _run(["import", "f.vectorcraft", "--canvas", "lanes",
                             "--input", "lane.json", "--port", "7803"])
         assert rc == 0, err
         assert seen["import_"]["doc"] == "f.vectorcraft"
-        assert seen["import_"]["canvas_name"] == "workbench"
+        assert seen["import_"]["canvas_name"] == "lanes"
         assert seen["import_"]["input"] == "lane.json" and seen["import_"]["port"] == 7803
     finally:
         stage_cli.cmd_export, stage_cli.cmd_import = orig_export, orig_import
@@ -559,7 +576,7 @@ def test_public_entry():
     r = subprocess.run([sys.executable, "-m", "epcraft", "--help"],
                        capture_output=True, text=True, env=env)
     assert r.returncode == 0, (r.returncode, r.stdout, r.stderr)
-    for name in ("launch", "pipeline", "canvas", "crop", "workbench", "profile", "figure",
+    for name in ("launch", "pipeline", "canvas", "crop", "lanes", "transform",
                  "export", "import", "doctor", "selftest"):
         assert name in r.stdout, (name, r.stdout, r.stderr)
 
@@ -573,7 +590,7 @@ def test_public_entry():
         assert any(ep.value == "epcraft.cli:main" for ep in selected), selected
 
     help_text = gel_photo.build_parser(canvas=True).format_help()
-    for name in ("launch", "pipeline", "canvas", "crop", "workbench", "profile", "figure",
+    for name in ("launch", "pipeline", "canvas", "crop", "lanes", "transform",
                  "export", "import", "doctor", "selftest"):
         assert name in help_text, (name, help_text)
 

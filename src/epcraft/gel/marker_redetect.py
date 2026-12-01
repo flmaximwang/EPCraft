@@ -28,14 +28,14 @@
   这个图层（线归用户 / Workbench）。同 MW 的线改 y（reshape）、多的删、少的建；MW 一样 y 也一样就不动
   （幂等：重检结果与现有线一致时 0 个改动 → 整次 sync 也就 0 个操作）。
 """
-from . import profiles
+from . import profiles, warp
 from ..vc import file as vc_file
 from ..figure import workbench
 
 
 TOL_CM = 0.005          # y 变动小于它就算「没动」（与 gel_photo._summary 同一口径）
 TOL_PT = 0.01           # 线的两端 x / y 差小于它就不发 reshape（与 doc_edit 同一口径）
-NOTE_WINDOW = "重检用当前积分窗 %.2f–%.2f cm（window 图层）"
+NOTE_WINDOW = "重检用当前参考跨度 %.2f–%.2f cm"
 _SAMPLE = getattr(profiles, "sample_lane", None)     # t27 的斜泳道采样（有就用，见模块 docstring）
 
 
@@ -66,11 +66,16 @@ def marker_mws(model):
     return mws
 
 
-def profile(model, png, lane):
+def profile(model, png, lane, transformed_png=None):
     """marker 泳道的灰度剖面 → (ys_cm, gray, (w, h, px_per_cm), 提示行)。
 
-    t27 的 profiles.sample_lane 在就用它（传整条 lane dict，斜泳道逐行积分）；不在就退回矩形口径。
+    传了 `transformed_png`（03 - Transformation 的 `transformed gel`）时沿直列采样；
+    未传时退回原胶面的斜泳道 / 矩形采样，保留单测兼容。
     """
+    if transformed_png is not None:
+        ys, gs, ppc_y, top, bottom, _ncols = profiles.transformed_lane_profile(transformed_png, model, lane)
+        wt, ht, _rgb = profiles.gel_rgb(transformed_png)
+        return ys, gs, (wt, ht, ppc_y), NOTE_WINDOW % (top, bottom)
     w, h, gray = profiles.gel_gray(png)
     ppc = w / float(model["gel"]["width_cm"])
     if abs(h / ppc - model["gel"]["height_cm"]) > max(0.02, 2.0 / ppc):
@@ -88,14 +93,14 @@ def profile(model, png, lane):
     return ys, gs, (w, h, ppc), NOTE_WINDOW % (top, bottom)
 
 
-def _lane_scores(model, png, lane, need):
+def _lane_scores(model, png, lane, need, transformed_png=None):
     """一条候选道上重叫一次峰 → {lane, rows, info, ratio, picked, note}。
 
     排序口径（候选道多于一条时用，见 _rank）：断崖比值降序 → 落线条数降序 → 道号升序。
     「落线条数」= pick_marker 返回的行数（它不过闸门也照样给前 need 名），所以一条道叫不出带时
     不会因为 ratio = None 被排到最前。
     """
-    ys, gs, (w, h, ppc), note = profile(model, png, lane)
+    ys, gs, (w, h, ppc), note = profile(model, png, lane, transformed_png=transformed_png)
     rows, info = profiles.pick_marker(ys, gs, ppc, need)
     return {"lane": int(lane), "rows": [r["y_cm"] for r in rows], "info": info,
             "ratio": info.get("ratio"), "picked": len(rows), "note": note}
@@ -127,26 +132,29 @@ def candidates(model, lane):
     return out
 
 
-def plan(model, png, lane=None, document=None):
+def plan(model, png, lane=None, document=None, transformed_png=None):
     """重检计划（不碰文档；给了 document 才顺手算出 band 线操作）：{lane, source, bands, old, ops, ...}。
 
-    model    = Workbench 模型（文档读回的那份；window / lanes / marker_lane / marker_labels 都要现行值）；
-    png      = 当前 Crop 框裁出来的胶面图（重新裁过的话就是新的那张）；
-    lane     = --lane N；None = 候选道见 candidates()；
-    document = vc_file 的 top（算 band 线的 reshape / create / delete 用它的原点）；None = 不算 ops。
+    model           = Lanes / Workbench 模型；
+    png             = 02 - Lanes 胶面图；
+    transformed_png = 03 - Transformation `transformed gel`（有则从拉直图检出并落到 03 - Transformation）；
+    lane            = --lane N；None = 候选道见 candidates()；
+    document        = vc_file 的 top；None = 不算 ops。
     """
     want, source = lane_of(model, lane)
     mws = marker_mws(model)
     if not mws:
         raise RuntimeError("ep-meta 里没有 marker 标签的 MW 槽（marker_labels 空、也没有 band 线）—— 重新 render")
     need = len(mws)
-    scores = _lane_scores_many(model, png, lane, need)
+    scores = _lane_scores_many(model, png, lane, need, transformed_png=transformed_png)
     best, (bands, notes, conf), rejected = _select(scores, mws)
     old = [{"mw": float(b["mw"]), "y_cm": float(b["y_cm"])} for b in model["bands"]]
     ops = None
     if document is not None:
+        x_int = (warp.lane_x_intervals(model["lanes"])[best["lane"] - 1]
+                 if vc_file.transformed_gel_node(document) is not None else None)
         ops = band_ops(document, old, bands, model["lanes"][best["lane"] - 1],
-                       height_cm=model["gel"]["height_cm"])
+                       height_cm=model["gel"]["height_cm"], x_interval=x_int)
     return {"lane": best["lane"], "source": source, "bands": bands, "old": old, "ops": ops,
             "gate": conf.get("gate"), "confidence": conf, "notes": notes,
             "scores": scores, "rejected": rejected,
@@ -156,9 +164,9 @@ def plan(model, png, lane=None, document=None):
             "window_note": best["note"]}
 
 
-def _lane_scores_many(model, png, lane, need):
+def _lane_scores_many(model, png, lane, need, transformed_png=None):
     """候选道逐条重叫峰（候选顺序 = candidates()）。"""
-    return [_lane_scores(model, png, n, need) for n in candidates(model, lane)]
+    return [_lane_scores(model, png, n, need, transformed_png=transformed_png) for n in candidates(model, lane)]
 
 
 def _select(scores, mws):
@@ -210,15 +218,18 @@ def _moved(old_y, new_y, tol=TOL_CM):
     return abs(float(new_y) - float(old_y)) > tol
 
 
-def band_ops(document, old, new, lane, tol=TOL_CM, height_cm=None):
+def band_ops(document, old, new, lane, tol=TOL_CM, height_cm=None, x_interval=None):
     """marker bands 图层：把 old 那批线摆成 new（同 MW 改 y、多的删、少的建）。→ ops
 
     old / new = [{mw, y_cm}]。线的名字就是 MW（`band <MW>`），所以同 MW 的线只改几何（reshape），
-    不重建对象 —— 撤销组的步数、对象的 id 都留得住。x 两端与 y 都由 workbench.band_spec 给，
-    与 render 画出的线逐点一致（否则读回时 y 会差一点点，下次 sync 又要动）。
-    「要不要 reshape」与 changes() 的 "moved" 同一口径（_moved，cm），泳道横向变了另算（TOL_PT）。
+    不重建对象 —— 撤销组的步数、对象的 id 都留得住。当文档有 `transformed gel`（且传入或能取到
+    `x_interval`）时，坐标以 03 - Transformation 的 `transformed gel` 为原点。
     """
-    gx, gy = vc_file.doc_origin(document)
+    t_img = vc_file.transformed_gel_node(document)
+    if t_img is not None:
+        gx, gy = vc_file.transformed_origin(document)
+    else:
+        gx, gy = vc_file.doc_origin(document)
     lay = vc_file.layer_by_name(document, "marker bands")
     have = {}
     for n in (vc_file.lay_children(lay) if lay else []):
@@ -227,7 +238,8 @@ def band_ops(document, old, new, lane, tol=TOL_CM, height_cm=None):
             have[mw] = n
     ops, want = [], {float(b["mw"]): float(b["y_cm"]) for b in new}
     for mw in sorted(want):
-        sp = workbench.band_spec({"mw": mw, "y_cm": want[mw]}, lane, gx, gy, height_cm=height_cm)
+        sp = workbench.band_spec({"mw": mw, "y_cm": want[mw]}, lane, gx, gy,
+                                 height_cm=height_cm, x_interval=x_interval)
         cur = have.pop(mw, None)
         if cur is None:
             ops.append({"op": "create", "layer": "marker bands", "spec": sp})

@@ -2,7 +2,7 @@
 
 Covers the path preflight (document / photo / JSON aliases, hardlinks, directories, missing
 parents, sibling outputs), the four DPI rules, the live-Crop snapshot, validated Crop import
-through `document.commit_document`, and the Workbench import that reuses `workbench_io` +
+through `document.commit_document`, and the Lanes (JSON) import that reuses `workbench_io` +
 `vc.sync` as one undo step without running any downstream stage.
 
 No VectorCraft process: the control-port client and document helpers are patched.
@@ -27,7 +27,8 @@ PNG_HEAD = b"\x89PNG test"
 class _Client:
     """最小活文档客户端：记下导出 / 保存 / 命令序列。"""
 
-    def __init__(self, boards=("Figure", "Crop", "Workbench", "Profiles"), document=None):
+    def __init__(self, boards=("Crop", "Lanes", "Transformation", "Figure", "Profiles"),
+                 document=None):
         self.boards = [{"name": n} for n in boards]
         self.document = document if document is not None else {"doc": True}
         self.exports = []
@@ -59,7 +60,7 @@ class _Client:
         return {}, {}
 
 
-def _env(td, meta=None, boards=("Figure", "Crop", "Workbench", "Profiles")):
+def _env(td, meta=None, boards=("Crop", "Lanes", "Transformation", "Figure", "Profiles")):
     doc = os.path.join(td, "fig.vectorcraft")
     with open(doc, "wb") as stream:
         stream.write(b"original document")
@@ -115,12 +116,14 @@ def test_export_all_dpi_rules():
                 _patched(mw, "write_v2",
                          lambda report, path: open(path, "w", encoding="utf-8").write("{}")):
             assert wexport.cmd_export(_export(doc, canvas_name="all")) == 0
-        # 四张图：figure 缺省 300，其它画板缺省 ep-meta.dpi=200；画板按名字找（可重排）
+        # 五张图（figure / crop / lanes / transform / profile）：figure 缺省 300，其它画板缺省
+        # ep-meta.dpi=200；画板按名字找（可重排）
         assert client.exports == [
-            ("fig.png", 0, 300, "white"),
-            ("fig.crop.png", 1, 200, "white"),
-            ("fig.workbench.png", 2, 200, "white"),
-            ("fig.profile.png", 3, 200, "white"),
+            ("fig.png", 3, 300, "white"),
+            ("fig.crop.png", 0, 200, "white"),
+            ("fig.lanes.png", 1, 200, "white"),
+            ("fig.transform.png", 2, 200, "white"),
+            ("fig.profile.png", 4, 200, "white"),
         ], client.exports
         assert os.path.isfile(os.path.join(td, "fig.mw.json"))
         with open(os.path.join(td, "fig.mw.json"), encoding="utf-8") as stream:
@@ -135,20 +138,21 @@ def test_export_all_explicit_dpi_wins():
         doc, _photo, meta, builder, client = _env(td)
         _run_patched(_patch_export(meta, builder, client),
                      lambda: wexport.cmd_export(_export(doc, canvas_name="all", dpi=150)))
-        assert [item[2] for item in client.exports] == [150, 150, 150, 150], client.exports
+        assert [item[2] for item in client.exports] == [150] * 5, client.exports
         # 单张非 figure 画板也一样：显式值覆盖 ep-meta.dpi
         with _patched(wdoc, "load_builder", lambda path: builder), \
                 _patched(wdoc, "load_meta", lambda obj: meta), \
                 _patched(wdoc, "live_document",
                          lambda port, path, open_if_missing=True: (client, client.document, {})):
             assert wexport.cmd_export(_export(doc, canvas_name="crop", dpi=90)) == 0
-        assert client.exports[-1] == ("fig.crop.png", 1, 90, "white"), client.exports[-1]
+        assert client.exports[-1] == ("fig.crop.png", 0, 90, "white"), client.exports[-1]
 
 
 def test_export_reordered_artboards_use_names():
-    client = _Client(boards=("Profiles", "Figure", "Workbench", "Crop"))
+    client = _Client(boards=("Profiles", "Figure", "Lanes", "Crop", "Transformation"))
     assert wexport._board_index(client, "Figure") == 1
     assert wexport._board_index(client, "Crop") == 3
+    assert wexport._board_index(client, "Transformation") == 4
     try:
         wexport._board_index(client, "Missing")
     except RuntimeError as error:
@@ -331,7 +335,7 @@ def test_import_crop_rejects_before_commit():
         assert calls["commit"] == 0, "校验失败却 commit 了"
 
 
-def test_import_workbench_single_undo_no_downstream():
+def test_import_lanes_single_undo_no_downstream():
     with tempfile.TemporaryDirectory() as td:
         doc, _photo, meta, builder, client = _env(td)
         data = {"schema": "ep-craft-workbench-lanes", "version": 1}
@@ -361,8 +365,8 @@ def test_import_workbench_single_undo_no_downstream():
                 _patched(sync_exec, "describe", lambda done: "1 个操作"), \
                 _patched(wdoc, "commit_document",
                          lambda *a, **k: (_ for _ in ()).throw(AssertionError("workbench 导入不该重写文档"))):
-            assert wexport.cmd_import(_export(doc, canvas_name="workbench", input=input_path)) == 0
-        assert seen["apply"] == [(ops, "epcraft import workbench")], seen
+            assert wexport.cmd_import(_export(doc, canvas_name="lanes", input=input_path)) == 0
+        assert seen["apply"] == [(ops, "epcraft import lanes")], seen
         assert seen["save"] == [doc], seen
         assert client.exports == [], "import 不该导出"
 
@@ -386,7 +390,7 @@ def run():
              test_export_hardlink_alias_refused, test_crop_json_snapshot_uses_live_frame,
              test_crop_json_refuses_bad_live_frame, test_import_crop_validates_then_commits,
              test_import_crop_rejects_before_commit,
-             test_import_workbench_single_undo_no_downstream, test_export_cli_error_boundary]
+             test_import_lanes_single_undo_no_downstream, test_export_cli_error_boundary]
     for test in tests:
         test()
     print("test_workflow %d/%d passed" % (len(tests), len(tests)))

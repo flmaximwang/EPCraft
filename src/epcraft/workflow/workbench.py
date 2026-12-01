@@ -22,6 +22,7 @@ import os
 from ..gel import crop as crop_geom
 from ..gel import profiles
 from ..gel import session as gel_session
+from ..gel import warp
 from ..gel import wells as well_grid
 from ..gel import marker_redetect
 from ..figure import figure
@@ -32,10 +33,11 @@ from ..vc import file as vc_file
 from ..vc import sync as sync_exec
 from . import config as wconfig
 from . import document as wdoc
+from . import layout as wlayout
 
 
 PT = vc_file.PT_PER_CM
-_WB_LAYERS = ("gel", "lanes", "trimmed", "analysis", "sample bands", "marker bands")
+_WB_LAYERS = ("gel", "lanes", "trimmed", "analysis", "transformed", "sample bands", "marker bands")
 
 
 # ---------------------------------------------------------------- 线工具的共用小件
@@ -251,10 +253,12 @@ def _clear_workbench(builder, document):
 
 
 def _write_shell(builder, model, gel_key, w_px, h_px):
-    """把「几何 + 胶面图」写进 builder：Workbench 画板、gel 图、n+1 条**纯锚点折线**分隔线、ep-meta。"""
+    """把「几何 + 胶面图」写进 builder：02 - Lanes 画板（并 reflow 五画板）、gel 图、分隔线、ep-meta。"""
     document = builder["top"]["document"]
-    fr = wb.frame(model, 0.0, 0.0)
-    wdoc.set_board_rect(builder, "Workbench", fr["artboard"])
+    fr0 = wb.frame(model, 0.0, 0.0)
+    wdoc.set_board_rect(builder, "Lanes", fr0["artboard"])
+    rects = wlayout.reflow(builder)
+    fr = wb.frame(model, *rects["Lanes"][:2])
     gx, gy = fr["gel_x"], fr["gel_y"]
     W, H = model["gel"]["width_cm"], model["gel"]["height_cm"]
     s = W * PT / float(w_px)
@@ -299,14 +303,13 @@ def _seed_matches(seed, baked):
         return False
 
 
-def cmd_crop_to_workbench(args):
-    """`epcraft canvas crop-to-workbench DOC`：按 Crop 框裁胶 → 重播种 Workbench 的几何层。
+def cmd_crop_to_lanes(args):
+    """`epcraft canvas crop-to-lanes DOC`：按 Crop 框裁胶 → 重播种 02 - Lanes 的几何层。
 
-    Crop 框与上次落盘的框一致时**整个阶段是 no-op**：用户随后在 Workbench 上手工挪的泳道、
-    band 线、刻度都原样保留（spec §10.1 的「第二次跑每个阶段 0 个改动」；§10.2 的续跑语义）。
-    只有显式旗标带来的配置变化会写回 ep-meta，不碰任何内容层。
+    Crop 框与上次落盘的框一致时**整个阶段是 no-op**：用户随后在 02 - Lanes 上手工挪的泳道、
+    trim 等原样保留。只有显式旗标带来的配置变化会写回 ep-meta，不碰任何内容层。
     """
-    path = wdoc.require_path(args.doc, "crop-to-workbench")
+    path = wdoc.require_path(args.doc, "crop-to-lanes")
     port = int(getattr(args, "port", vc_control.DEFAULT_PORT))
     client = wdoc.prepare_write(port, path)
     builder = wdoc.load_builder(path)
@@ -378,12 +381,12 @@ def cmd_crop_to_workbench(args):
             meta.update(changed)
             wdoc.set_meta(builder, meta)
             wdoc.commit_document(client, builder, path)
-            print("[i] Crop 框没变，Workbench 保持原样；只更新配置：%s" % "、".join(sorted(changed)))
+            print("[i] Crop 框没变，02 - Lanes 保持原样；只更新配置：%s" % "、".join(sorted(changed)))
         else:
-            print("[i] Workbench 已按当前 Crop 框建好（0 个改动；手工调整原样保留）")
+            print("[i] 02 - Lanes 已按当前 Crop 框建好（0 个改动；手工调整原样保留）")
         return 0
 
-    # 3) Crop 框变了（或第一次跑）：按新框重裁并重建 Workbench 的几何层
+    # 3) Crop 框变了（或第一次跑）：按新框重裁并重建 02 - Lanes 的几何层
     ang, box = crop_geom.stage1_from_frame(frame, size0, lambda a: load_dims_after(photo, a)[1], face_aspect)
     png = crop_geom.crop_face(photo, ang, box, width_cm, height_cm, dpi)
     if vc_file.png_size(png) != want_px:
@@ -395,15 +398,14 @@ def cmd_crop_to_workbench(args):
     lanes, sd = _seed_geometry(png, face, lane_count, pitch, height_cm)
     for i, ln in enumerate(lanes):
         ln["trimmed"] = (i + 1) in set(trim)
-    # 重裁 / 换几何后旧的检测缓存全部失效：sample-band-detect 若还拿着旧 peak_auto，会以为
-    # 用户把新图上的所有带都删了而把它们全 suppress（真实 pipeline 复跑 6→0 的根因）。
-    for key in ("peak_auto", "peak_overrides", "bands", "marker_confidence"):
+    # 重裁 / 换几何后旧的检测与拉直缓存全部失效
+    for key in ("peak_auto", "peak_overrides", "bands", "marker_confidence", "transform"):
         meta.pop(key, None)
     meta.update(patch)
     model = _workbench_model(face, lanes, cand[0], mk_labels, meta, trim, lane_names, height_cm)
     model["meta"].update(patch)
 
-    # 4) 写盘：清空 Workbench 内容层 → 胶面图 + 泳道折线 + ep-meta
+    # 4) 写盘：清空 02 - Lanes / 03 - Transformation 内容层 → 胶面图 + 泳道折线 + ep-meta
     key, w_px, h_px = vc_file.add_image(builder, png)
     _clear_workbench(builder, document)
     _write_shell(builder, model, key, w_px, h_px)
@@ -414,9 +416,9 @@ def cmd_crop_to_workbench(args):
         lane_count, sd["pitch_cm"], sd["first_cm"], sd["depth"], ("；" + sd["note"]) if sd["note"] else ""))
     print("[i] marker 配置：%s；泳道 %s 候选；要 %d 条梯子"
           % (mk_note, cand, wb.rows_needed(mk_labels)))
-    print("Workbench 已按 Crop 框重建：%d 条泳道，%d dpi；泳道号 / trim / band 线 / 刻度留给"
-          " `workbench lane-label` / `marker-band-detect` / `sample-band-detect`" % (len(lanes), dpi))
-    print("下一步：`epcraft workbench lane-label %s`" % path)
+    print("02 - Lanes 已按 Crop 框重建：%d 条泳道，%d dpi；泳道号 / trim / 拉直 / 检带留给后续阶段"
+          % (len(lanes), dpi))
+    print("下一步：`epcraft lanes lane-label %s`" % path)
     return 0
 
 # ================================================================ lane-position
@@ -541,12 +543,12 @@ def _auto_edges(name, model, png, args, meta):
 
 
 def cmd_lane_position(args):
-    """`epcraft workbench lane-position DOC [--mode auto|manual]`：只重建 lanes 图层。
+    """`epcraft lanes lane-position DOC [--mode auto|manual]`：只重建 lanes 图层。
 
     分隔线是**纯锚点折线**：`--move` 平移整条折线的全部锚点（保住用户已经拖弯的形状）；
     `--positions` / `--line` / `--mode auto` 是明确要求「摆成直的」，会把对应分隔线重建为 2 锚点直线。
     """
-    path = wdoc.require_path(args.doc, "workbench lane-position")
+    path = wdoc.require_path(args.doc, "lanes lane-position")
     port = int(getattr(args, "port", vc_control.DEFAULT_PORT))
     ctx = live(path, port)
     model = ctx["model"]
@@ -582,9 +584,8 @@ def cmd_lane_position(args):
         edges = _auto_edges(path, model, ctx["png"], args, meta)
         seps = [[(xt, y0), (xb, y1)] for xt, xb in edges]
     _validate_seps(seps, model)
-    lanes = _lanes_from_seps(seps)
-
     gx, gy = vc_file.doc_origin(ctx["document"])
+    lanes = _lanes_from_seps(seps)
     ops = _separator_ops(ctx["document"], seps, gx, gy)
     for lane, old in zip(lanes, model["lanes"]):
         lane["trimmed"] = bool(old.get("trimmed"))
@@ -651,15 +652,22 @@ def _same_specs_like(current, want, layer):
     return True
 
 
-def _replace_layer_ops(ctx, layer, want):
-    """整层重建 → [delete…, create…]（内容一样就 []）。"""
+def _replace_prefix_ops(ctx, layer, want, prefixes=None):
+    """按前缀整组重建图层里的对象 → [delete…, create…]（内容一样就 []）。"""
     document = ctx["document"]
     cur = _lane_children(document, layer)
+    if prefixes is not None:
+        cur = [n for n in cur if any((n.get("name") or "").startswith(p) for p in prefixes)]
     if _same_specs_like(cur, want, layer):
         return []
     ops = [{"op": "delete", "id": n["id"]} for n in cur]
     ops += [{"op": "create", "layer": layer, "spec": sp} for sp in want]
     return ops
+
+
+def _replace_layer_ops(ctx, layer, want):
+    """整层重建 → [delete…, create…]（内容一样就 []）。"""
+    return _replace_prefix_ops(ctx, layer, want, prefixes=None)
 
 
 def _lane_children(document, layer):
@@ -668,8 +676,8 @@ def _lane_children(document, layer):
 
 
 def cmd_lane_label(args):
-    """`epcraft workbench lane-label DOC`：泳道号 / 名字 / trimmed；**不动** lanes 分隔线。"""
-    path = wdoc.require_path(args.doc, "workbench lane-label")
+    """`epcraft lanes lane-label DOC`：泳道号 / 名字 / trimmed；**不动** lanes 分隔线。"""
+    path = wdoc.require_path(args.doc, "lanes lane-label")
     port = int(getattr(args, "port", vc_control.DEFAULT_PORT))
     ctx = live(path, port)
     model, meta = ctx["model"], ctx["model"]["meta"]
@@ -706,8 +714,12 @@ def cmd_lane_label(args):
     angles = wconfig.lane_angles(args, meta, n, names_from_config=names_from_cfg)
     label_angles = wconfig.label_angles(args, meta)
 
+    want_analysis = _tag_specs(model, gx, gy)
+    if vc_file.transformed_gel_node(ctx["document"]) is not None:
+        want_analysis += figure.trans_specs(warp.lane_x_intervals(model["lanes"]),
+                                            *vc_file.transformed_origin(ctx["document"]))
     ops = []
-    ops += _replace_layer_ops(ctx, "analysis", _tag_specs(model, gx, gy))
+    ops += _replace_prefix_ops(ctx, "analysis", want_analysis, ("tag ", "edge ", "t-tag "))
     ops += _replace_layer_ops(ctx, "trimmed", _trim_specs(model, trim, gx, gy))
     patch = {"lane_names": [_named(v) for v in names], "trim_lanes": trim}
     if names_from_cfg or any(a is not None for a in angles):
@@ -731,6 +743,93 @@ def _named(value):
     return None if value is None else str(value).strip()
 
 
+# ================================================================ lanes-to-transform
+
+def cmd_lanes_to_transform(args):
+    """`epcraft canvas lanes-to-transform DOC`：按 02 - Lanes 分隔线分段单应拉直，写入 03 - Transformation。"""
+    path = wdoc.require_path(args.doc, "lanes-to-transform")
+    port = int(getattr(args, "port", vc_control.DEFAULT_PORT))
+    ctx = live(path, port)
+    document, model, meta = ctx["document"], ctx["model"], ctx["model"]["meta"]
+    _warning_lines(ctx["notes"])
+    seps = warp.separators_of(model["lanes"])
+    y_top, y_bot = warp.global_span(seps)
+    x_ints = warp.lane_x_intervals(model["lanes"])
+    w_out = round(sum(xb - xa for xa, xb in x_ints), 4)
+    h_out = round(y_bot, 4)
+    warped = [i for i, ln in enumerate(model["lanes"], 1) if warp.is_warped(ln)]
+
+    t_png, (out_w, out_h), t_key = figure.rectify_gel(ctx["png"], model)
+    sizes = {}
+    for ab in document.get("artboards") or []:
+        nm = ab.get("name")
+        if nm:
+            sizes[nm] = wlayout.board_rect(document, nm)[2:]
+    tr_fr0 = figure.trans_frame(w_out, h_out)
+    sizes["Transformation"] = tr_fr0["artboard"][2:]
+    rects = wlayout.layout_rects(sizes)
+    tr_rect = rects["Transformation"]
+    tr_fr = figure.trans_frame(w_out, h_out, tr_rect[0], tr_rect[1])
+    tx, ty = tr_fr["gel_x"], tr_fr["gel_y"]
+
+    ops = []
+    if vc_file.layer_by_name(document, "transformed") is None:
+        ops.append(dict(wb.layer_props("transformed"), op="layer"))
+    for idx, ab in enumerate(document.get("artboards") or []):
+        nm = ab.get("name")
+        if nm not in rects:
+            continue
+        cur = wlayout.board_rect(document, nm)
+        want_r = [round(v, 4) for v in rects[nm]]
+        if any(abs(float(a) - b) > 0.01 for a, b in zip(cur, want_r)):
+            ops.append({"op": "artboard", "index": idx, "rect": want_r})
+
+    t_img = vc_file.transformed_gel_node(document)
+    prev_meta = meta.get("transform") or {}
+    s_t = w_out * PT / float(out_w)
+    same_img = (
+        t_img is not None
+        and prev_meta.get("blob_key") == t_key
+        and int(t_img["kind"].get("width") or 0) == out_w
+        and int(t_img["kind"].get("height") or 0) == out_h
+        and abs(t_img["kind"]["xf"][4] - tx) <= 0.01
+        and abs(t_img["kind"]["xf"][5] - ty) <= 0.01
+        and abs(t_img["kind"]["xf"][0] - s_t) <= 1e-4
+        and abs(t_img["kind"]["xf"][3] - s_t) <= 1e-4
+    )
+    if not same_img:
+        for node in _layer_nodes(document, "transformed"):
+            ops.append({"op": "delete", "id": node["id"]})
+        ops.append({
+            "op": "create", "layer": "transformed",
+            "spec": {
+                "kind": "clip_image", "layer": "transformed", "name": wb.TRANSFORMED_NAME,
+                "rect": (tx, ty, w_out * PT, out_h * s_t),
+                "png": t_png, "px": (out_w, out_h), "key": t_key,
+            },
+        })
+
+    gx, gy = vc_file.doc_origin(document)
+    want_analysis = _tag_specs(model, gx, gy) + figure.trans_specs(x_ints, tx, ty)
+    ops += _replace_prefix_ops(ctx, "analysis", want_analysis, ("tag ", "edge ", "t-tag "))
+    want_tmeta = {
+        "ref_span_cm": [round(y_top, 4), round(y_bot, 4)],
+        "lane_widths_cm": [round(xb - xa, 4) for xa, xb in x_ints],
+        "out_size_cm": [w_out, h_out],
+        "warped_lanes": warped,
+        "blob_key": t_key,
+    }
+    ops += meta_patch(ctx, {"transform": want_tmeta})
+    if ops:
+        commit(ctx, ops, path, "epcraft lanes-to-transform")
+        print("[i] 03 - Transformation：%d×%d px（%.2f×%.2f cm，参考跨度 %.2f–%.2f cm，%d 道变形）"
+              % (out_w, out_h, w_out, h_out, y_top, y_bot, len(warped)))
+    else:
+        print("[i] 03 - Transformation 已经是最新的（0 个改动）")
+    print("下一步：`epcraft transform marker-band-detect %s`" % path)
+    return 0
+
+
 # ================================================================ marker-band-detect
 
 def _marker_model(model, labels):
@@ -744,17 +843,15 @@ def _marker_model(model, labels):
 
 
 def cmd_marker_band_detect(args):
-    """`epcraft workbench marker-band-detect DOC`：只重建 marker bands 图层。
-
-    检测 / 候选道 / 闸门 / 新旧 band 线的语义全部复用 `gel.marker_redetect.plan`：它按
-    ep-meta.marker_lane（或 --lane）重叫峰、按「出生即 MW」挂槽，并给出只改 marker bands 的
-    reshape / create / delete 操作 —— 同 MW 同 y 的线一个对象都不动（幂等）。
-    """
-    path = wdoc.require_path(args.doc, "workbench marker-band-detect")
+    """`epcraft transform marker-band-detect DOC`：在 03 - Transformation 上重检 marker 梯子。"""
+    path = wdoc.require_path(args.doc, "transform marker-band-detect")
     port = int(getattr(args, "port", vc_control.DEFAULT_PORT))
     ctx = live(path, port)
     model, meta = ctx["model"], ctx["model"]["meta"]
     _warning_lines(ctx["notes"])
+    if vc_file.transformed_gel_node(ctx["document"]) is None:
+        raise RuntimeError("03 - Transformation 缺 transformed gel —— 先跑 `epcraft canvas lanes-to-transform %s`" % path)
+    _tgel, t_png = wdoc.transformed_gel_png(ctx["document"], ctx["blobs"])
     n = len(model["lanes"])
     cfg = wconfig.marker_config(args, meta)
     from ..config import load_markers
@@ -767,7 +864,7 @@ def cmd_marker_band_detect(args):
     if explicit:
         model = _marker_model(model, labels)
     rk = marker_redetect.plan(model, ctx["png"], lane=getattr(args, "lane", None),
-                              document=ctx["document"])
+                              document=ctx["document"], transformed_png=t_png)
     for line in marker_redetect.format_plan(rk):
         print(line)
     for note in list(mnotes) + list(rk.get("notes") or []):
@@ -786,37 +883,43 @@ def cmd_marker_band_detect(args):
 # ================================================================ sample-band-detect
 
 def cmd_sample_band_detect(args):
-    """`epcraft workbench sample-band-detect DOC`：只重建 sample bands 刻度与 peak_* 元数据。"""
-    path = wdoc.require_path(args.doc, "workbench sample-band-detect")
+    """`epcraft transform sample-band-detect DOC`：在 03 - Transformation 上重叫样品带。"""
+    path = wdoc.require_path(args.doc, "transform sample-band-detect")
     port = int(getattr(args, "port", vc_control.DEFAULT_PORT))
     ctx = live(path, port)
     model, meta = ctx["model"], ctx["model"]["meta"]
     _warning_lines(ctx["notes"])
+    if vc_file.transformed_gel_node(ctx["document"]) is None:
+        raise RuntimeError("03 - Transformation 缺 transformed gel —— 先跑 `epcraft canvas lanes-to-transform %s`" % path)
+    _tgel, t_png = wdoc.transformed_gel_png(ctx["document"], ctx["blobs"])
     n = len(model["lanes"])
     reset_lanes, reset_all, warns = gel_session.peak_reset_lanes(model, getattr(args, "reset_peaks", None))
     for w in warns:
         print("[!] %s" % w)
-    overrides, more = gel_session.peak_override_state(model, wb.sample_ticks(ctx["document"]), reset_lanes)
+    overrides, more = gel_session.peak_override_state(
+        model, wb.sample_ticks(ctx["document"]), reset_lanes, transformed=True)
     for w in more:
         print("[!] %s" % w)
     raw = {}
     report = gel_session.mark_low_confidence(
-        model, profiles.analyze(model, ctx["png"], [None] * n, overrides=overrides or None, raw=raw))
+        model, profiles.analyze(model, ctx["png"], [None] * n, overrides=overrides or None,
+                                raw=raw, transformed_png=t_png))
     bands_patch = gel_session.meta_state(model, raw)
     if overrides:
         bands_patch["peak_overrides"] = overrides
 
-    gx, gy = vc_file.doc_origin(ctx["document"])
-    H = float(model["gel"]["height_cm"])
+    tx, ty = vc_file.transformed_origin(ctx["document"])
+    x_ints = warp.lane_x_intervals(model["lanes"])
     want = []
     for ln in report["lanes"]:
         if ln["marker"]:
             continue
+        xa, xb = x_ints[ln["lane"] - 1]
+        cx = (xa + xb) / 2.0
         for k, b in enumerate(sorted(ln["bands"], key=lambda x: x["y_cm"]), 1):
-            cx = wb.lane_centre_at(model["lanes"][ln["lane"] - 1], b["y_cm"], H)
             want.append(_line_spec("sample bands", "peak %d.%d" % (ln["lane"], k),
-                                   (gx + (cx - 0.08) * PT, gy + b["y_cm"] * PT),
-                                   (gx + (cx + 0.08) * PT, gy + b["y_cm"] * PT), (0.1, 0.6, 0.1), wb.LINE_W))
+                                   (tx + (cx - 0.08) * PT, ty + b["y_cm"] * PT),
+                                   (tx + (cx + 0.08) * PT, ty + b["y_cm"] * PT), (0.1, 0.6, 0.1), wb.LINE_W))
     ops = _replace_layer_ops(ctx, "sample bands", want)
     ops += _meta_ops(ctx, bands_patch, delete=() if overrides else ("peak_overrides",))
     commit(ctx, ops, path, "epcraft sample-band-detect")

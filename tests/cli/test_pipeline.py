@@ -1,4 +1,5 @@
 """Exercise the canvas pipeline through the public CLI with a file-backed VectorCraft double."""
+import base64
 import contextlib
 import io
 import json
@@ -15,13 +16,28 @@ from ..gel.test_marker_redetect import DPI, H_CM, LANES, MARK_PASS, PAD_CM, PPC,
 
 
 class _CanvasTab(_FakeVC):
-    def _c_object_transform(self, params):
-        assert params["copy"] and len(params["ids"]) == 1
-        src = self._find(params["ids"][0])["kind"]
-        xf = sync._compose(params["matrix"], src["xf"])
-        node = file.image(self.doc, "", src["key"], src["width"], src["height"], xf[4], xf[5], xf[0])
-        node["kind"]["xf"] = list(xf)
+    """控制口双：补上五画板阶段真正会发的 `file.place` 与两种 `object.transform`。"""
+
+    def _c_file_place(self, params):
+        """`file.place` → 内嵌图片 + 一个 image 对象（按原像素大小落 (x, y)，随后的 object.transform 再到位）。"""
+        data = base64.b64decode(params["dataBase64"])
+        key, w, h = file.add_image(self.doc, data)
+        x, y = (float(v) for v in (params["rect"][:2]))
+        node = file.image(self.doc, params.get("name", ""), key, w, h, x, y, 1.0)
         return {"ids": [self._emit(node)["id"]]}
+
+    def _c_object_transform(self, params):
+        """`object.transform`：copy=true 复制一份（同步预览图那种），省略 / false 就地左乘矩阵（in-place）。"""
+        assert len(params["ids"]) == 1
+        node = self._find(params["ids"][0])
+        xf = sync._compose(params["matrix"], node["kind"]["xf"])
+        if not params.get("copy"):
+            node["kind"]["xf"] = list(xf)
+            return {"ids": [node["id"]]}
+        copy = file.image(self.doc, node.get("name", ""), node["kind"]["key"],
+                          node["kind"]["width"], node["kind"]["height"], xf[4], xf[5], xf[0])
+        copy["kind"]["xf"] = list(xf)
+        return {"ids": [self._emit(copy)["id"]]}
 
     def _c_object_clippingMask_make(self, params):
         mask, content = [self._find(node_id) for node_id in params["ids"]]
@@ -149,7 +165,7 @@ def test_full_pipeline_repeat_and_resume():
             crop_frame = file.lay_children(file.layer_by_name(scene, "crop"))[0]
             tabs.execute("object.move", {"ids": [crop_frame["id"]], "dx": 3, "dy": 0})
             tabs.tabs[tabs.active].dirty = True
-            _run("pipeline", doc, "--entry=crop-to-workbench")
+            _run("pipeline", doc, "--entry=crop-to-lanes")
             assert document.load_meta(tabs.document_json())["workbench_seed"]["frame_px"] != previous_seed
             assert other.read_bytes() == unrelated
 
@@ -191,24 +207,25 @@ def test_config_memory_flows_between_stages():
             assert len(meta["crop"]["frame_px"]) == 4 and meta["crop"]["photo_size"], meta["crop"]
 
             # 缺 marker 配置时，报错指名是哪个阶段本该写它
-            status, _, errors = _cli("workbench", "marker-band-detect", doc)
-            assert status == 2 and "canvas crop-to-workbench" in errors, errors
+            status, _, errors = _cli("transform", "marker-band-detect", doc)
+            assert status == 2 and "canvas crop-to-lanes" in errors, errors
 
-            # crop-to-workbench 显式给一次 markers / lanes，之后两个阶段都省略
-            _run("canvas", "crop-to-workbench", doc, "--markers", markers, "--lanes", lanes)
+            # crop-to-lanes 显式给一次 markers / lanes，之后两个阶段都省略
+            _run("canvas", "crop-to-lanes", doc, "--markers", markers, "--lanes", lanes)
             meta = document.load_meta(tabs.document_json())
             assert meta["marker_config"]["path"] == str(markers) and meta["lane_names"][:3] == ["M", "Sample A", "Sample B"], meta
 
-            noop = _run("canvas", "crop-to-workbench", doc)
+            noop = _run("canvas", "crop-to-lanes", doc)
             assert "0 个改动" in noop or "保持原样" in noop, noop
-            _run("workbench", "lane-label", doc)
-            _run("workbench", "marker-band-detect", doc)
-            _run("workbench", "sample-band-detect", doc)
+            _run("canvas", "lanes-to-transform", doc)
+            _run("lanes", "lane-label", doc)
+            _run("transform", "marker-band-detect", doc)
+            _run("transform", "sample-band-detect", doc)
 
             # 显式 --dpi 覆盖并写回；再省略时沿用
-            _run("canvas", "crop-to-workbench", doc, "--dpi", 200)
+            _run("canvas", "crop-to-lanes", doc, "--dpi", 200)
             assert document.load_meta(tabs.document_json())["dpi"] == 200
-            _run("canvas", "crop-to-workbench", doc)
+            _run("canvas", "crop-to-lanes", doc)
             assert document.load_meta(tabs.document_json())["dpi"] == 200
 
             # 命令行列一个不存在的 --entry 是用法错误（退出 2）

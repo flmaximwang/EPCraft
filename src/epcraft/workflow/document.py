@@ -2,10 +2,10 @@
 # -*- coding: utf-8 -*-
 """document —— 画布文档、ep-meta 文本与标签页的共用工具（不碰 CLI、不启动 VectorCraft）。
 
-    BOARDS                     四块画板的名字与顺序（Figure 在最前：它就是导出的那块）
+    BOARDS                     五块画板的名字与顺序（Crop → Lanes → Transformation → Figure，Profiles 在右）
     read_document / load_builder / write_document        离线读写 .vectorcraft
     board_names / board_rect / set_board_rect
-    require_init(document)     四块画板 + ep-meta / photo / crop 图层都在
+    require_init(document)     五块画板 + ep-meta / photo / crop 图层都在
     replace_layer_objects(doc, name, nodes)
     load_meta / set_meta / merge_meta / meta_op            ep-meta 文字对象
 
@@ -32,17 +32,18 @@ import math
 import os
 import tempfile
 
-from ..figure import figure
 from ..vc import control as vc_control
 from ..vc import file as vc_file
 from ..figure import workbench
 from ..gel import session as gel_session
 from ..gel import crop as crop_geom
 
+from . import layout
 
-BOARDS = ("Figure", "Workbench", "Profiles", "Crop")
-BOARD_W, BOARD_H = 300.0, 240.0          # Crop 占位画板（pt）；img-to-crop 把整张预览图放进去
-BOARD_GAP = figure.BOARD_GAP
+
+BOARDS = layout.BOARDS
+BOARD_W, BOARD_H = layout.DEFAULT_SIZE   # Crop 占位画板（pt）；img-to-crop 把整张预览图放进去
+BOARD_GAP = layout.BOARD_GAP
 META_LAYER = "ep-meta"
 META_NAME = "ep-meta"
 LAUNCH_HINT = "epcraft launch"
@@ -110,27 +111,17 @@ def board_names(document):
 
 
 def board_rect(document, name):
-    """画板 rect → (x, y, w, h)。"""
-    for ab in document.get("artboards") or []:
-        if ab.get("name") == name:
-            r = ab["rect"]
-            return (r["x0"], r["y0"], r["x1"] - r["x0"], r["y1"] - r["y0"])
-    raise RuntimeError("文档里没有 %s 画板" % name)
+    """画板 rect → (x, y, w, h)；文档或 builder 都收，口径同 layout.board_rect。"""
+    return layout.board_rect(document, name)
 
 
 def set_board_rect(doc, name, rect):
-    """改画板矩形（pt），返回画板 dict；只动这一块。"""
-    document = doc["top"]["document"] if "top" in doc else doc
-    for ab in document.get("artboards") or []:
-        if ab.get("name") == name:
-            x, y, w, h = (float(v) for v in rect)
-            ab["rect"] = {"x0": x, "y0": y, "x1": x + w, "y1": y + h}
-            return ab
-    raise RuntimeError("文档里没有 %s 画板" % name)
+    """改画板矩形（pt），返回画板 dict；只动这一块。口径同 layout.set_board_rect。"""
+    return layout.set_board_rect(doc, name, rect)
 
 
 def require_init(doc):
-    """下游阶段的前提：四块画板都在、ep-meta / photo / crop 图层在、画板名不重。收 document 或 builder。"""
+    """下游阶段的前提：五块画板都在、ep-meta / photo / crop 图层在、画板名不重。收 document 或 builder。"""
     document = doc["top"]["document"] if "top" in doc else doc
     names = board_names(document)
     missing = [n for n in BOARDS if n not in names]
@@ -310,15 +301,26 @@ def live_document(port, path, open_if_missing=True):
     return client, client.document_json(), blobs
 
 
-def gel_png(document, blobs, what="Workbench"):
-    """文档里 Workbench 的胶面图字节；磁盘上没有 → 可执行的错。→ (gel 节点, png 字节)。"""
+def gel_png(document, blobs, what="Lanes"):
+    """文档里 Lanes 的胶面图字节；磁盘上没有 → 可执行的错。→ (gel 节点, png 字节)。"""
     gel = vc_file.gel_node(document)
     if gel is None:
-        raise RuntimeError("%s 还没有胶面图 —— 先跑 `epcraft canvas crop-to-workbench <doc>`" % what)
+        raise RuntimeError("%s 还没有胶面图 —— 先跑 `epcraft canvas crop-to-lanes <doc>`" % what)
     key = gel["kind"]["key"]
     if key not in blobs:
         raise RuntimeError("磁盘上的文档里没有胶面图的字节 —— 让 VectorCraft 存盘后再跑")
     return gel, blobs[key]
+
+
+def transformed_gel_png(document, blobs):
+    """文档里 Transformation 的拉直胶面图字节；没有 → 可执行的错。→ (transformed gel 节点, png 字节)。"""
+    tgel = vc_file.transformed_gel_node(document)
+    if tgel is None:
+        raise RuntimeError("03 - Transformation 还没有拉直胶面图 —— 先跑 `epcraft canvas lanes-to-transform <doc>`")
+    key = tgel["kind"]["key"]
+    if key not in blobs:
+        raise RuntimeError("磁盘上的文档里没有拉直胶面图的字节 —— 让 VectorCraft 存盘后再跑")
+    return tgel, blobs[key]
 
 
 def model_from(document):
@@ -354,8 +356,8 @@ def frame_to_pt(document, frame_px, size0):
     return [[a * (x / fx) + c * (y / fy) + e, b * (x / fx) + d * (y / fy) + f] for x, y in frame_px]
 
 
-def crop_placement(size0, preview_size, x_right=-BOARD_GAP):
-    """img-to-crop 的摆位：整张预览图等比放进 Crop 占位画板（外扩 0.3 cm，右边贴 x_right、上边 y=0）。
+def crop_placement(size0, preview_size, x0=0.0, y0=0.0):
+    """img-to-crop 的摆位：整张预览图等比放进 Crop 画板（外扩 0.3 cm，五画板最上方 x0=0, y0=0）。
 
     与胶面框无关 —— 框在 `crop detect` 里按这条摆位换算成 pt（frame_to_pt），所以 detect
     不需要改 photo 图层。→ {"artboard", "image_xf", "s"}
@@ -364,8 +366,8 @@ def crop_placement(size0, preview_size, x_right=-BOARD_GAP):
     m = crop_geom.MARGIN_CM * crop_geom.PT_PER_CM
     s = min((BOARD_W - 2 * m) / float(Wp), (BOARD_H - 2 * m) / float(Hp))
     iw, ih = Wp * s, Hp * s
-    ab = (x_right - iw - 2 * m, 0.0, iw + 2 * m, ih + 2 * m)
-    return {"artboard": ab, "s": s, "image_xf": [s, 0.0, 0.0, s, ab[0] + m, m]}
+    ab = (float(x0), float(y0), iw + 2 * m, ih + 2 * m)
+    return {"artboard": ab, "s": s, "image_xf": [s, 0.0, 0.0, s, ab[0] + m, ab[1] + m]}
 
 
 def uniform_scale(document):

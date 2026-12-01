@@ -6,23 +6,23 @@
 之后的阶段（以及 `pipeline --entry=<stage>` 的续跑）不必重敲一遍。
 
      键                写入者                                  读它的人
-     photo             img-to-crop                             crop detect / crop-to-workbench
-     photo_sha1        img-to-crop                             crop-to-workbench（认照片换过没有）
-     photo_size        img-to-crop                             crop detect / crop-to-workbench / export
+     photo             img-to-crop                             crop detect / crop-to-lanes
+     photo_sha1        img-to-crop                             crop-to-lanes（认照片换过没有）
+     photo_size        img-to-crop                             crop detect / crop-to-lanes / export
      gel_preset        img-to-crop                             crop detect（没给 --gel-size 时）
-     gel / preset      img-to-crop                             crop-to-workbench / lane-position / detect
-     crop              crop detect / crop-to-workbench         crop-to-workbench / export --canvas crop
+     gel / preset      img-to-crop                             crop-to-lanes / lane-position / detect
+     crop              crop detect / crop-to-lanes             crop-to-lanes / export --canvas crop
      dpi               img-to-crop / crop detect               export / 各阶段默认
-     profiles_layout   crop-to-workbench                      workbench-to-profile / -figure
-     label_angle       crop-to-workbench                      lane-label / 两个 transition
-     lane_angles       crop-to-workbench                      lane-label / 两个 transition
-     trim_lanes        crop-to-workbench / lane-label          lane-label / marker-band-detect / transitions
-     marker_config     crop-to-workbench                      marker-band-detect
-     marker_lanes      crop-to-workbench / lane-label          marker-band-detect / crop-to-workbench
-     lane_names        crop-to-workbench / lane-label          lane-label / 两个 transition
+     profiles_layout   crop-to-lanes                           transform-to-profile / -figure
+     label_angle       crop-to-lanes                           lane-label / 两个 transition
+     lane_angles       crop-to-lanes                           lane-label / 两个 transition
+     trim_lanes        crop-to-lanes / lane-label              lane-label / marker-band-detect / transitions
+     marker_config     crop-to-lanes                           marker-band-detect
+     marker_lanes      crop-to-lanes / lane-label              marker-band-detect / crop-to-lanes
+     lane_names        crop-to-lanes / lane-label              lane-label / 两个 transition
 
 「两者都没有」的错必须指名**是哪个阶段本该写它**（spec §5.4）：
-`ep-meta 里没有 marker_config —— 先跑 canvas crop-to-workbench --markers <json>`。
+`ep-meta 里没有 marker_config —— 先跑 canvas crop-to-lanes --markers <json>`。
 """
 import argparse
 import os
@@ -100,7 +100,7 @@ def preset_of(args, meta):
     else:
         saved = meta.get("preset")
         if not isinstance(saved, dict) or "width_cm" not in saved:
-            missing("preset", "canvas crop-to-workbench 或带 --gel-size 的 canvas img-to-crop", "--gel-size")
+            missing("preset", "canvas crop-to-lanes 或带 --gel-size 的 canvas img-to-crop", "--gel-size")
         preset = dict(saved)
         for key in ("trim_top_cm", "trim_bottom_cm"):
             value = getattr(args, key, None)
@@ -156,7 +156,7 @@ def marker_config(args, meta):
             if preset is None:
                 preset = saved.get("preset")
         else:
-            missing("marker_config", "canvas crop-to-workbench --markers <json>", "--markers")
+            missing("marker_config", "canvas crop-to-lanes --markers <json>", "--markers")
     return {"path": os.path.abspath(markers), "preset": preset}
 
 

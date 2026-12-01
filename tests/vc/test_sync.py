@@ -491,7 +491,7 @@ def _crop_ops():
         fa.close()
     ok += 1
 
-    # 10) backfill：画板 → photo 层（可见、不锁、设为当前）→ file.place 预览 → object.transform 把 xf 精确
+    # 10) backfill：画板（Crop 在 (0,0)）→ photo 层（可见、不锁、设为当前）→ file.place 预览 → object.transform 把 xf 精确
     #     拉到 image_xf（横竖缩放可以差一点点）→ 起名 photo → crop 层 → shape.rectangle（rotation = −视觉逆时针角）
     #     → 锚点读回已对上（不发 path.setAnchors）→ 无填充、绿描边 0.75、起名 crop → 最后锁 photo 层。
     fa = _fake()
@@ -503,7 +503,7 @@ def _crop_ops():
         pts = [[cx + u * math.cos(a) + v * math.sin(a), cy - u * math.sin(a) + v * math.cos(a)]
                for u, v in ((-w / 2, -h / 2), (w / 2, -h / 2), (w / 2, h / 2), (-w / 2, h / 2))]
         xf = [0.2, 0.0, 0.0, 0.20003, -420.0, 8.5]
-        op = {"op": "backfill", "artboard": [-429.0, 0.0, 369.0, 318.0], "jpeg": b"\xff\xd8jpeg",
+        op = {"op": "backfill", "artboard": [0.0, 0.0, 369.0, 318.0], "jpeg": b"\xff\xd8jpeg",
               "preview_size": [2000, 1500], "image_xf": xf, "frame_pt": pts}
         s = sync_exec.apply_ops_live(c, [op, {"op": "set_text", "id": 120, "text": "{}"}], DOCUMENT)
         g = fa.between_group()
@@ -513,7 +513,7 @@ def _crop_ops():
                 "shape.rectangle", "document.node", "paint.setFill", "paint.setStroke", "stroke.set",
                 "object.setProps", "text.setText", "document.json", "layer.setProps"]
         assert names == want, names
-        assert g[0][1] == {"x": -429.0, "y": 0.0, "width": 369.0, "height": 318.0, "name": "Crop"}, g[0]
+        assert g[0][1] == {"x": 0.0, "y": 0.0, "width": 369.0, "height": 318.0, "name": "Crop"}, g[0]
         lp, lc = [p for cm, p in g if cm == "layer.new"]
         assert lp["name"] == "photo" and lc["name"] == "crop" and all(
             q["printable"] is False and q["visible"] is True and q["locked"] is False and q["top"] for q in (lp, lc))
@@ -581,9 +581,9 @@ def _crop_read():
             layers = [{"id": 1, "name": "gel", "kind": {"type": "layer", "children": [gel, seg]}},
                       {"id": 9, "name": "ep-meta", "kind": {"type": "layer", "children": [
                           text(json.dumps(meta, ensure_ascii=False))]}}]
-            boards = [{"name": "Figure"}, {"name": "Workbench"}, {"name": "Profiles"}]
+            boards = [{"name": "Lanes"}, {"name": "Transformation"}, {"name": "Figure"}, {"name": "Profiles"}]
             if crop_board:
-                boards.append({"name": "Crop"})
+                boards.insert(0, {"name": "Crop"})
                 layers += [{"id": 20, "name": "photo", "locked": True, "kind": {"type": "layer", "children": [
                                {"id": 80, "name": "photo", "kind": {"type": "image", "key": "J", "width": psize[0],
                                                                     "height": psize[1], "xf": lo["image_xf"]}}]}},
@@ -683,7 +683,9 @@ def _crop_read():
             near = lambda u, v: all(abs(x - y) < 1e-6 for x, y in zip(u, v))       # noqa: E731
             assert near(bf["image_xf"], lo["image_xf"]) and all(map(near, bf["frame_pt"], lo["frame_pt"])), bf
             assert bf["jpeg"] == jpeg
-            assert bf["preview_size"] == list(psize) and abs(bf["artboard"][0] + bf["artboard"][2] + figure.BOARD_GAP) < 1e-2
+            assert bf["preview_size"] == list(psize)
+            assert bf["artboard"][0] == 0.0 and bf["artboard"][1] == 0.0, "补的 Crop 画板不在 (0, 0)"
+            assert all(abs(u - v) <= 1e-3 for u, v in zip(bf["artboard"], lo["artboard"])), bf["artboard"]
             assert all(map(near, cs["crop"]["frame_px"], frame_px)) and cs["crop"]["photo_size"] == list(st["size0"])
             assert cs["crop"]["photo_sha1"] == crop.photo_sha1(photo) and cs["crop"]["stage1"]["cue"] == "dark"
             assert cs["lines"] == ["已补上 Crop 画板"] and cs["png"] is embedded

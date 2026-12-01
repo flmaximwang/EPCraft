@@ -17,6 +17,7 @@ render（探测出来的线）和 sync（用户改过的线）走同一份代码
 
 报告 v2 的坐标一律是胶面 cm（与 record 同口径），不存照片像素。
 """
+import math
 import os
 import tempfile
 
@@ -421,31 +422,71 @@ def call_bands(ys, gs, sm, px_per_cm, k=K_NOISE):
 
 # ---------------------------------------------------------------- 整份报告
 
-def analyze(model, png, lane_names, overrides=None, raw=None):
-    """workbench 模型 + 胶面图 → 报告 v2 dict（spec §7）。lane_names 与 model["lanes"] 一一对应（None = 未命名）。
+def transformed_lane_profile(transformed_png, model, lane, decoded=None):
+    """从 03 - Transformation 的 `transformed gel` 上沿直列采样一条泳道 → (ys_cm, grays, ppc_y, y_top, y_bot, ncols)。"""
+    wt, ht, gray_t = decoded if decoded is not None else gel_gray(transformed_png)
+    lanes = model["lanes"]
+    seps = warp.separators_of(lanes)
+    y_top, y_bot = warp.global_span(seps)
+    x_ints = warp.lane_x_intervals(lanes)
+    w_out = sum(xb - xa for xa, xb in x_ints)
+    if w_out <= 0 or y_bot <= 0:
+        raise RuntimeError("transformed gel 尺寸无效：w_out=%.4f y_bot=%.4f" % (w_out, y_bot))
+    ppc_x = wt / float(w_out)
+    ppc_y = ht / float(y_bot)
+    xa, xb = x_ints[int(lane) - 1]
+    xa_px, xb_px = _span(xa, xb, wt, ppc_x)
+    ncols = xb_px - xa_px + 1
+    iy0 = max(0, min(ht - 1, math.ceil(y_top * ppc_y - 0.5)))
+    ys, gs = [], []
+    nx = float(ncols)
+    for y in range(iy0, ht):
+        row = y * wt
+        ys.append((y + 0.5) / ppc_y)
+        gs.append(sum(gray_t[row + x] for x in range(xa_px, xb_px + 1)) / nx)
+    return ys, gs, ppc_y, y_top, y_bot, ncols
 
-    overrides = {泳道号: {"suppress": [y_cm…], "add": [y_cm…]}}（键 str 或 int 都认；没列出的道全自动）：
-    样品道里 suppress 去掉检测器叫出的、落在 MIN_SEP_CM 以内的带；add 在画出的 y 上按 call_bands 的同一口径
-    量一条带（manual=True，不吸到最近的局部极小，spec §7.5）。raw 是 dict 时填入**抑制之前**的检测器叫带
-    {泳道号: [y_cm…]}，供 ep-meta 的 peak_auto 跟下一轮文档差分（§4.6）。
 
-    分子量只在**相邻两条 marker 带之间**按 log10(MW) 线性插值（mw_report._log_at）：标记点上的值就是标签值，
-    点之间按这条胶的局部斜率走。**不做全局拟合**（Tris-Tricine 上直线拟合会把 250 kD 压低四成、10 kD 抬高四成）。
-    超出 marker 范围的带记 mw_kda=None + extrapolated=True，不给数字；手加的带也一样。
+def analyze(model, png, lane_names, overrides=None, raw=None, transformed_png=None):
+    """每条泳道的剖面、叫出的带、marker 标定与分子量 → 报告 dict（v2，cm）。
+
+    当传入 `transformed_png`（03 - Transformation 上的 `transformed gel`）时，每条泳道沿
+    `[x_{i,0}, x_{i,1}] × [Y_top, Y_bot]` 直列采样，曲边/斜边泳道附加 `warp.lane_area_factors`；
+    未传 `transformed_png` 时保留单道直采 / `sample_warped_lane` 兼容路径（供隔离单测直接调用）。
+
     **marker 道不叫峰**（spec ep-9ji D4）：它的带 = `band <MW>` 线，吸附到 ±SNAP_CM 内最近的局部极小补
     prominence / width_cm（y_cm = 极小位置、line_y_cm = 线、snapped 标记贴没贴上），MW 就是线自己的标签值。
     样品道照旧按噪声门槛叫（band_source = "called"）；marker 道不收样品带 override（§4.3：画在那里的刻度忽略）。
     """
-    w, h, gray = gel_gray(png)
-    ppc = w / float(model["gel"]["width_cm"])
-    if abs(h / ppc - model["gel"]["height_cm"]) > max(0.02, 2.0 / ppc):
-        raise RuntimeError("胶面图 %dx%d px 与胶面 %.3f×%.3f cm 不成比例"
-                           % (w, h, model["gel"]["width_cm"], model["gel"]["height_cm"]))
     H = float(model["gel"]["height_cm"])
-    # 没有全局积分窗（spec §2.2）：每条泳道的起止边就是它左右折线的首 / 末锚点中点。
-    spans = [lane_span_cm(ln) for ln in model["lanes"]]
-    top = max(0.0, min(sp[0] for sp in spans)) if spans else 0.0
-    bottom = min(H, max(sp[1] for sp in spans)) if spans else H
+    if transformed_png is not None:
+        wt, ht, gray_t = gel_gray(transformed_png)
+        decoded_t = (wt, ht, gray_t)
+        seps = warp.separators_of(model["lanes"])
+        g_top, g_bot = warp.global_span(seps)
+        x_ints = warp.lane_x_intervals(model["lanes"])
+        ppc_t = ht / float(g_bot)
+        if png is not None:
+            w, h, _g = gel_gray(png)
+            ppc = w / float(model["gel"]["width_cm"])
+            if abs(h / ppc - H) > max(0.02, 2.0 / ppc):
+                raise RuntimeError("胶面图 %dx%d px 与胶面 %.3f×%.3f cm 不成比例"
+                                   % (w, h, model["gel"]["width_cm"], H))
+        else:
+            ppc = ppc_t
+        top, bottom = g_top, g_bot
+        spans = [(g_top, g_bot) for _ in model["lanes"]]
+    else:
+        decoded_t = None
+        w, h, gray = gel_gray(png)
+        ppc = w / float(model["gel"]["width_cm"])
+        if abs(h / ppc - H) > max(0.02, 2.0 / ppc):
+            raise RuntimeError("胶面图 %dx%d px 与胶面 %.3f×%.3f cm 不成比例"
+                               % (w, h, model["gel"]["width_cm"], H))
+        # 没有全局积分窗（spec §2.2）：每条泳道的起止边就是它左右折线的首 / 末锚点中点。
+        spans = [lane_span_cm(ln) for ln in model["lanes"]]
+        top = max(0.0, min(sp[0] for sp in spans)) if spans else 0.0
+        bottom = min(H, max(sp[1] for sp in spans)) if spans else H
     pairs = [(b["y_cm"], b["mw"]) for b in model["bands"]]
     # 标定点不足也照常出报告（票 ep-blz 验收）：2 条 = 只在两点之间插值；0/1 条 = 插不出值，
     # 样品带 mw_kda 给 None、calibration.points 如实写空/单点，**不补造带**。
@@ -455,22 +496,28 @@ def analyze(model, png, lane_names, overrides=None, raw=None):
     if len(pairs) < 2:
         notes.append("标定点不足 2 条（%d 条 band 线）：样品分子量无法估计" % len(pairs))
     for i, ln in enumerate(model["lanes"], 1):
-        l_top = max(0.0, min(H, spans[i - 1][0]))
-        l_bot = min(H, max(l_top + 1e-6, spans[i - 1][1]))
         warped_ln = lane_is_warped(ln)
-        if warped_ln:                       # 曲边 / 斜边：在拉直后的图上按行取均值，并给逐行面积因子
-            ys, gs, af = warp.sample_warped_lane(gray, w, h, ppc, ln)
+        if transformed_png is not None:
+            ys, gs, ppc_prof, l_top, l_bot, ncols = transformed_lane_profile(
+                transformed_png, model, i, decoded=decoded_t)
+            af = warp.lane_area_factors(ln, l_top, l_bot, ppc_prof, ncols=ncols) if warped_ln else None
         else:
-            ys, gs = sample_lane(gray, w, h, ppc, ln, l_top, l_bot, H)
-            af = None
-        base, ink, sm = ink_trace(gs, ppc)
+            l_top = max(0.0, min(H, spans[i - 1][0]))
+            l_bot = min(H, max(l_top + 1e-6, spans[i - 1][1]))
+            ppc_prof = ppc
+            if warped_ln:                       # 曲边 / 斜边：孤立调用时按单道采样并给逐行面积因子
+                ys, gs, af = warp.sample_warped_lane(gray, w, h, ppc, ln)
+            else:
+                ys, gs = sample_lane(gray, w, h, ppc, ln, l_top, l_bot, H)
+                af = None
+        base, ink, sm = ink_trace(gs, ppc_prof)
         marker = i == model["marker_lane"]
         if marker:            # 带由 band 线给（吸附最近的极小补量测），不在 marker 道上叫峰（spec ep-9ji D4）
-            bands, mnotes = snap_lines(model["bands"], ys, gs, ppc)
+            bands, mnotes = snap_lines(model["bands"], ys, gs, ppc_prof)
             noise = noise_of(sm)                   # 照旧算、照旧写；它不参与 marker 道的任何判定
             notes.extend(mnotes)
         else:
-            called, noise = call_bands(ys, gs, sm, ppc)
+            called, noise = call_bands(ys, gs, sm, ppc_prof)
             if raw is not None:
                 raw[i] = [b["y_cm"] for b in called]          # 抑制之前：peak_auto 的差分基准
             ov = ovs.get(i, ovs.get(str(i)))
@@ -479,13 +526,12 @@ def analyze(model, png, lane_names, overrides=None, raw=None):
             adds = _override_ys(ov.get("add"))
             merged = [(bd, False) for bd in called
                       if not any(abs(bd["y_cm"] - sy) <= MIN_SEP_CM + 1e-9 for sy in suppress)]
-            merged += [(measure_band(ys, gs, ay, ppc, noise), True) for ay in adds]
+            merged += [(measure_band(ys, gs, ay, ppc_prof, noise), True) for ay in adds]
             merged.sort(key=lambda x: x[0]["y_cm"])           # 自上而下（手加带照它的 y 落位）
             bands = []
             for bd, manual in merged:
-                # 分子量插值按**这条带所在那一行**的泳道中心取 x（梯形泳道斜着时中心随 y 移动）；
-                # 矩形泳道这一步就是 (left+right)/2，与旧版逐位相同。
-                cx = lane_centre_cm(ln, bd["y_cm"], H)
+                cx = (lane_centre_cm(ln, bd["y_cm"], H) if transformed_png is None
+                      else (x_ints[i - 1][0] + x_ints[i - 1][1]) / 2.0)
                 mw, ex = estimate(bd["y_cm"], cx, [(cx, cal)])
                 bands.append(dict(bd, mw_kda=None if mw is None else round(mw, 2),
                                   extrapolated=bool(ex), manual=manual))
@@ -503,8 +549,12 @@ def analyze(model, png, lane_names, overrides=None, raw=None):
         if warped:                                         # 曲边 / 斜边泳道：把边界折线原样写进报告
             ld.update(left_points=[[round(x, 4), round(y, 4)] for x, y in left_pts],
                       right_points=[[round(x, 4), round(y, 4)] for x, y in right_pts])
-            notes.append("泳道 %d 是曲边 / 斜边（%d / %d 个锚点）：Figure 走 2D 拉直，剖面按拉直图采样"
-                         % (i, len(left_pts), len(right_pts)))
+            if transformed_png is not None:
+                notes.append("泳道 %d 是曲边 / 斜边（%d / %d 个锚点）：已在 03 - Transformation 按分段单应拉直，剖面按垂直列采样"
+                             % (i, len(left_pts), len(right_pts)))
+            else:
+                notes.append("泳道 %d 是曲边 / 斜边（%d / %d 个锚点）：Figure 走 2D 拉直，剖面按拉直图采样"
+                             % (i, len(left_pts), len(right_pts)))
         elif is_quad(ln):                                  # 平顶平底梯形：四个端点都写（口径同 workbench）
             ld.update(left_top_cm=round(left_pts[0][0], 4), left_bottom_cm=round(left_pts[-1][0], 4),
                       right_top_cm=round(right_pts[0][0], 4), right_bottom_cm=round(right_pts[-1][0], 4))
@@ -522,7 +572,7 @@ def analyze(model, png, lane_names, overrides=None, raw=None):
         "version": 2,
         "units": {"x": "cm from gel-face left", "y": "cm from gel-face top", "gray": "0-255 (lower = darker)",
                   "ink": "baseline - gray (higher = more stain)"},
-        "gel": {"width_cm": model["gel"]["width_cm"], "height_cm": model["gel"]["height_cm"],
+        "gel": {"width_cm": model["gel"]["width_cm"], "height_cm": H,
                 "px_per_cm": round(ppc, 3)},
         "window": {"top_cm": round(top, 4), "bottom_cm": round(bottom, 4)},
         "calibration": {"method": "interp", "marker_lane": model["marker_lane"],

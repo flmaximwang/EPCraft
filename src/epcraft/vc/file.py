@@ -105,10 +105,26 @@ def gel_node(document):
 
 
 def doc_origin(document):
-    """Workbench 胶面图左上角 (x, y) pt：cm → pt 的原点（没有胶面图 → RuntimeError）。"""
+    """Lanes 胶面图左上角 (x, y) pt：cm → pt 的原点（没有胶面图 → RuntimeError）。"""
     img = gel_node(document)
     if img is None:
         raise RuntimeError("文档里没有唯一的胶面图（gel 图层里名叫 gel 的图片）")
+    return img["kind"]["xf"][4], img["kind"]["xf"][5]
+
+
+def transformed_gel_node(document):
+    """Transformation 的拉直胶面图（transformed 图层里叫 transformed gel 的图片）；没有 / 不唯一 → None。"""
+    lay = layer_by_name(document, "transformed")
+    imgs = [n for n in (lay_children(lay) if lay else [])
+            if n["kind"].get("type") == "image" and n.get("name") == "transformed gel"]
+    return imgs[0] if len(imgs) == 1 else None
+
+
+def transformed_origin(document):
+    """Transformation 拉直胶面图左上角 (x, y) pt（没有 transformed gel 图 → RuntimeError）。"""
+    img = transformed_gel_node(document)
+    if img is None:
+        raise RuntimeError("文档里没有拉直胶面图（transformed 图层里名叫 transformed gel 的图片）—— 先跑 `epcraft canvas lanes-to-transform`")
     return img["kind"]["xf"][4], img["kind"]["xf"][5]
 
 

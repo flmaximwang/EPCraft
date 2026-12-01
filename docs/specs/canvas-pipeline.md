@@ -1,6 +1,6 @@
 # Spec: Canvas Pipeline (One Command per Canvas Transition, One `--entry` to Resume)
 
-Status: accepted · Scope: `src/epcraft` + `skills/epcraft-label` · Written 2026-11-27 · Supersedes the `workflow` group in `docs/specs/vectorcraft.md` §9 · Builds on `docs/specs/gel-prior.md`, `docs/specs/crop-artboard.md`
+Status: superseded in part by `docs/specs/five-canvas-quad-rectification.md` (5 canvases `Crop`/`Lanes`/`Transformation`/`Figure`/`Profiles`, stage names `crop-to-lanes`/`lanes-to-transform`/`transform-to-*`, CLI groups `epcraft lanes`/`epcraft transform`) · Original: accepted · Scope: `src/epcraft` + `skills/epcraft-label` · Written 2026-11-27 · Supersedes the `workflow` group in `docs/specs/vectorcraft.md` §9 · Builds on `docs/specs/gel-prior.md`, `docs/specs/crop-artboard.md`
 
 ## 1. Problem
 

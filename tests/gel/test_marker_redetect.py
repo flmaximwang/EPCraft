@@ -20,6 +20,7 @@ Profiles 画板），假控制口（`_FakeVC`）按 VectorCraft 0.14 的命令�
 跑：PYTHONPATH=src python3 -m tests.selftest_marker_redetect
     （写这套测试时还用手改的参考实现 + 6 个变异体验过：每条断言都会在对应的破坏下变红。）
 """
+import base64
 import contextlib
 import io
 import json
@@ -32,10 +33,12 @@ import zlib
 
 from epcraft.figure import figure
 from epcraft.gel import session as gel_session
+from epcraft.gel import warp
 from epcraft.cli import gel_photo
 from epcraft.gel import profiles
 from epcraft.vc import control as vc_control
 from epcraft.vc import file as vc_file
+from epcraft.vc import sync as sync_exec
 from epcraft.figure import workbench
 
 
@@ -508,6 +511,33 @@ class _FakeVC:
             n["kind"]["path"]["subpaths"][0]["closed"] = True
         return self._emit(n)
 
+    def _c_file_place(self, p):
+        """`file.place`：把内嵌的 PNG 变成一个 image 对象（落点 = rect 的左上角，随后的 transform 再摆正）。"""
+        data = base64.b64decode(p["dataBase64"])
+        key, w, h = vc_file.add_image(self.doc, data)
+        node = vc_file.image(self.doc, p.get("name", ""), key, w, h,
+                             float(p["rect"][0]), float(p["rect"][1]), 1.0)
+        return {"ids": [self._emit(node)["id"]]}
+
+    def _c_object_transform(self, p):
+        """`object.transform`：copy=true 复制一份；省略 / false 就地左乘矩阵（剪贴蒙版的胶段两种都要）。"""
+        src = self._find(p["ids"][0])
+        xf = sync_exec._compose(p["matrix"], src["kind"]["xf"])
+        if not p.get("copy"):
+            src["kind"]["xf"] = list(xf)
+            return {"ids": [src["id"]]}
+        copy = vc_file.image(self.doc, src.get("name", ""), src["kind"]["key"],
+                             src["kind"]["width"], src["kind"]["height"], xf[4], xf[5], xf[0])
+        copy["kind"]["xf"] = list(xf)
+        return {"ids": [self._emit(copy)["id"]]}
+
+    def _c_object_clippingMask_make(self, p):
+        """`object.clippingMask.make`：矩形路径 + 图片 → 一个 clip 组（Figure 的胶段就是这个）。"""
+        mask, content = [self._find(i) for i in p["ids"]]
+        group = vc_file.clip_quad(self.doc, "", vc_file.rect_corners(mask), content)
+        self._c_edit_clear(p)
+        return self._emit(group)
+
     def _c_object_move(self, p):
         for nid in p["ids"]:
             node = self._find(nid)
@@ -638,20 +668,25 @@ def _run(argv, fake):
 
 
 def _marker(path, fake, *flags):
-    """独立 marker 阶段（取代旧的 `workbench sync --reset-marker`）。"""
-    return _run(["workbench", "marker-band-detect", path, "--port", "1"] + list(flags), fake)
+    """03 - Transformation 上的 marker 重检（`epcraft transform marker-band-detect`）。"""
+    return _run(["transform", "marker-band-detect", path, "--port", "1"] + list(flags), fake)
 
 
-def _crop_to_wb(path, fake, *flags):
-    return _run(["canvas", "crop-to-workbench", path, "--port", "1"] + list(flags), fake)
+def _crop_to_lanes(path, fake, *flags):
+    return _run(["canvas", "crop-to-lanes", path, "--port", "1"] + list(flags), fake)
+
+
+def _to_transform(path, fake, *flags):
+    """02 - Lanes → 03 - Transformation（拉直胶面图 + t-tag）；marker / sample 阶段的前提。"""
+    return _run(["canvas", "lanes-to-transform", path, "--port", "1"] + list(flags), fake)
 
 
 def _to_figure(path, fake, *flags):
-    return _run(["canvas", "workbench-to-figure", path, "--port", "1"] + list(flags), fake)
+    return _run(["canvas", "transform-to-figure", path, "--port", "1"] + list(flags), fake)
 
 
 def _to_profile(path, fake, *flags):
-    return _run(["canvas", "workbench-to-profile", path, "--port", "1"] + list(flags), fake)
+    return _run(["canvas", "transform-to-profile", path, "--port", "1"] + list(flags), fake)
 
 
 def _export_figure(path, fake, *flags):
@@ -659,15 +694,15 @@ def _export_figure(path, fake, *flags):
 
 
 def _lane_position(path, fake, *flags):
-    return _run(["workbench", "lane-position", path, "--port", "1"] + list(flags), fake)
+    return _run(["lanes", "lane-position", path, "--port", "1"] + list(flags), fake)
 
 
 def _lane_label(path, fake, *flags):
-    return _run(["workbench", "lane-label", path, "--port", "1"] + list(flags), fake)
+    return _run(["lanes", "lane-label", path, "--port", "1"] + list(flags), fake)
 
 
 def _sample(path, fake, *flags):
-    return _run(["workbench", "sample-band-detect", path, "--port", "1"] + list(flags), fake)
+    return _run(["transform", "sample-band-detect", path, "--port", "1"] + list(flags), fake)
 
 
 def _readback(path):
@@ -684,9 +719,15 @@ def _bands(path):
 
 
 def _band_lines(doc):
-    """marker bands 图层里的 (名字, y_cm, 左 x_cm, 右 x_cm)。"""
+    """marker bands 图层里的 (名字, y_cm, 左 x_cm, 右 x_cm)。
+
+    band 线画在 03 - Transformation 上（`band_spec` 的 x_interval 口径）：有 transformed gel 时
+    原点就是它，x 从拉直图的 0 起算（= lane_x_intervals 的累加宽度），y 仍是 gel 的 cm。"""
     lay = vc_file.layer_by_name(doc, "marker bands")
-    ox, oy = vc_file.doc_origin(doc)
+    if vc_file.transformed_gel_node(doc) is not None:
+        ox, oy = vc_file.transformed_origin(doc)
+    else:
+        ox, oy = vc_file.doc_origin(doc)
     pt = vc_file.PT_PER_CM
     out = []
     for n in vc_file.lay_children(lay):
@@ -757,17 +798,20 @@ def _shift_lane(path, index, dx_cm):
 def test_parser_and_removed_flat_cli(work):
     """新命令树：marker 阶段收 --lane、sample 阶段收 --reset-peaks；旧 sync/edit 已退 2。"""
     ap = gel_photo.build_parser(canvas=True)
-    ns = ap.parse_args(["workbench", "marker-band-detect", "x.vectorcraft", "--lane", "2"])
-    _check(ns.lane == 2 and ns.func is not None, "marker-band-detect 没解析 --lane/func")
-    ns = ap.parse_args(["workbench", "sample-band-detect", "x.vectorcraft", "--reset-peaks"])
+    ns = ap.parse_args(["transform", "marker-band-detect", "x.vectorcraft", "--lane", "2"])
+    _check(ns.lane == 2 and ns.func is not None, "transform marker-band-detect 没解析 --lane/func")
+    ns = ap.parse_args(["transform", "sample-band-detect", "x.vectorcraft", "--reset-peaks"])
     _check(ns.reset_peaks == [], "sample-band-detect --reset-peaks（空 = 全部）没解析成 []：%r" % (ns.reset_peaks,))
     d = os.path.join(work, "flags.vectorcraft")
     build_doc(d)
     fake = _FakeVC(d)
-    for argv in (["workbench", "sync", d], ["workbench", "edit", d]):
+    for argv in (["workbench", "sync", d], ["workbench", "edit", d],
+                 ["workbench", "marker-band-detect", d],
+                 ["canvas", "crop-to-workbench", d], ["canvas", "workbench-to-figure", d],
+                 ["canvas", "workbench-to-profile", d]):
         rc, out, err = _run(argv, fake)
-        _check(rc == 2, "旧命令 %r 没有退 2（rc=%r）" % (argv[1], rc))
-        _check(bool((out + err).strip()), "旧命令 %r 被拒却没有任何说明" % (argv[1],))
+        _check(rc == 2, "旧命令 %r 没有退 2（rc=%r）" % (" ".join(argv[:2]), rc))
+        _check(bool((out + err).strip()), "旧命令 %r 被拒却没有任何说明" % (" ".join(argv[:2]),))
 
 
 def test_marker_redetect_and_isolation(work):
@@ -797,9 +841,9 @@ def test_marker_redetect_and_isolation(work):
            "band 线没落到当前极小：%r（要 %r）" % (got, want))
     _check(all(got[i][0] > got[i + 1][0] for i in range(len(got) - 1)), "MW 没按标签序列挂：%r" % (got,))
     ml = model["meta"]["marker_lane"]
-    left, right = model["lanes"][ml - 1]["left_cm"], model["lanes"][ml - 1]["right_cm"]
+    xl, xr = warp.lane_x_intervals(model["lanes"])[ml - 1]
     for _nm, _y, x0, x1 in _band_lines(vc_file.read(d)[0]["document"]):
-        _check(abs(x0 - (left - workbench.GRAB_CM)) < 0.02 and abs(x1 - (right + workbench.GRAB_CM)) < 0.02,
+        _check(abs(x0 - (xl - workbench.GRAB_CM)) < 0.02 and abs(x1 - (xr + workbench.GRAB_CM)) < 0.02,
                "band 线没铺在 marker 泳道 %d 上：%r" % (ml, _band_lines(vc_file.read(d)[0]["document"])))
     conf = _readback(d)[1].get("marker_confidence") or {}
     _check(conf.get("ok") is True and conf.get("picked") == 3 and conf.get("need") == 3,
@@ -837,11 +881,11 @@ def test_low_confidence_downstream(work):
     conf = _readback(d)[1].get("marker_confidence") or {}
     _check(conf.get("ok") is False and bool(conf.get("gate")), "低置信没写进 ep-meta：%r" % (conf,))
     rc2, out2, err2 = _to_figure(d, fake)
-    _check(rc2 == 0, "workbench-to-figure 失败（rc=%r, stderr=%r）" % (rc2, err2[:500]))
+    _check(rc2 == 0, "transform-to-figure 失败（rc=%r, stderr=%r）" % (rc2, err2[:500]))
     # Figure 阶段不再跑剖面 / 不写报告（spec §5.2）：报告由 workbench-to-profile 写
-    _check(not os.path.exists(mw_out), "workbench-to-figure 不该写 fig.mw.json")
+    _check(not os.path.exists(mw_out), "transform-to-figure 不该写 fig.mw.json")
     rc2b, _o2b, err2b = _to_profile(d, fake)
-    _check(rc2b == 0, "workbench-to-profile 失败（rc=%r, stderr=%r）" % (rc2b, err2b[:500]))
+    _check(rc2b == 0, "transform-to-profile 失败（rc=%r, stderr=%r）" % (rc2b, err2b[:500]))
     _check(os.path.exists(mw_out), "没有写 fig.mw.json")
     mw = json.load(open(mw_out, encoding="utf-8")) if os.path.exists(mw_out) else {}
     _check(mw.get("calibration", {}).get("low_confidence") is True,
@@ -869,9 +913,9 @@ def test_lane_option_and_bad_lane(work):
            "没写清是 --lane 指定的泳道 2：%r" % (head or out[:400],))
     model, meta = _readback(d)
     _check(meta.get("marker_lane") == 2, "ep-meta.marker_lane 没改成 2：%r" % (meta.get("marker_lane"),))
-    left, right = model["lanes"][1]["left_cm"], model["lanes"][1]["right_cm"]
+    xl, xr = warp.lane_x_intervals(model["lanes"])[1]
     for _nm, _y, x0, x1 in _band_lines(vc_file.read(d)[0]["document"]):
-        _check(abs(x0 - (left - workbench.GRAB_CM)) < 0.02 and abs(x1 - (right + workbench.GRAB_CM)) < 0.02,
+        _check(abs(x0 - (xl - workbench.GRAB_CM)) < 0.02 and abs(x1 - (xr + workbench.GRAB_CM)) < 0.02,
                "band 线没铺到泳道 2")
     _check([round(b["y_cm"], 2) for b in model["bands"]] == [round(r["y_cm"], 2) for r in rows2],
            "band 线的 y 不是 2 号道叫出来的极小")
@@ -934,8 +978,8 @@ def test_sample_reset_clears_overrides(work):
     _check(rc2 == 0 and "0 个改动" in out2, "sample 阶段重跑不是 0 改动：%r" % out2[:400])
 
 
-def test_crop_to_workbench_rebuild_noop(work):
-    """Crop 框没变 → 整个阶段 no-op 且保留手工泳道；框挪了 → 重裁并让 marker 在新图上叫峰。"""
+def test_crop_to_lanes_rebuild_noop(work):
+    """Crop 框没变 → crop-to-lanes 整个阶段 no-op 且保留手工泳道；框挪了 → 重裁并让 marker 在新图上叫峰。"""
     from epcraft.gel import crop as crop_geom
     from epcraft.gfx.geometry import load_dims_after
     d, photo, _old = build_crop_doc(os.path.join(work, "crop.vectorcraft"), work)
@@ -946,31 +990,33 @@ def test_crop_to_workbench_rebuild_noop(work):
         json.dump(gel, f)
     # 第一次是真正的转换（旧夹具还没有 workbench_seed），它必须重建。
     fake = _FakeVC2(d)
-    rc, out, err = _crop_to_wb(d, fake, "--gel-size", gp)
-    _check(rc == 0, "crop-to-workbench 首次转换失败（rc=%r, stderr=%r）" % (rc, err[:500]))
+    rc, out, err = _crop_to_lanes(d, fake, "--gel-size", gp)
+    _check(rc == 0, "crop-to-lanes 首次转换失败（rc=%r, stderr=%r）" % (rc, err[:500]))
     _check("按 Crop 框重新裁切" in out, "首次转换没重裁：%r" % out[:400])
     snap = open(d, "rb").read()
 
     # 同一条命令 / 同一组旗标再跑：现在是 no-op（workbench_seed 已落盘）。
     fake2 = _FakeVC2(d)
-    rc, out, err = _crop_to_wb(d, fake2, "--gel-size", gp)
-    _check(rc == 0, "crop-to-workbench 复跑失败（rc=%r, stderr=%r）" % (rc, err[:500]))
+    rc, out, err = _crop_to_lanes(d, fake2, "--gel-size", gp)
+    _check(rc == 0, "crop-to-lanes 复跑失败（rc=%r, stderr=%r）" % (rc, err[:500]))
     _check(("0 个改动" in out) or ("保持原样" in out), "同一组旗标复跑却重建了：%r" % out[:400])
     _check(open(d, "rb").read() == snap, "同一组旗标复跑却写了文档")
 
     _shift_lane(d, 1, 0.05)
     shifted = _layer_json(d, "lanes")
     shot = open(d, "rb").read()
-    rc, out, err = _crop_to_wb(d, _FakeVC2(d), "--gel-size", gp)
-    _check(rc == 0, "手工泳道后 crop-to-workbench 失败（rc=%r, stderr=%r）" % (rc, err[:400]))
+    rc, out, err = _crop_to_lanes(d, _FakeVC2(d), "--gel-size", gp)
+    _check(rc == 0, "手工泳道后 crop-to-lanes 失败（rc=%r, stderr=%r）" % (rc, err[:400]))
     _check(_layer_json(d, "lanes") == shifted and open(d, "rb").read() == shot,
            "Crop 框没变却把手工泳道重建了")
     _check("按 Crop 框重新裁切" not in out, "框没变却重裁了：%r" % out[:400])
 
     frame, meta_before = _move_crop_frame(d, 0.10, 0.10)
-    rc, out, err = _crop_to_wb(d, _FakeVC2(d), "--gel-size", gp)
-    _check(rc == 0, "挪框后 crop-to-workbench 失败（rc=%r, stderr=%r）" % (rc, err[:500]))
+    rc, out, err = _crop_to_lanes(d, _FakeVC2(d), "--gel-size", gp)
+    _check(rc == 0, "挪框后 crop-to-lanes 失败（rc=%r, stderr=%r）" % (rc, err[:500]))
     _check("按 Crop 框重新裁切" in out, "框挪了却没重裁：%r" % out[:500])
+    rc, out, err = _to_transform(d, _FakeVC(d))
+    _check(rc == 0, "重裁后 lanes-to-transform 失败（rc=%r, stderr=%r）" % (rc, err[:500]))
     rc, out, err = _marker(d, _FakeVC(d))
     _check(rc == 0, "重裁后 marker 阶段失败（rc=%r, stderr=%r）" % (rc, err[:500]))
     # 独立 oracle：同一新框自己裁一遍再叫峰
@@ -1025,8 +1071,10 @@ def test_first_detection_tries_configured_candidates(work):
     # (a) 候选 [3, 1]：第 3 道只有淡带（显著度 < 下限 1.5，不过闸门）→ 换到第 1 道（梯子真在那儿，过闸门）。
     #     第 2 道留空：夹具泳道比重新播种的泳道偏 0.10 cm，梯子会渗 4% 进第 2 道，拿它当「不过闸门」的道不可靠。
     d, _photo, _old = build_crop_doc(os.path.join(work, "cand.vectorcraft"), work, sample=FAINT3, sample2=[])
-    rc, out, err = _crop_to_wb(d, _FakeVC2(d), "--gel-size", gp, "--lanes", lanes_file("lanes.json", [3, 1]))
-    _check(rc == 0, "crop-to-workbench 失败（rc=%r, stderr=%r）" % (rc, err[:500]))
+    rc, out, err = _crop_to_lanes(d, _FakeVC2(d), "--gel-size", gp, "--lanes", lanes_file("lanes.json", [3, 1]))
+    _check(rc == 0, "crop-to-lanes 失败（rc=%r, stderr=%r）" % (rc, err[:500]))
+    _rc_t, _out_t, _err_t = _to_transform(d, _FakeVC(d))
+    _check(_rc_t == 0, "lanes-to-transform 失败（rc=%r, stderr=%r）" % (_rc_t, _err_t[:500]))
     meta = _readback(d)[1]
     _check(meta.get("marker_lanes") == [3, 1] and meta.get("marker_lane") == 3,
            "lanes.json 的 marker_lanes 没进 ep-meta：%r / marker_lane=%r" % (meta.get("marker_lanes"), meta.get("marker_lane")))
@@ -1039,9 +1087,9 @@ def test_first_detection_tries_configured_candidates(work):
            "赢家该是过闸门的泳道 1：marker_lane=%r / confidence=%r"
            % (meta.get("marker_lane"), meta.get("marker_confidence")))
     _check(meta.get("marker_lanes") == [3, 1], "检出把候选串改掉了：%r" % (meta.get("marker_lanes"),))
-    left, right = model["lanes"][0]["left_cm"], model["lanes"][0]["right_cm"]
+    xl, xr = warp.lane_x_intervals(model["lanes"])[0]
     for _nm, _y, x0, x1 in _band_lines(vc_file.read(d)[0]["document"]):
-        _check(abs(x0 - (left - workbench.GRAB_CM)) < 0.02 and abs(x1 - (right + workbench.GRAB_CM)) < 0.02,
+        _check(abs(x0 - (xl - workbench.GRAB_CM)) < 0.02 and abs(x1 - (xr + workbench.GRAB_CM)) < 0.02,
                "band 线没铺在赢家泳道 1 上：%r" % (_band_lines(vc_file.read(d)[0]["document"]),))
     # 检出过之后：只认 marker_lane（1），不再试第 3 道；同结果重跑 0 改动
     fake = _FakeVC(d)
@@ -1053,8 +1101,10 @@ def test_first_detection_tries_configured_candidates(work):
     #     选断崖比值最好的那条（第 2 道），低置信，照常执行
     d2, _p2, _o2 = build_crop_doc(os.path.join(work, "nobody.vectorcraft"), work,
                                   marker=MARK_FLAT, sample=[], sample2=[])
-    rc, out, err = _crop_to_wb(d2, _FakeVC2(d2), "--gel-size", gp, "--lanes", lanes_file("lanes2.json", [2, 3]))
-    _check(rc == 0, "crop-to-workbench 失败（rc=%r, stderr=%r）" % (rc, err[:500]))
+    rc, out, err = _crop_to_lanes(d2, _FakeVC2(d2), "--gel-size", gp, "--lanes", lanes_file("lanes2.json", [2, 3]))
+    _check(rc == 0, "crop-to-lanes 失败（rc=%r, stderr=%r）" % (rc, err[:500]))
+    _rc_t, _out_t, _err_t = _to_transform(d2, _FakeVC(d2))
+    _check(_rc_t == 0, "lanes-to-transform 失败（rc=%r, stderr=%r）" % (_rc_t, _err_t[:500]))
     rc, out, err = _marker(d2, _FakeVC(d2))
     _check(rc == 0, "全不过闸门不该拒绝（rc=%r, stderr=%r）" % (rc, err[:500]))
     _check("没有一条候选道过闸门" in out and "没有一条 marker 候选道过闸门" in out, "没说明兜底与低置信：%r" % (out[:700],))
@@ -1065,8 +1115,10 @@ def test_first_detection_tries_configured_candidates(work):
 
     # (c) 点名 --lane：不试别的道
     d3, _p3, _o3 = build_crop_doc(os.path.join(work, "named.vectorcraft"), work)
-    rc, out, err = _crop_to_wb(d3, _FakeVC2(d3), "--gel-size", gp, "--lanes", lanes_file("lanes3.json", [1, 2]))
-    _check(rc == 0, "crop-to-workbench 失败（rc=%r, stderr=%r）" % (rc, err[:500]))
+    rc, out, err = _crop_to_lanes(d3, _FakeVC2(d3), "--gel-size", gp, "--lanes", lanes_file("lanes3.json", [1, 2]))
+    _check(rc == 0, "crop-to-lanes 失败（rc=%r, stderr=%r）" % (rc, err[:500]))
+    _rc_t, _out_t, _err_t = _to_transform(d3, _FakeVC(d3))
+    _check(_rc_t == 0, "lanes-to-transform 失败（rc=%r, stderr=%r）" % (_rc_t, _err_t[:500]))
     rc, out, err = _marker(d3, _FakeVC(d3), "--lane", "3")
     _check(rc == 0 and "泳道 3" in out and "候选" not in out, "--lane 点名却还在试别的道：%r" % (out[:500],))
     _check(_readback(d3)[1].get("marker_lanes") == [3], "点名后候选串应收成 [3]")
@@ -1078,7 +1130,7 @@ TESTS = [("parser_and_removed_flat_cli", test_parser_and_removed_flat_cli),
          ("lane_option_and_bad_lane", test_lane_option_and_bad_lane),
          ("lane_position_trapezoid_single_move", test_lane_position_trapezoid_single_move),
          ("sample_reset_clears_overrides", test_sample_reset_clears_overrides),
-         ("crop_to_workbench_rebuild_noop", test_crop_to_workbench_rebuild_noop),
+         ("crop_to_lanes_rebuild_noop", test_crop_to_lanes_rebuild_noop),
          ("lane_label_isolation", test_lane_label_isolation),
          ("first_detection_tries_configured_candidates", test_first_detection_tries_configured_candidates)]
 

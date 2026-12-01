@@ -7,12 +7,12 @@
 
 阶段串（`--entry` 只认这些名字）：
 
-    init-canvas → img-to-crop → crop → crop-to-workbench → lane-position → lane-label
-                → marker-band-detect → sample-band-detect → workbench-to-figure
-                → workbench-to-profile → export
+    init-canvas → img-to-crop → crop → crop-to-lanes → lane-position → lane-label
+                → lanes-to-transform → marker-band-detect → sample-band-detect
+                → transform-to-figure → transform-to-profile → export
 
-`workbench-to-figure` 排在 `workbench-to-profile` **之前**（spec `curved-lane-rectification.md` §5.1）：
-曲边泳道的 2D 拉直是否合理，用户要先用 Figure 一眼看出来；剖面 / 分子量是确认之后的事。
+`transform-to-figure` 排在 `transform-to-profile` **之前**（spec `five-canvas-quad-rectification.md`）：
+在 `03 - Transformation` 拉直并检出条带后，Figure 只用简单矩形剪切就能出图；随后 `transform-to-profile` 出剖面与分子量报告。
 
 - **绝不启动 VectorCraft**（spec §2.2）：第一步就查控制口是否在监听，没有就退 2 并打印
   `VectorCraft 没在控制口 <port> 上监听 —— 先跑 epcraft launch`；`init-canvas` 那一阶段本身离线，
@@ -33,8 +33,9 @@ from . import export as wexport
 
 
 STAGES = (
-    "init-canvas", "img-to-crop", "crop", "crop-to-workbench", "lane-position", "lane-label",
-    "marker-band-detect", "sample-band-detect", "workbench-to-figure", "workbench-to-profile", "export",
+    "init-canvas", "img-to-crop", "crop", "crop-to-lanes", "lane-position", "lane-label",
+    "lanes-to-transform", "marker-band-detect", "sample-band-detect",
+    "transform-to-figure", "transform-to-profile", "export",
 )
 
 STAGE_HELP = "、".join(STAGES)
@@ -49,13 +50,14 @@ def _handlers():
         "init-canvas": canvases.cmd_init_canvas,
         "img-to-crop": canvases.cmd_img_to_crop,
         "crop": detect.cmd_crop_detect,
-        "crop-to-workbench": wworkbench.cmd_crop_to_workbench,
+        "crop-to-lanes": wworkbench.cmd_crop_to_lanes,
         "lane-position": wworkbench.cmd_lane_position,
         "lane-label": wworkbench.cmd_lane_label,
+        "lanes-to-transform": wworkbench.cmd_lanes_to_transform,
         "marker-band-detect": wworkbench.cmd_marker_band_detect,
         "sample-band-detect": wworkbench.cmd_sample_band_detect,
-        "workbench-to-figure": transitions.cmd_workbench_to_figure,
-        "workbench-to-profile": transitions.cmd_workbench_to_profile,
+        "transform-to-figure": transitions.cmd_transform_to_figure,
+        "transform-to-profile": transitions.cmd_transform_to_profile,
         "export": _export_stage,
     }
 

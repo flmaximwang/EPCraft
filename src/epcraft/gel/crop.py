@@ -158,9 +158,10 @@ def preview(image, long_side=2000):
     return data, (Wp, Hp), W0 / float(Wp)
 
 
-def layout(frame_px, size0, preview_size, width_cm, x_right):
-    """Crop 画板的摆位（pt）。s = 每原图 px 几 pt，让框和 Workbench 上的胶面一样宽；
-    预览图 xf = [s·k, 0, 0, s·k, X, Y]（k = W0/Wp）；画板 = 预览图外扩 0.3 cm，右边贴 x_right、上边 y = 0。
+def layout(frame_px, size0, preview_size, width_cm, x_right=None, x0=0.0, y0=0.0):
+    """Crop 画板的摆位（pt）。s = 每原图 px 几 pt，让框和 Lanes 上的胶面一样宽；
+    预览图 xf = [s·k, 0, 0, s·k, X, Y]（k = W0/Wp）；画板 = 预览图外扩 0.3 cm。
+    x_right 给数值时右边贴 x_right（旧摆位兼容），否则左边缘放在 (x0, y0)。
 
     → {"artboard": (x, y, w, h), "image_xf": [...], "frame_pt": [[x, y]] × 4, "s": s}。
     frame_pt 用 read_frame 的映射的严格逆（纵向按 Hp/H0，不是 1/k），读回来就是原来的 frame_px。"""
@@ -171,8 +172,10 @@ def layout(frame_px, size0, preview_size, width_cm, x_right):
     k = W0 / float(Wp)
     m = MARGIN_CM * PT_PER_CM
     iw, ih = Wp * s * k, Hp * s * k
-    ab = (x_right - iw - 2 * m, 0.0, iw + 2 * m, ih + 2 * m)
-    X, Y = ab[0] + m, m
+    ax = (x_right - iw - 2 * m) if x_right is not None else float(x0)
+    ay = 0.0 if x_right is not None else float(y0)
+    ab = (ax, ay, iw + 2 * m, ih + 2 * m)
+    X, Y = ab[0] + m, ab[1] + m
     sk = s * k
     pts = [[X + sk * (x * Wp / float(W0)), Y + sk * (y * Hp / float(H0))] for x, y in frame_px]
     return {"artboard": ab, "image_xf": [sk, 0.0, 0.0, sk, X, Y], "frame_pt": pts, "s": s}
@@ -244,6 +247,11 @@ def read_frame(document, meta, face_aspect):
     photo_size / (width, height)。错误一次全列出（调用方前缀 `Crop：`），有错时 frame_px = None。
     框落到照片外**不算**错（crop_face 照 render 的规矩 clamp）。"""
     if not any(ab.get("name") == "Crop" for ab in document.get("artboards") or []):
+        return None, []
+    has_crop_objs = any(
+        _objects(lay) for lay in document.get("layers") or []
+        if lay.get("name") in ("photo", "crop"))
+    if not (meta or {}).get("crop") and not has_crop_objs:
         return None, []
     errs = []
     crop = (meta or {}).get("crop") or {}

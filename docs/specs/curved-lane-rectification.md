@@ -1,6 +1,6 @@
 # Spec: Curved-Lane 2D Rectification & Anchor-Bounded Workbench
 
-Status: **Proposed (design finalized via grilling; pending implementation)**
+Status: **Implemented (rectification geometry & 5-canvas flow superseded by `docs/specs/five-canvas-quad-rectification.md`)**
 Date: 2026-12-01
 Scope: `epcraft` Workbench geometry, VectorCraft path representation, 2D lane rectification, Figure-first transitions, Profiles/MW, and Jacobian-compensated Densitometry.
 

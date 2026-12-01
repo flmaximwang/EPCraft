@@ -2,14 +2,14 @@
 # -*- coding: utf-8 -*-
 """canvases —— 画板之间的两个「创建」过渡：`canvas init-canvas` 与 `canvas img-to-crop`。
 
-    canvas init-canvas DOC        离线建一份含四块空画板的新文档（**不启动 app**、拒绝覆盖）
+    canvas init-canvas DOC        离线建一份含五个空画板的新文档（**不启动 app**、拒绝覆盖）
     canvas img-to-crop IMAGE --doc DOC
                                   把照片放到 Crop 画板（要求该文档**已在标签页打开**）
 
-两者的写集就是 spec `canvas-pipeline.md` §6 前两行：
+两者的写集就是 spec `five-canvas-quad-rectification.md` §3.2 的前两行：
 
-    init-canvas   四块画板（Figure / Workbench / Profiles / Crop，按这个顺序）+ 全部 workbench.LAYERS
-                  + 空 ep-meta；不碰任何画板内容；离线
+    init-canvas   五个画板（Crop / Lanes / Transformation / Figure / Profiles，按这个顺序）
+                  + 全部 workbench.LAYERS + 空 ep-meta；不碰任何画板内容；离线
     img-to-crop   photo 图层 + Crop 画板 rect + ep-meta{photo, photo_sha1, gel, preset, dpi}；
                   **不碰** crop 框（那是 `crop detect` 的事）、也不碰其它画板
 
@@ -27,12 +27,13 @@ from ..gel import crop as crop_geom
 from ..gfx.magick import identify
 from . import config as wconfig
 from . import document as wdoc
+from . import layout
 
 
 # ---------------------------------------------------------------- init-canvas
 
 def cmd_init_canvas(args):
-    """`epcraft canvas init-canvas DOC`：建四块空画板 + 全部图层 + 空 ep-meta。离线。"""
+    """`epcraft canvas init-canvas DOC`：建五个空画板 + 全部图层 + 空 ep-meta。离线。"""
     path = os.path.abspath(args.doc)
     if os.path.lexists(path):
         raise RuntimeError("文档已存在：%s —— init-canvas 不覆盖（换个文件名，或删掉它再建）" % path)
@@ -44,15 +45,14 @@ def cmd_init_canvas(args):
     document = builder["top"]["document"]
     workbench.make_layers(builder)
 
-    # 画板顺序固定：0 Figure（导出）、1 Workbench、2 Profiles（右）、3 Crop（左）
-    w, h, gap = wdoc.BOARD_W, wdoc.BOARD_H, wdoc.BOARD_GAP
-    vc_file.add_artboard(builder, "Figure", 0.0, h + gap, w, h)
-    vc_file.add_artboard(builder, "Workbench", 0.0, 0.0, w, h)
-    vc_file.add_artboard(builder, "Profiles", w + gap, 0.0, w, h)
-    vc_file.add_artboard(builder, "Crop", -(w + gap), 0.0, w, h)
+    # 画板顺序固定（文件里的顺序即编号 01–05）：左列 Crop → Lanes → Transformation → Figure
+    # 竖排，Profiles 贴在左列最宽画板右侧；尺寸都用 DEFAULT_SIZE（pt）
+    rects = layout.layout_rects({name: layout.DEFAULT_SIZE for name in layout.BOARDS})
+    for name in layout.BOARDS:
+        vc_file.add_artboard(builder, name, *rects[name])
 
     vc_file.lay_children(vc_file.layer_by_name(document, wdoc.META_LAYER)).append(vc_file.text(
-        builder, wdoc.META_NAME, 0.0, h + 12.0, "{}", size=4, justify="Left"))
+        builder, wdoc.META_NAME, 0.0, layout.DEFAULT_SIZE[1] + 12.0, "{}", size=4, justify="Left"))
     meta = {"dpi": dpi}
     if getattr(args, "pipeline_photo", None):
         meta["pipeline_photo"] = args.pipeline_photo
@@ -61,7 +61,7 @@ def cmd_init_canvas(args):
         wdoc.commit_document(None, builder, path, create=True)
     except FileExistsError:
         raise RuntimeError("文档已存在：%s —— init-canvas 不覆盖" % path) from None
-    print("建好四块空画板：%s（%s）" % (" / ".join(wdoc.BOARDS), path))
+    print("建好五个空画板：%s（%s）" % (" / ".join(layout.BOARDS), path))
     print("下一步：`epcraft launch %s` 打开它，再跑 `epcraft canvas img-to-crop <照片> --doc %s`" % (path, path))
     return 0
 
@@ -110,6 +110,7 @@ def cmd_img_to_crop(args):
                             place["image_xf"][4], place["image_xf"][5], place["image_xf"][0])
         wdoc.replace_layer_objects(builder, "photo", [img])
         wdoc.set_board_rect(builder, "Crop", place["artboard"])
+        layout.reflow(builder)
     crop.update(photo_size=size0, photo_sha1=photo_sha1,
                 stage1=wconfig.stage1_record(detect_args, preset))
     meta = dict(old, dpi=dpi, photo=image, photo_sha1=photo_sha1, gel=gel,
@@ -125,7 +126,7 @@ def cmd_img_to_crop(args):
           % (os.path.basename(image), dpi, lane_count, float(preset["lane_pitch_cm"]),
              float(preset["width_cm"]), float(preset["height_cm"])))
     print("下一步：`epcraft crop detect %s`（自动放框），或在 VectorCraft 里手工摆 Crop 框然后"
-          "跑 `epcraft canvas crop-to-workbench %s`" % (path, path))
+          "跑 `epcraft canvas crop-to-lanes %s`" % (path, path))
     return 0
 
 

@@ -1,18 +1,19 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""canvas_cli.py —— 公开 `epcraft` 的 argparse 骨架（spec `docs/specs/canvas-pipeline.md` §4）。
+"""canvas_cli.py —— 公开 `epcraft` 的 argparse 骨架（spec `docs/specs/five-canvas-quad-rectification.md` §3）。
 
 本模块只注册命令树与参数；每个阶段的实现都在 `stages.py`，`epcraft pipeline` 复用同一批
 处理函数，所以「一条命令跑到底」与「单阶段命令」走的是同一份代码。
 
     epcraft launch [DOC] [--port]
     epcraft pipeline TARGET [--out] [--mode] [--entry]
-    epcraft canvas {init-canvas,img-to-crop,crop-to-workbench,workbench-to-profile,workbench-to-figure}
+    epcraft canvas {init-canvas,img-to-crop,crop-to-lanes,lanes-to-transform,transform-to-figure,transform-to-profile}
     epcraft crop {detect,probe}
-    epcraft workbench {lane-position,lane-label,marker-band-detect,sample-band-detect}
+    epcraft lanes {lane-position,lane-label}
+    epcraft transform {marker-band-detect,sample-band-detect}
     epcraft profile / epcraft figure      空组，为后续扩展留位置
-    epcraft export DOC --canvas {crop,workbench,profile,figure,all} [--format png|json]
-    epcraft import DOC --canvas {crop,workbench} --input PATH
+    epcraft export DOC --canvas {crop,lanes,transform,profile,figure,all} [--format png|json]
+    epcraft import DOC --canvas {crop,lanes} --input PATH
 
 业务错误统一抛 RuntimeError / OSError / ValueError，由 `gel_photo.main` 打一行 `[!] …` 并返回 2。
 """
@@ -77,7 +78,7 @@ def add_commands(sub, probe=None):
     _port(lp)
     lp.set_defaults(func=cmd_launch)
 
-    pn = sub.add_parser("pipeline", help="从 --entry 一路跑到终点（阶段名与 canvas/crop/workbench 同名）")
+    pn = sub.add_parser("pipeline", help="从 --entry 一路跑到终点（阶段名与 canvas/crop/lanes/transform 同名）")
     pn.add_argument("target", help="照片（init-canvas 入口）或 fig.vectorcraft（其后各入口）")
     pn.add_argument("--out", help="init-canvas 的 .vectorcraft 输出（默认照片同目录同 stem）")
     pn.add_argument("--mode", default="label", help="管线模式（当前只有 label）")
@@ -103,7 +104,7 @@ def add_commands(sub, probe=None):
 
     cv = sub.add_parser("canvas", help="画板创建与画板间搬运")
     cvs = cv.add_subparsers(dest="action", required=True)
-    p = cvs.add_parser("init-canvas", help="离线建一份含四块空画板的新文档（不启动 app）")
+    p = cvs.add_parser("init-canvas", help="离线建一份含五块空画板的新文档（不启动 app）")
     p.add_argument("doc", help="要新建的 fig.vectorcraft（已存在则拒绝）")
     p.add_argument("--dpi", type=int, default=300, help="导出 dpi（默认 300）")
     p.set_defaults(func=stages.cmd_init_canvas)
@@ -114,8 +115,8 @@ def add_commands(sub, probe=None):
     _port(p)
     gel_session.add_detect_args(p)
     p.set_defaults(func=stages.cmd_img_to_crop, longest=None, cue=None, no_rotate=None)
-    p = _doc_stage(cvs, "crop-to-workbench", "按 Crop 框裁胶并种子化 Workbench",
-                   stages.cmd_crop_to_workbench)
+    p = _doc_stage(cvs, "crop-to-lanes", "按 Crop 框裁胶并种子化 02 - Lanes",
+                   stages.cmd_crop_to_lanes)
     p.add_argument("--gel-size", help="胶体预设 JSON（ep-meta 里没记预设时给）")
     p.add_argument("--gel-cm", help="覆盖预设宽高，如 8.6x6.25")
     p.add_argument("--gel-lanes", type=int, default=None, help="照片只含 N 条泳道时给 N")
@@ -127,10 +128,12 @@ def add_commands(sub, probe=None):
                    help="Profiles 版式（缺省用 ep-meta.profiles_layout，默认 stack）")
     p.add_argument("--label-angle", type=float, default=None, help="泳道名角度（度）")
     p.add_argument("--marker-label-angle", type=float, default=None, help="marker 标签角度（度）")
-    _doc_stage(cvs, "workbench-to-profile", "从 Workbench 重建 Profiles",
-               stages.cmd_workbench_to_profile)
-    _doc_stage(cvs, "workbench-to-figure", "从 Workbench 重建 Figure（只保留泳道内部）",
-               stages.cmd_workbench_to_figure)
+    _doc_stage(cvs, "lanes-to-transform", "对 02 - Lanes 分段单应拉直并生成 03 - Transformation",
+               stages.cmd_lanes_to_transform, dpi=False)
+    _doc_stage(cvs, "transform-to-profile", "从 03 - Transformation 重建 05 - Profiles",
+               stages.cmd_transform_to_profile)
+    _doc_stage(cvs, "transform-to-figure", "从 03 - Transformation 重建 04 - Figure（简单矩形剪切）",
+               stages.cmd_transform_to_figure)
 
     cr = sub.add_parser("crop", help="Crop 画板自身的操作")
     crs = cr.add_subparsers(dest="action", required=True)
@@ -143,9 +146,9 @@ def add_commands(sub, probe=None):
     if probe is not None:
         probe(crs)
 
-    wb = sub.add_parser("workbench", help="Workbench 画板自身的操作（每个命令只动自己那一层）")
-    wbs = wb.add_subparsers(dest="action", required=True)
-    p = wbs.add_parser("lane-position", help="放置/重算泳道分隔线（auto 或 manual）")
+    ln_grp = sub.add_parser("lanes", help="02 - Lanes 画板自身的操作（分隔线与标签/trim）")
+    lns = ln_grp.add_subparsers(dest="action", required=True)
+    p = lns.add_parser("lane-position", help="放置/重算泳道分隔线（auto 或 manual）")
     p.add_argument("doc", help="fig.vectorcraft")
     p.add_argument("--mode", choices=("auto", "manual"), default="auto",
                    help="auto = 按加样孔/孔距重算；manual = 用 --positions/--move/--line")
@@ -155,7 +158,7 @@ def add_commands(sub, probe=None):
     p.add_argument("--gel-size", help="auto 模式重新种子时用的胶体预设（缺省用 ep-meta.preset）")
     _port(p)
     p.set_defaults(func=stages.cmd_lane_position)
-    p = wbs.add_parser("lane-label", help="同步泳道数字 / 名称 / trimmed 标记（不动分隔线）")
+    p = lns.add_parser("lane-label", help="同步泳道数字 / 名称 / trimmed 标记（不动分隔线）")
     p.add_argument("doc", help="fig.vectorcraft")
     p.add_argument("--lanes", help="泳道名配置 JSON")
     p.add_argument("--trim-lanes", help="不进 Figure 的泳道号，如 1,14-15")
@@ -167,14 +170,17 @@ def add_commands(sub, probe=None):
     p.add_argument("--marker-label-angle", type=float, default=None, help="marker 标签角度（度）")
     _port(p)
     p.set_defaults(func=stages.cmd_lane_label)
-    p = wbs.add_parser("marker-band-detect", help="重检 marker 梯子（只动 marker bands）")
+
+    tr_grp = sub.add_parser("transform", help="03 - Transformation 画板自身的操作（检带）")
+    trs = tr_grp.add_subparsers(dest="action", required=True)
+    p = trs.add_parser("marker-band-detect", help="在拉直图上重检 marker 梯子（只动 marker bands）")
     p.add_argument("doc", help="fig.vectorcraft")
     p.add_argument("--markers", help="marker 配置或预设库 JSON")
     p.add_argument("--preset", help="预设编号或关键字")
     p.add_argument("--lane", type=int, metavar="N", help="用第 N 条泳道当 marker 道")
     _port(p)
     p.set_defaults(func=stages.cmd_marker_band_detect)
-    p = wbs.add_parser("sample-band-detect", help="重叫样品带（只动 sample bands）")
+    p = trs.add_parser("sample-band-detect", help="在拉直图上重叫样品带（只动 sample bands）")
     p.add_argument("doc", help="fig.vectorcraft")
     p.add_argument("--reset-peaks", nargs="*", type=int, default=None, metavar="N",
                    help="清掉这些道的样品带 override（给空 = 全部）")
@@ -182,15 +188,15 @@ def add_commands(sub, probe=None):
     p.set_defaults(func=stages.cmd_sample_band_detect)
 
     # Profiles / Figure 没有需要手动调整的内容：保留空组，为后续扩展留位置。
-    for name, help_text in (("profile", "Profiles 画板（由 canvas workbench-to-profile 生成）"),
-                            ("figure", "Figure 画板（由 canvas workbench-to-figure 生成）")):
+    for name, help_text in (("profile", "Profiles 画板（由 canvas transform-to-profile 生成）"),
+                            ("figure", "Figure 画板（由 canvas transform-to-figure 生成）")):
         grp = sub.add_parser(name, help=help_text)
         grp.add_subparsers(dest="action", required=True)
 
     ex = sub.add_parser("export", help="按画板把文档导出为 PNG 或 JSON")
     ex.add_argument("doc", help="fig.vectorcraft")
     ex.add_argument("--canvas", default="figure", dest="canvas_name",
-                    choices=("crop", "workbench", "profile", "figure", "all"),
+                    choices=("crop", "lanes", "transform", "profile", "figure", "all"),
                     help="导出哪块画板（默认 figure）")
     ex.add_argument("--format", default="png", choices=("png", "json"), help="输出格式（默认 png）")
     ex.add_argument("--out", help="输出文件或目录")
@@ -199,9 +205,9 @@ def add_commands(sub, probe=None):
     _port(ex)
     ex.set_defaults(func=stages.cmd_export)
 
-    im = sub.add_parser("import", help="把 JSON 写回 crop 或 workbench 画板（不触下游）")
+    im = sub.add_parser("import", help="把 JSON 写回 crop 或 lanes 画板（不触下游）")
     im.add_argument("doc", help="fig.vectorcraft")
-    im.add_argument("--canvas", required=True, dest="canvas_name", choices=("crop", "workbench"),
+    im.add_argument("--canvas", required=True, dest="canvas_name", choices=("crop", "lanes"),
                     help="写回哪块画板")
     im.add_argument("--input", required=True, metavar="PATH", help="export --format json 写出的 JSON")
     _port(im)

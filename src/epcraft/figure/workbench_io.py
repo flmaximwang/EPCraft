@@ -493,17 +493,17 @@ def _path_spec(layer, name, points, rgb, width):
 def _valid_ticks(document, model):
     """文档里归 agent 管的 sample band 刻度 → [(lane, y_cm, x_cm)]（marker / 道外的由 foreign 保留）。
 
-    按刻度**自己那一行**的边界归道（与 build_export / workbench.lane_at 的 y_cm 口径一致）：
-    斜边 / 曲边泳道在胶面下半的道号不会因顶行的位置判错。"""
+    若文档已有 `03 - Transformation` 上的 `transformed gel`，按直列 x_interval 归道；否则按 02 - Lanes 归道。"""
     out = []
+    transformed = vc_file.transformed_gel_node(document) is not None
     for x, y, _node in workbench.sample_ticks(document):
-        lane = workbench.lane_at(model, x, y)
+        lane = workbench.lane_at(model, x, y, transformed=transformed)
         if lane is not None and lane != model["marker_lane"]:
             out.append((lane, round(float(y), 4), round(float(x), 4)))
     return sorted(out)
 
 
-def _tick_specs(lanes, ticks, height_cm=None):
+def _tick_specs(lanes, ticks, height_cm=None, x_intervals=None):
     specs = []
     by_lane = {}
     for lane, y in ticks:
@@ -511,7 +511,8 @@ def _tick_specs(lanes, ticks, height_cm=None):
     for lane in sorted(by_lane):
         ln = lanes[lane - 1]
         for k, y in enumerate(sorted(by_lane[lane]), 1):
-            cx = workbench.lane_centre_at(ln, y, height_cm)        # 刻度在它那一行的中点
+            cx = ((x_intervals[lane - 1][0] + x_intervals[lane - 1][1]) / 2.0
+                  if x_intervals is not None else workbench.lane_centre_at(ln, y, height_cm))
             specs.append(_line_spec("sample bands", "peak %d.%d" % (lane, k),
                                     (cx - 0.08, y), (cx + 0.08, y), (0.1, 0.6, 0.1), workbench.LINE_W))
     return specs
@@ -543,12 +544,12 @@ def _trim_equal(current, lanes, X, Y, height_cm=None):
     return True
 
 
-def _band_specs(lanes, marker_lane, bands, height_cm=None):
+def _band_specs(lanes, marker_lane, bands, height_cm=None, x_interval=None):
     ml = lanes[marker_lane - 1]
     out = []
     for b in bands:
         y = b["y_cm"]
-        a, z = workbench.lane_bounds(ml, y, height_cm)            # band 线横跨它自己那一行
+        a, z = x_interval if x_interval is not None else workbench.lane_bounds(ml, y, height_cm)
         out.append(_line_spec("marker bands", "band %g" % b["mw"],
                               (a - workbench.GRAB_CM, y), (z + workbench.GRAB_CM, y),
                               workbench.RGB["band"], workbench.LINE_W))
@@ -576,10 +577,22 @@ def plan_import(document, model, data):
     gx, gy = vc_file.doc_origin(document)
     X = lambda cm: gx + cm * PT                             # noqa: E731
     Y = lambda cm: gy + cm * PT                             # noqa: E731
+    t_origin = (vc_file.transformed_origin(document)
+                if vc_file.transformed_gel_node(document) is not None else None)
+    if t_origin is not None:
+        tx, ty = t_origin
+        TX = lambda cm: tx + cm * PT                        # noqa: E731
+        TY = lambda cm: ty + cm * PT                        # noqa: E731
+    else:
+        TX, TY = X, Y
     lanes = data["lanes"]
     bands = data["bands"]
     marker_lane = data["marker_lane"]
     GH = data["gel"]["height_cm"]
+    x_ints = None
+    if t_origin is not None:
+        from ..gel import warp
+        x_ints = warp.lane_x_intervals(lanes)
 
     # ---- 分隔线：按顶锚点 x 排序；每条都写成纯锚点折线（无 live），锚点数原样保留
     lnodes = sorted(_path_nodes(document, "lanes"), key=_top_x)
@@ -614,20 +627,21 @@ def plan_import(document, model, data):
 
     # ---- marker 带线：位置或 MW 变了就整组重建（线很短，重建比逐条配对稳）
     bnodes = sorted(_path_nodes(document, "marker bands"), key=lambda n: _mid(n)[1])
-    want_b = _band_specs(lanes, marker_lane, bands, GH)
+    want_b = _band_specs(lanes, marker_lane, bands, GH,
+                         x_interval=x_ints[marker_lane - 1] if x_ints is not None else None)
     same_b = len(bnodes) == len(want_b)
     if same_b:
         for n, sp in zip(bnodes, want_b):
             ((ax, ay), (bx, by)) = vc_file.line_ends(n)
             if n.get("name") != sp["name"] or not (
-                    _same_pt((ax, ay), (X(sp["a"][0]), Y(sp["a"][1])))
-                    and _same_pt((bx, by), (X(sp["b"][0]), Y(sp["b"][1])))):
+                    _same_pt((ax, ay), (TX(sp["a"][0]), TY(sp["a"][1])))
+                    and _same_pt((bx, by), (TX(sp["b"][0]), TY(sp["b"][1])))):
                 same_b = False
                 break
     if not same_b:
         ops += [{"op": "delete", "id": n["id"]} for n in bnodes]
         for sp in want_b:
-            ops.append({"op": "create", "layer": "marker bands", "spec": _spec_pt(sp, X, Y)})
+            ops.append({"op": "create", "layer": "marker bands", "spec": _spec_pt(sp, TX, TY)})
         lines.append("marker 带：%d 条（重建：%s）" % (len(bands), "，".join(
             "band %g @ %.2f" % (b["mw"], b["y_cm"]) for b in bands)))
 
@@ -650,7 +664,8 @@ def plan_import(document, model, data):
     if sample is not None:
         desired = [(t["lane"], t["y_cm"]) for t in sample]
         current = _valid_ticks(document, model)
-        centres = [_top_centre(ln) for ln in lanes]              # 胶顶那行，与刻度落位同口径
+        centres = ([(xa + xb) / 2.0 for xa, xb in x_ints] if x_ints is not None
+                   else [_top_centre(ln) for ln in lanes])
         want = [(lane, y) for lane, y in desired]
         have = [(lane, y) for lane, y, _x in current]
         changed = sorted(want) != sorted(have) or any(
@@ -668,15 +683,17 @@ def plan_import(document, model, data):
                 for n in vc_file.lay_children(layer_sb):
                     if n["id"] not in foreign:
                         ops.append({"op": "delete", "id": n["id"]})
-            for sp in _tick_specs(lanes, desired, GH):
-                ops.append({"op": "create", "layer": "sample bands", "spec": _spec_pt(sp, X, Y)})
+            for sp in _tick_specs(lanes, desired, GH, x_intervals=x_ints):
+                ops.append({"op": "create", "layer": "sample bands", "spec": _spec_pt(sp, TX, TY)})
             lines.append("样品带刻度：%d 条" % len(desired))
         if _valid_peak_auto(model.get("meta") or {}):
             smodel = {"gel": data["gel"], "lanes": lanes, "bands": bands,
                       "marker_lane": marker_lane, "meta": dict(model.get("meta") or {})}
-            ticks = [(workbench.lane_centre_at(lanes[lane - 1], float(y), GH), float(y), None)
+            ticks = [(((x_ints[lane - 1][0] + x_ints[lane - 1][1]) / 2.0) if x_ints is not None
+                      else workbench.lane_centre_at(lanes[lane - 1], float(y), GH), float(y), None)
                      for lane, y in desired]
-            overrides, _w = gel_session.peak_override_state(smodel, ticks, reset_lanes=())
+            overrides, _w = gel_session.peak_override_state(
+                smodel, ticks, reset_lanes=(), transformed=x_ints is not None)
             data = dict(data, _peak_overrides=overrides)
 
     # ---- 名字 / ep-meta：重定 lane_names、prev_centres_cm、bands（低置信只进不出）
@@ -785,18 +802,18 @@ def cmd_import(args):
 
 
 # ---------------------------------------------------------------- CLI（canvas_cli 负责注册；这里给旧式/自检用）
-def add_parsers(workbench_sub, sync=None):
+def add_parsers(lanes_sub, sync=None):
     """旧式路径的注册入口（canvas_cli 不用它）；sync 同 cmd_import 的 args.sync。"""
-    we = workbench_sub.add_parser("export", help="把 Workbench 的泳道/带数据导出为带版本的 JSON")
+    we = lanes_sub.add_parser("export", help="把 02 - Lanes 的泳道/带数据导出为带版本的 JSON")
     we.add_argument("doc")
     we.add_argument("--out", help="JSON 输出路径（省略 = stdout）")
     we.add_argument("--port", type=int, default=7797)
     we.set_defaults(func=cmd_export)
-    wi = workbench_sub.add_parser("import", help="从 JSON 恢复 Workbench 数据并校验后再写入")
+    wi = lanes_sub.add_parser("import", help="从 JSON 恢复 02 - Lanes 数据并校验后再写入")
     wi.add_argument("doc")
     wi.add_argument("--input", required=True)
     wi.add_argument("--no-sync", action="store_true")
     wi.add_argument("--dpi", type=int, default=300)
     wi.add_argument("--port", type=int, default=7797)
     wi.set_defaults(func=cmd_import, sync=sync)
-    return workbench_sub
+    return lanes_sub

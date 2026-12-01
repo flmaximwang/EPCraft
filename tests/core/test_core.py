@@ -30,6 +30,7 @@ from epcraft.gel import wells as well_grid
 from epcraft.figure import figure
 from epcraft.vc import doc_edit
 from epcraft.figure import workbench_io
+from epcraft.workflow import layout as wlayout
 
 
 def _import_direction_errors():
@@ -454,7 +455,7 @@ def run():
         path = vc_file.write(doc, os.path.join(td, "t.vectorcraft"))
         top, blobs = vc_file.read(path)
         d = top["document"]
-        assert [a["name"] for a in d["artboards"]] == ["Figure", "Workbench", "Profiles"], d["artboards"]
+        assert [a["name"] for a in d["artboards"]] == ["Figure", "Lanes", "Profiles"], d["artboards"]
         assert d["artboards"][1]["rect"] == {"x0": 340.0, "y0": 0.0, "x1": 640.0, "y1": 200.0}
         assert [l["name"] for l in d["layers"]] == ["gel", "lanes", "labels", "ep-meta"]
         assert vc_file.layer_flags(vc_file.layer_by_name(d, "gel")) == (True, True, True)
@@ -1210,9 +1211,13 @@ def run():
     assert all(b - a >= 1.5 - 1e-9 for a, b in zip(got, got[1:])), got
     ok += 1
 
-    # 72) render 出的文档（V5）：画板顺序 Figure/Workbench/Profiles，Figure 在 Workbench 下面不重叠；
-    #     每条有名字的泳道一条标签、居中在泳道上；marker 标签不互相压、各贴在自己的带旁；
-    #     页边 ≥ 最小留白；plan_sync 在刚生成的文档上 → 0 个操作（幂等）；两种 Profiles 版式都能出。
+    # 72) render 出的文档（five-canvas spec §2）：画板固定五块、顺序 Crop/Lanes/Transformation/Figure/Profiles；
+    #     左列 Crop/Lanes/Transformation/Figure 全在 x=0、依次向下隔 BOARD_GAP 不重叠，Profiles 贴着最宽的
+    #     左列右边；crop=None 时 Crop 照样在 (0,0)、大小是 DEFAULT_SIZE；03 - Transformation 的 transformed
+    #     图层里是拉直图 transformed gel、analysis 里再有 t-tag n，刻度也在它上面；Figure 的 gel seg k 是
+    #     引用同一张拉直图的简单矩形 clip（高 = H_out）；每条有名字的泳道一条标签、居中在泳道上；marker
+    #     标签不互相压、各贴在自己的带旁；页边 ≥ 最小留白；从文档读回的模型再 plan_sync → 0 个操作
+    #     （幂等）；两种 Profiles 版式都能出。
     with tempfile.TemporaryDirectory() as td:
         gp = os.path.join(td, "gel.png")
         rows5 = [1.0, 1.2, 1.4, 2.3, 3.1]
@@ -1226,10 +1231,58 @@ def run():
             doc5 = figure.build_document(m5, rep5, png5, "t", layout=lay)
             top5, _b = vc_file.loads(vc_file.dumps(doc5))
             d5 = top5["document"]
-            assert [a["name"] for a in d5["artboards"]] == ["Figure", "Workbench", "Profiles"]
-            fig_r, wb_r = d5["artboards"][0]["rect"], d5["artboards"][1]["rect"]
-            assert fig_r["y0"] >= wb_r["y1"] + figure.BOARD_GAP - 1e-6, (fig_r, wb_r)
-            ops5, _meta = figure.plan_sync(d5, m5, rep5, layout=lay)
+            ab5 = {a["name"]: a["rect"] for a in d5["artboards"]}
+            assert list(ab5) == list(wlayout.BOARDS), list(ab5)
+            stack = [ab5[nm] for nm in wlayout.BOARDS[:-1]]
+            assert all(r["x0"] == 0.0 for r in stack), stack
+            for up, down in zip(stack, stack[1:]):
+                assert abs(down["y0"] - (up["y1"] + wlayout.BOARD_GAP)) < 1e-6, (up, down)
+            assert abs(ab5["Profiles"]["x0"] - (max(r["x1"] for r in stack) + wlayout.BOARD_GAP)) < 1e-6
+            assert ab5["Profiles"]["y0"] == 0.0, ab5["Profiles"]
+            assert figure.BOARD_GAP == wlayout.BOARD_GAP
+            crop_r = stack[0]
+            assert (crop_r["x1"] - crop_r["x0"], crop_r["y1"] - crop_r["y0"]) == wlayout.DEFAULT_SIZE, \
+                "crop=None 时 Crop 画板不在 (0,0) 的默认大小"
+            # 03 - Transformation：transformed 图层里是拉直图 transformed gel；analysis 里再有 t-tag n
+            tgel = vc_file.transformed_gel_node(d5)
+            assert tgel is not None and tgel["kind"]["key"] in top5["images"], tgel
+            assert [n["name"] for n in vc_file.lay_children(vc_file.layer_by_name(d5, "transformed"))] == \
+                ["transformed gel"]
+            an5 = vc_file.lay_children(vc_file.layer_by_name(d5, "analysis"))
+            assert [n["name"] for n in an5 if (n.get("name") or "").startswith("t-tag ")] == \
+                ["t-tag %d" % i for i in range(1, 16)], [n["name"] for n in an5]
+            tr_r = ab5["Transformation"]
+            for n in an5 + vc_file.lay_children(vc_file.layer_by_name(d5, "sample bands")):
+                nm = n.get("name") or ""
+                if nm.startswith("t-tag "):
+                    xs = [vc_file.text_info(n)["x"]]
+                elif nm.startswith("peak "):
+                    xs = [p[0] for p in vc_file.line_ends(n)]
+                else:
+                    continue
+                assert all(tr_r["x0"] <= x <= tr_r["x1"] for x in xs), "分析/刻度没落在 03 - Transformation 上：%s" % nm
+            meta5 = json.loads(vc_file.text_info(
+                next(n for n in vc_file.lay_children(vc_file.layer_by_name(d5, "ep-meta"))
+                     if n["name"] == "ep-meta"))["text"])
+            ints5, acc5 = [], 0.0                          # 03 的拉直坐标：道宽累加（不是源胶上的中心）
+            for wcm5 in meta5["transform"]["lane_widths_cm"]:
+                ints5.append((acc5, acc5 + wcm5))
+                acc5 += wcm5
+            # Figure：gel seg k 是引用拉直图的矩形 clip（高 = H_out），整段在图版内
+            H_out = meta5["transform"]["out_size_cm"][1]
+            segs5 = [n for n in vc_file.lay_children(vc_file.layer_by_name(d5, "gel"))
+                     if (n.get("name") or "").startswith("gel seg ")]
+            assert segs5, "Figure 上没有胶段"
+            for sg in segs5:
+                img = next(c for c in sg["kind"]["children"] if c["kind"].get("type") == "image")
+                assert img["kind"]["key"] == tgel["kind"]["key"], "胶段引用的不是 03 上的拉直图"
+                rect = next(c for c in sg["kind"]["children"] if c["kind"].get("clipping"))
+                pts5 = [a["p"] for a in rect["kind"]["path"]["subpaths"][0]["anchors"]]
+                assert abs(max(p[1] for p in pts5) - min(p[1] for p in pts5) - H_out * vc_file.PT_PER_CM) < 1e-6, sg["name"]
+                assert ab5["Figure"]["x0"] - 1e-6 <= min(p[0] for p in pts5) and \
+                    max(p[0] for p in pts5) <= ab5["Figure"]["x1"] + 1e-6, sg["name"]
+            back5, _n5 = workbench.from_document(d5)                  # sync 的口径：模型从文档读回
+            ops5, _meta = figure.plan_sync(d5, back5, profiles.analyze(back5, png5, [None] * 15), layout=lay)
             assert ops5 == [], ops5[:5]
         labs = {n["name"]: vc_file.text_info(n) for n in vc_file.lay_children(vc_file.layer_by_name(d5, "labels"))}
         lane_labs = sorted(k for k in labs if k.startswith("label lane "))
@@ -1239,20 +1292,20 @@ def run():
         gx = seg["kind"]["children"][0]["kind"]["path"]["subpaths"][0]["anchors"][0]["p"][0]
         gx_cm = _fig_seg_origin(seg)[1]                     # 段左边缘对应的源胶面 cm（spec §7 真实边界）
         for i in (1, 2, 13):
-            ln = m5["lanes"][i - 1]
-            want_x = gx + ((ln["left_cm"] + ln["right_cm"]) / 2 - gx_cm) * vc_file.PT_PER_CM
+            want_x = gx + ((ints5[i - 1][0] + ints5[i - 1][1]) / 2 - gx_cm) * vc_file.PT_PER_CM
             assert abs(labs["label lane %d" % i]["x"] - want_x) < 0.01, (i, labs["label lane %d" % i]["x"], want_x)
         mys = sorted(v["y"] for k, v in labs.items() if k.startswith("label band "))
         assert len(mys) == 5 and all(b - a >= figure.CAP * figure.MARKER_SIZE + 1.0 - 1e-6 for a, b in zip(mys, mys[1:])), mys
         assert labs["label band 10"]["text"] == "10 kD" and labs["label band 10"]["justify"] == "Right"
-        assert gx - fig_r["x0"] >= figure.MARGIN_MIN_CM * vc_file.PT_PER_CM - 1e-6
+        assert gx - ab5["Figure"]["x0"] >= figure.MARGIN_MIN_CM * vc_file.PT_PER_CM - 1e-6
     ok += 1
 
-    # 72a) render 的 Crop 画板（crop-artboard spec §3/§5）：2401×1601 的合成照片（预览 2000×1334，横竖比例
-    #      差一点点 —— 框照样是真矩形）、框转 3° → 画板 3 叫 Crop、右边贴 −BOARD_GAP；photo 层锁定不打印、
-    #      crop 层不锁不打印；照片 image/jpeg、等比到 0.5 % 以内；框四角 = crop_layout 的 frame_pt；
+    # 72a) render 的 Crop 画板（crop-artboard spec §3/§5 + five-canvas spec §2）：2401×1601 的合成照片
+    #      （预览 2000×1334，横竖比例差一点点 —— 框照样是真矩形）、框转 3° → 五块画板里的第一块叫 Crop、
+    #      左上在 (0, 0)、Lanes 在它下面隔 BOARD_GAP；photo 层锁定不打印、crop 层不锁不打印；照片
+    #      image/jpeg、等比到 0.5 % 以内；框四角 = crop_layout 的 frame_pt 且整框在 Crop 画板内；
     #      read_frame 读回 frame_px（≤ 0.01 px）无错；render 完第一次 sync = 0 个操作（ep-meta 带着 crop）；
-    #      crop=None 仍是三画板、没有 photo / crop 层、没有 JPEG。
+    #      crop=None 仍是五画板（Crop 用默认大小）、没有 photo / crop 层、没有 JPEG。
     from epcraft.gel import crop as crop_geom
     with tempfile.TemporaryDirectory() as td:
         ph = os.path.join(td, "photo.jpg")
@@ -1271,9 +1324,10 @@ def run():
         spec = {"jpeg": jpeg, "preview_size": psize, "photo_size": size0, "frame_px": frame_c}
         top_c, blobs_c = vc_file.loads(vc_file.dumps(figure.build_document(m5c, rep5, png5, "t", crop=spec)))
     d_c = top_c["document"]
-    assert [a["name"] for a in d_c["artboards"]] == ["Figure", "Workbench", "Profiles", "Crop"]
-    r_c = d_c["artboards"][3]["rect"]
-    assert abs(r_c["x1"] + figure.BOARD_GAP) < 1e-6 and r_c["y0"] == 0.0, r_c
+    assert [a["name"] for a in d_c["artboards"]] == list(wlayout.BOARDS), [a["name"] for a in d_c["artboards"]]
+    r_c = d_c["artboards"][0]["rect"]
+    assert r_c["x0"] == 0.0 and r_c["y0"] == 0.0, r_c
+    assert d_c["artboards"][1]["rect"]["y0"] >= r_c["y1"] + wlayout.BOARD_GAP - 1e-6, d_c["artboards"][1]
     assert vc_file.layer_flags(vc_file.layer_by_name(d_c, "photo")) == (True, True, False)
     assert vc_file.layer_flags(vc_file.layer_by_name(d_c, "crop")) == (True, False, False)
     ph_n = vc_file.lay_children(vc_file.layer_by_name(d_c, "photo"))
@@ -1297,12 +1351,15 @@ def run():
     assert crop_geom.frame_delta(frame_c, got_c, W5) is None
     ops_c, _meta = figure.plan_sync(d_c, back_c, profiles.analyze(back_c, png5, [None] * len(back_c["lanes"])))
     assert ops_c == [], ops_c[:4]
-    assert figure.plan_sync(d_c, m5c, rep5)[0] == []
+    assert figure.plan_sync(d_c, back_c, rep5)[0] == []               # 沿用 render 时的报告也一样：0 个操作
     d_n = vc_file.loads(vc_file.dumps(figure.build_document(copy.deepcopy(m5), rep5, png5, "t")))[0]
-    assert [a["name"] for a in d_n["document"]["artboards"]] == ["Figure", "Workbench", "Profiles"]
+    ab_n = {a["name"]: a["rect"] for a in d_n["document"]["artboards"]}
+    assert list(ab_n) == list(wlayout.BOARDS), list(ab_n)
+    assert (ab_n["Crop"]["x1"] - ab_n["Crop"]["x0"], ab_n["Crop"]["y1"] - ab_n["Crop"]["y0"]) == wlayout.DEFAULT_SIZE
+    assert ab_n["Crop"]["x0"] == 0.0 and ab_n["Crop"]["y0"] == 0.0, ab_n["Crop"]
     assert [l["name"] for l in d_n["document"]["layers"]] == [n for n, *_r in workbench.LAYERS if n not in ("photo", "crop")]
     assert {v["mime"] for v in d_n["images"].values()} == {"image/png"}
-    assert crop_geom.read_frame(d_n["document"], {}, H5 / W5) == (None, [])
+    assert crop_geom.read_frame(d_n["document"], {}, H5 / W5) == (None, []), "crop=None 的文档不该有裁切"
     ok += 1
 
     # 73) sync 往返（V5，spec §11 的脚本版，不需要 app）：在 render 的文档上模拟用户 ——
@@ -1373,7 +1430,8 @@ def run():
     c2 = vc_file.text_info(labs7["label lane 3"])["x"]
     seg1 = [n for n in vc_file.lay_children(L7["gel"]) if n["name"] == "gel seg 1"][0]
     fx, fx_cm = _fig_seg_origin(seg1)
-    assert abs(c2 - (fx + (workbench.centres(m7)[2] - fx_cm) * PTc)) < 0.01, "改过的泳道 3 标签没重新居中"
+    xi7 = figure.trans_meta(m7)[2]                     # 03 的拉直坐标（用户挪过分隔线 → 以读回模型为准）
+    assert abs(c2 - (fx + ((xi7[2][0] + xi7[2][1]) / 2 - fx_cm) * PTc)) < 0.01, "改过的泳道 3 标签没重新居中"
     ok += 1
 
     # 74) 去掉的输出与参数（V6）：--keep-lanes / --svg / --no-editor / --debug / --record 与旧 export
@@ -1537,19 +1595,20 @@ def run():
         gx_c, gy_c = (seg_c["kind"]["children"][0]["kind"]["path"]["subpaths"][0]["anchors"][0]["p"])
         w_c = figure.measure("A", figure.LANE_SIZE)[0]
         bc = text_layout.box_offsets(w_c, figure.LANE_SIZE, 90.0, "Center")
-        ln_c = m_c["lanes"][1]
+        xi_c = figure.trans_meta(m_c)[2]                       # 03 的拉直坐标（道宽累加）
         seg_c_cm = _fig_seg_origin(seg_c)[1]
-        cx_c = ((ln_c["left_cm"] + ln_c["right_cm"]) / 2.0 - seg_c_cm) * vc_file.PT_PER_CM
+        cx_c = ((xi_c[1][0] + xi_c[1][1]) / 2.0 - seg_c_cm) * vc_file.PT_PER_CM
         assert abs(lab_c["label lane 2"]["y"] + bc[3] - (gy_c - figure.LANE_GAP_PT)) < 0.01, "竖排泳道名的框底不在胶顶上方 4 pt"
         assert abs(lab_c["label lane 2"]["x"] + (bc[0] + bc[2]) / 2.0 - (gx_c + cx_c)) < 0.01, "竖排泳道名没在泳道中心"
-        fig_c = d_c["artboards"][0]["rect"]
+        fig_c = next(a["rect"] for a in d_c["artboards"] if a["name"] == "Figure")
         assert gy_c - fig_c["y0"] >= w_c + figure.LANE_GAP_PT + figure.PAD_CM * vc_file.PT_PER_CM - 1e-6, "页顶没装下竖排的字"
         wm_c = figure.measure("100 kD", figure.MARKER_SIZE)[0]
         bm_c = text_layout.box_offsets(wm_c, figure.MARKER_SIZE, 90.0, "Right")
         assert abs(lab_c["label band 100"]["x"] + bm_c[2] - (gx_c - figure.MARKER_GAP_PT)) < 0.01, "竖排 marker 标签的内边不在胶左 4 pt"
         assert fig_c["x0"] <= gx_c - figure.MARKER_GAP_PT + bm_c[0] + 1e-6, "竖排 marker 标签越出页面左边"
         assert fig_c["y0"] <= lab_c["label band 100"]["y"] + bm_c[1] + 1e-6, "竖排 marker 标签越出页面上边"
-        assert figure.plan_sync(d_c, m_c, rep_c)[0] == [], "竖排 render 完第一次 sync 却有改动"
+        back_c, _n = workbench.from_document(d_c)          # sync 的口径：模型从文档读回（含 transform）
+        assert figure.plan_sync(d_c, back_c, rep_c)[0] == [], "竖排 render 完第一次 sync 却有改动"
 
         # (c) sync：用户在 app 里把 label lane 2 转 90° → 只挪位置（不改角度），角度记进 ep-meta
         m0, _sd = workbench.from_image(png_c, 8.6, 6.25, 15, 0.52, names_c, mk_c, 1, meta={"skill": "ep-craft"})
@@ -1725,9 +1784,10 @@ def run():
     assert doc_edit.shifted(["", "M", "A", "B"], -1) == ["M", "A", "B", ""]
     ok += 1
 
-    # 122) 样品带刻度（ep-xfu.2，spec §4.2/§4.4）：render 的刻度都在 sample bands 图层（紧挨 analysis 上面、
-    #      解锁、不打印）、名字 peak n.k（k = 道内自上而下）、绿色 0.5 pt、仍以泳道中心 ±0.08 cm；marker 道
-    #      没有刻度；analysis 层 = tag n + 每道两条 edge n.k 起止边辅助线（没有 window 层了）。
+    # 122) 样品带刻度（ep-xfu.2，spec §4.2/§4.4 + five-canvas §2）：render 的刻度都在 sample bands 图层
+    #      （紧挨 analysis 上面、解锁、不打印）、名字 peak n.k（k = 道内自上而下）、绿色 0.5 pt、位置在
+    #      03 - Transformation 的拉直图上、仍以道中心 ±0.08 cm；marker 道没有刻度；analysis 层 = tag n
+    #      + t-tag n（03 上的泳道号）+ 每道两条 edge n.k 起止边辅助线（没有 window 层了）。
     #      add_workbench 的 peaks 入口同样按新图层与新名字写。
     L5 = {l["name"]: l for l in d5["layers"]}
     lay_names5 = [l["name"] for l in d5["layers"]]
@@ -1735,11 +1795,13 @@ def run():
     assert vc_file.layer_flags(L5["sample bands"]) == (True, False, False)
     an5 = vc_file.lay_children(L5["analysis"])
     tags5 = [n for n in an5 if (n.get("name") or "").startswith("tag ")]
+    ttags5 = [n for n in an5 if (n.get("name") or "").startswith("t-tag ")]
     edges5 = [n for n in an5 if (n.get("name") or "").startswith("edge ")]
     assert [n["name"] for n in tags5] == ["tag %d" % i for i in range(1, 16)], [n["name"] for n in tags5]
-    assert all(n["kind"]["type"] == "text" for n in tags5)
+    assert [n["name"] for n in ttags5] == ["t-tag %d" % i for i in range(1, 16)], [n["name"] for n in ttags5]
+    assert all(n["kind"]["type"] == "text" for n in tags5 + ttags5)
     assert [n["name"] for n in edges5] == ["edge %d.%d" % (i, k) for i in range(1, 16) for k in (1, 2)]
-    assert len(an5) == len(tags5) + len(edges5)
+    assert len(an5) == len(tags5) + len(ttags5) + len(edges5), [n["name"] for n in an5]
     ticks5 = vc_file.lay_children(L5["sample bands"])
     assert all(re.match(r"^peak \d+\.\d+$", n["name"] or "") for n in ticks5), [n["name"] for n in ticks5]
     by5 = {}
@@ -1753,15 +1815,22 @@ def run():
              for ln in rep5["lanes"] if not ln["marker"] and ln["bands"]}
     assert set(by5) == set(want5), (sorted(by5), sorted(want5))
     assert m5["marker_lane"] not in by5, "marker 道不该有样品带刻度"
-    wb5 = figure.wb_frame(d5)
     PT5 = vc_file.PT_PER_CM
+    tx5, ty5 = vc_file.transformed_origin(d5)                  # 刻度贴在 03 的拉直图上，不是 02 原胶
+    tr5 = json.loads(vc_file.text_info(
+        vc_file.lay_children(L5["ep-meta"])[0])["text"])["transform"]
+    ints5, acc5 = [], 0.0
+    for wcm5 in tr5["lane_widths_cm"]:
+        ints5.append((acc5, acc5 + wcm5))
+        acc5 += wcm5
+    centres5 = [(a + b) / 2.0 for a, b in ints5]
     for lane, rows in by5.items():
         rows.sort()
         assert [k for k, *_ in rows] == list(range(1, len(rows) + 1)), rows       # 道内自上而下编号
         ys = [y for _k, y, _x0, _x1 in rows]
         assert all(a < b for a, b in zip(ys, ys[1:])), ys
-        assert all(abs(a - (wb5["gel_y"] + y * PT5)) < 1e-6 for a, y in zip(ys, want5[lane])), (lane, ys)
-        cx5 = wb5["gel_x"] + workbench.centres(m5)[lane - 1] * PT5
+        assert all(abs(a - (ty5 + y * PT5)) < 1e-6 for a, y in zip(ys, want5[lane])), (lane, ys)
+        cx5 = tx5 + centres5[lane - 1] * PT5
         for _k, _y, x0, x1 in rows:
             assert abs(x0 - (cx5 - 0.08 * PT5)) < 1e-6 and abs(x1 - (cx5 + 0.08 * PT5)) < 1e-6, (lane, x0, x1)
     doc_w = vc_file.new_doc("w")
@@ -1834,7 +1903,9 @@ def run():
     made = [op["spec"] for op in ops_old if op["op"] == "create" and op["layer"] == "sample bands"]
     assert made and all(re.match(r"^peak \d+\.\d+$", sp["name"]) for sp in made), [sp["name"] for sp in made]
     made_an = [op["spec"] for op in ops_old if op["op"] == "create" and op["layer"] == "analysis"]
-    assert all((sp["kind"] == "text") == (sp["name"].startswith("tag ")) for sp in made_an), made_an
+    assert all((sp["kind"] == "text") == (sp["name"].startswith(("tag ", "t-tag "))) for sp in made_an), made_an
+    assert [sp["name"] for sp in made_an if sp["kind"] == "text"] == \
+        ["tag %d" % i for i in range(1, 16)] + ["t-tag %d" % i for i in range(1, 16)]
     assert [sp["name"] for sp in made_an if sp["kind"] == "line"] == \
         ["edge %d.%d" % (i, k) for i in range(1, 16) for k in (1, 2)]
     assert meta_old["peak_auto"] == pa5, meta_old.get("peak_auto")
@@ -1930,8 +2001,8 @@ def run():
         draw_ov += ["-fill", "gray(150)", "-draw", "rectangle 140,347 180,352"]   # 样品道 2：淡带 y≈3.495
         _run([MAGICK, "-size", "860x625", "xc:gray(200)"] + draw_ov + ["-depth", "8", gp_ov])
         png_ov = open(gp_ov, "rb").read()
-        mdl_ov = {"gel": {"width_cm": 8.6, "height_cm": 6.25},
-                  "lanes": [_lane(0.35, 0.85), _lane(1.35, 1.85), _lane(2.35, 2.85)],
+        mdl_ov = {"gel": {"width_cm": 8.6, "height_cm": 6.25},          # 相邻泳道共用分隔线（拉直的要求）
+                  "lanes": [_lane(0.35, 0.85), _lane(0.85, 1.85), _lane(1.85, 2.35)],
                   "bands": [{"mw": m, "y_cm": y} for m, y in zip((100.0, 50.0, 25.0, 12.5), rows_ov)],
                   "marker_lane": 1, "meta": {}}
         names_ov = ["M", "S", "X"]
@@ -2015,15 +2086,15 @@ def run():
         ok += 1
 
         # 129) Profiles 画板与 sample bands 刻度都从报告出带：道 3 空白处手加的带在 Profiles 上有
-        #      一条 band 3 标记、在 Workbench 上有一条 peak 3.1 刻度（y = 画出的 2.5 cm）。
+        #      一条 band 3 标记、在 03 - Transformation 上有一条 peak 3.1 刻度（y = 画出的 2.5 cm）。
         d_ov = vc_file.loads(vc_file.dumps(
             figure.build_document(mdl_ov, rep_x, png_ov, "t", layout="stack")))[0]["document"]
         L_ov = {l["name"]: l for l in d_ov["layers"]}
         t3 = [n for n in vc_file.lay_children(L_ov["sample bands"]) if (n.get("name") or "").startswith("peak 3.")]
         assert len(t3) == 1, [n.get("name") for n in vc_file.lay_children(L_ov["sample bands"])]
         (_x0_ov, ya_ov), (_x1_ov, yb_ov) = vc_file.line_ends(t3[0])
-        wb_ov = figure.wb_frame(d_ov)
-        assert abs((ya_ov + yb_ov) / 2.0 - (wb_ov["gel_y"] + 2.5 * vc_file.PT_PER_CM)) < 1e-6, "手加带的刻度不在 2.5 cm"
+        _tx_ov, ty_ov = vc_file.transformed_origin(d_ov)        # 刻度画在 03 的拉直图上
+        assert abs((ya_ov + yb_ov) / 2.0 - (ty_ov + 2.5 * vc_file.PT_PER_CM)) < 1e-6, "手加带的刻度不在 03 的 2.5 cm"
         assert len([n for n in vc_file.lay_children(L_ov["profiles"]) if n.get("name") == "band 3"]) == 1, "Profiles 没画手加带"
         ok += 1
 
@@ -2065,8 +2136,8 @@ def run():
     with tempfile.TemporaryDirectory() as td:
         top, png = _peak_doc(td)
         _peak_sync(top, png)
-        wb = figure.wb_frame(top["document"])                    # 道 4（空道）空白处画一条 y = 2.2
-        x, y = wb["gel_x"] + 3.85 * vc_file.PT_PER_CM, wb["gel_y"] + 2.2 * vc_file.PT_PER_CM
+        tx, ty = vc_file.transformed_origin(top["document"])     # 道 4（空道）空白处画一条 y = 2.2
+        x, y = tx + 3.85 * vc_file.PT_PER_CM, ty + 2.2 * vc_file.PT_PER_CM
         figure.apply_ops_json(top, [{"op": "create", "layer": "sample bands", "spec": {
             "kind": "line", "layer": "sample bands", "name": "mine",
             "a": (x - 0.08 * vc_file.PT_PER_CM, y), "b": (x + 0.08 * vc_file.PT_PER_CM, y),
@@ -2097,15 +2168,15 @@ def run():
     with tempfile.TemporaryDirectory() as td:
         top, png = _peak_doc(td)
         _peak_sync(top, png)
-        wb = figure.wb_frame(top["document"])
-        fy = wb["gel_y"] + 5.0 * vc_file.PT_PER_CM
+        tx, ty = vc_file.transformed_origin(top["document"])
+        fy = ty + 5.0 * vc_file.PT_PER_CM
         ids = []
-        for cx_cm in (0.85, 8.4):                                # marker 道中心；胶面里但所有泳道之外
+        for cx_cm in (0.5, 5.0):                                 # marker 道中心；拉直图里但所有泳道之外
             before = {n["id"] for n in vc_file.lay_children(vc_file.layer_by_name(top["document"], "sample bands"))}
             figure.apply_ops_json(top, [{"op": "create", "layer": "sample bands", "spec": {
                 "kind": "line", "layer": "sample bands", "name": "stray",
-                "a": (wb["gel_x"] + (cx_cm - 0.08) * vc_file.PT_PER_CM, fy),
-                "b": (wb["gel_x"] + (cx_cm + 0.08) * vc_file.PT_PER_CM, fy),
+                "a": (tx + (cx_cm - 0.08) * vc_file.PT_PER_CM, fy),
+                "b": (tx + (cx_cm + 0.08) * vc_file.PT_PER_CM, fy),
                 "rgb": (0.1, 0.6, 0.1), "width": 0.5}}])
             ids.append(({n["id"] for n in vc_file.lay_children(
                 vc_file.layer_by_name(top["document"], "sample bands"))} - before).pop())
@@ -2128,8 +2199,8 @@ def run():
     with tempfile.TemporaryDirectory() as td:
         top, png = _peak_doc(td)
         _peak_sync(top, png)
-        wb = figure.wb_frame(top["document"])
-        x, y = wb["gel_x"] + 3.85 * vc_file.PT_PER_CM, wb["gel_y"] + 2.2 * vc_file.PT_PER_CM
+        tx, ty = vc_file.transformed_origin(top["document"])     # 刻度画在 03 的拉直图上，cm 原点在那边
+        x, y = tx + 3.85 * vc_file.PT_PER_CM, ty + 2.2 * vc_file.PT_PER_CM
         figure.apply_ops_json(top, [{"op": "create", "layer": "sample bands", "spec": {
             "kind": "line", "layer": "sample bands", "name": "peak 4.1",
             "a": (x - 0.08 * vc_file.PT_PER_CM, y), "b": (x + 0.08 * vc_file.PT_PER_CM, y),
@@ -2154,8 +2225,8 @@ def run():
     with tempfile.TemporaryDirectory() as td:
         top, png = _peak_doc(td)
         _peak_sync(top, png)
-        wb = figure.wb_frame(top["document"])
-        x, y = wb["gel_x"] + 3.85 * vc_file.PT_PER_CM, wb["gel_y"] + 2.2 * vc_file.PT_PER_CM
+        tx, ty = vc_file.transformed_origin(top["document"])     # 刻度画在 03 的拉直图上，cm 原点在那边
+        x, y = tx + 3.85 * vc_file.PT_PER_CM, ty + 2.2 * vc_file.PT_PER_CM
         figure.apply_ops_json(top, [{"op": "create", "layer": "sample bands", "spec": {
             "kind": "line", "layer": "sample bands", "name": "mine",
             "a": (x - 0.08 * vc_file.PT_PER_CM, y), "b": (x + 0.08 * vc_file.PT_PER_CM, y),
@@ -2177,12 +2248,12 @@ def run():
         assert [round(b["y_cm"], 3) for b in b2] == [round(a, 3) for a in auto2], (b2, auto2)
         b4 = rep2["lanes"][3]["bands"]                           # 道 4 的手加带还在
         assert len(b4) == 1 and b4[0]["manual"] is True and b4[0]["y_cm"] == 2.2, b4
-        ticks2 = sorted((n for n in workbench.sample_ticks(top["document"]) if 1.35 <= n[0] <= 2.35),
+        ticks2 = sorted((n for n in workbench.sample_ticks(top["document"]) if 1.0 <= n[0] <= 2.0),
                         key=lambda n: n[1])
         assert [n[2].get("name") for n in ticks2] == ["peak 2.1", "peak 2.2"], ticks2
         assert [round(n[1], 3) for n in ticks2] == [round(a, 3) for a in auto2], ticks2
         assert all(abs(n[1] - 2.8) > 0.1 for n in ticks2), "手加的刻度没被清掉"
-        assert len([n for n in workbench.sample_ticks(top["document"]) if 3.35 <= n[0] <= 4.35]) == 1, \
+        assert len([n for n in workbench.sample_ticks(top["document"]) if 3.0 <= n[0] <= 4.0]) == 1, \
             "道 4 的 override 被清掉了"
         _m3, _rep3, ops3, meta3, s3, w3 = _peak_sync(top, png)   # 再 sync（不 reset）：0 个操作
         assert ops3 == [] and w3 == [], (ops3[:5], w3)
@@ -2195,8 +2266,8 @@ def run():
     with tempfile.TemporaryDirectory() as td:
         top, png = _peak_doc(td)
         _peak_sync(top, png)
-        wb = figure.wb_frame(top["document"])
-        x, y = wb["gel_x"] + 3.85 * vc_file.PT_PER_CM, wb["gel_y"] + 2.2 * vc_file.PT_PER_CM
+        tx, ty = vc_file.transformed_origin(top["document"])     # 刻度画在 03 的拉直图上，cm 原点在那边
+        x, y = tx + 3.85 * vc_file.PT_PER_CM, ty + 2.2 * vc_file.PT_PER_CM
         figure.apply_ops_json(top, [{"op": "create", "layer": "sample bands", "spec": {
             "kind": "line", "layer": "sample bands", "name": "mine",
             "a": (x - 0.08 * vc_file.PT_PER_CM, y), "b": (x + 0.08 * vc_file.PT_PER_CM, y),
@@ -2262,19 +2333,19 @@ def run():
     orig_sample = _stage_cli.cmd_sample_band_detect
     _stage_cli.cmd_sample_band_detect = lambda a: (seen.update(reset_peaks=a.reset_peaks) or 0)
     try:
-        assert _gp_arg.main(["workbench", "sample-band-detect", "fig.vectorcraft",
+        assert _gp_arg.main(["transform", "sample-band-detect", "fig.vectorcraft",
                              "--reset-peaks", "3", "12"]) == 0
         assert seen["reset_peaks"] == [3, 12], seen
-        assert _gp_arg.main(["workbench", "sample-band-detect", "fig.vectorcraft", "--reset-peaks"]) == 0
+        assert _gp_arg.main(["transform", "sample-band-detect", "fig.vectorcraft", "--reset-peaks"]) == 0
         assert seen["reset_peaks"] == [], seen
-        assert _gp_arg.main(["workbench", "sample-band-detect", "fig.vectorcraft"]) == 0
+        assert _gp_arg.main(["transform", "sample-band-detect", "fig.vectorcraft"]) == 0
         assert seen["reset_peaks"] is None, seen
     finally:
         _stage_cli.cmd_sample_band_detect = orig_sample
     help_buf = io.StringIO()
     with contextlib.redirect_stdout(help_buf):
         try:
-            _gp_arg.main(["workbench", "sample-band-detect", "--help"])
+            _gp_arg.main(["transform", "sample-band-detect", "--help"])
         except SystemExit as e:
             assert e.code == 0, e.code
     assert "--reset-peaks" in help_buf.getvalue(), help_buf.getvalue()
@@ -2317,7 +2388,10 @@ def run():
         def _roundtrip(m, png, names, nb, low):
             """建文档 → 读回 → 导出/导入，断言带数不变、marker 泳道靠 ep-meta 回退。
             low = 这份文档是不是应该带低置信标记（带数 < 2 → 是）。"""
-            rep = profiles.analyze(m, png, names)
+            raw = {}
+            rep = profiles.analyze(m, png, names, raw=raw)
+            m = json.loads(json.dumps(m))
+            m["meta"].update(_gs_rt.meta_state(m, raw))          # 真 render 会把 peak_auto 写进 ep-meta
             doc = vc_file.loads(vc_file.dumps(figure.build_document(m, rep, png, "t")))[0]["document"]
             back, _note = workbench.from_document(doc)
             assert back["marker_lane"] == 1 and len(back["bands"]) == nb, back
@@ -2552,14 +2626,14 @@ def _peak_doc(td):
 
 def _peak_tick(top, lane, k):
     """selftest：该道第 k 条（自上而下）样品带刻度 → (x_cm, y_cm, 节点)。"""
-    a = PEAK_LANES_CM[lane - 1]
-    ticks = sorted((t for t in workbench.sample_ticks(top["document"]) if a <= t[0] <= a + 1.0),
+    lo = lane - 1                                            # sample_ticks 的 x 是 03 拉直坐标：第 i 道 = [i-1, i]
+    ticks = sorted((t for t in workbench.sample_ticks(top["document"]) if lo <= t[0] <= lo + 1.0),
                    key=lambda t: t[1])
     return ticks[k]
 
 
 def _peak_sync(top, png, reset=None, apply=True):
-    """selftest：按旧 sync 的顺序（现为 workbench sample-band-detect + plan_sync）跑一次（读模型 → --reset-peaks 清道 → 读刻度差分 override →
+    """selftest：按旧 sync 的顺序（现为 transform sample-band-detect + plan_sync）跑一次（读模型 → --reset-peaks 清道 → 读刻度差分 override →
     analyze → 记 peak_auto → plan_sync → 落 op）。reset 同 --reset-peaks：None = 没给、[] = 全部道、
     [道号…] = 指定道；apply=False = --dry-run（算出 ops 但不改文档）。
     返回 (模型, 报告, ops, ep-meta, 样品带摘要行, 警告行)。"""
@@ -2646,7 +2720,7 @@ def _synth_vc_doc():
     """selftest 用的 .vectorcraft builder：spec §4 的三画板 + 四图层缩影。返回 (doc, png 字节)。"""
     doc = vc_file.new_doc("selftest")
     vc_file.add_artboard(doc, "Figure", 0, 0, 260, 200)
-    vc_file.add_artboard(doc, "Workbench", 340, 0, 300, 200)
+    vc_file.add_artboard(doc, "Lanes", 340, 0, 300, 200)
     vc_file.add_artboard(doc, "Profiles", 680, 0, 260, 200)
     png = _tiny_png(40, 30)
     key, w, h = vc_file.add_image(doc, png)

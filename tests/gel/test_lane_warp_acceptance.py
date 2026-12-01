@@ -7,11 +7,13 @@
 
     analyze   → 拉直后的剖面把带收回一条横带（带位置 = 横截面中点，面积因子逐行写出）
     measure   → 峰面积按 Jacobian 补偿后回到解析值 A·σ·√(2π)（误差 ≤ 5 %），并透出 warped
-    Figure    → 该段落成一张拉直后的图（kind image），plan_sync 幂等
+    Figure    → 03 - Transformation 出一张拉直后的整胶图（无透明像素），Figure 的段落是它的
+                矩形剪切组（clip 组，宽 = 拉直列宽、高 = Y_bot，顶帽区保留），plan_sync 幂等
     measure 不碰 → 同一条道标成矩形时（warped=False）面积明显偏小（证明补偿真的在起作用）
 
 run() 返回通过的检查数；失败抛 AssertionError。
 """
+import json
 import math
 import os
 import tempfile
@@ -23,6 +25,7 @@ from epcraft.vc import file as vc_file
 from epcraft.gfx.magick import MAGICK, _run
 
 
+PT = vc_file.PT_PER_CM
 W_CM, H_CM, PPC = 5.0, 3.5, 100              # 胶面 5×3.5 cm，100 px/cm
 A, SIGMA, TILT = 120.0, 0.08, 0.35           # 带深（灰度级）、带宽、每 cm 的抬升（≈19°）
 Y0_CM = 1.2                                  # 带在 x = x_ref 处的中线高度
@@ -32,6 +35,21 @@ Y0_CM = 1.2                                  # 带在 x = x_ref 处的中线高�
 LEFT = [(0.2, 0.30), (0.05, 1.60), (0.0, 3.00)]
 RIGHT = [(1.2, 0.65), (1.15, 1.95), (1.05, 3.35)]      # 还带一点收窄（J 因此偏离 1）
 X_REF = 0.65                                 # 带中线以这一列的 x 为准（左右边界的中点附近）
+
+
+def _near(got, want, tol=1e-4):
+    return abs(float(got) - float(want)) <= tol
+
+
+def _rgba(png):
+    """PNG 字节 → 裸 RGBA（经 magick 解码；比较像素而不是容器字节）。"""
+    fd, tmp = tempfile.mkstemp(suffix=".png")
+    try:
+        with os.fdopen(fd, "wb") as f:
+            f.write(png)
+        return _run([MAGICK, tmp, "-depth", "8", "rgba:-"])
+    finally:
+        os.unlink(tmp)
 
 
 def _lane(warped=True):
@@ -128,16 +146,84 @@ def run():
         assert abs(area_raw - analytic) / analytic > abs(area - analytic) / analytic, (area_raw, area)
         ok += 1
 
-        # 100) Figure：曲边段落成一张拉直后的图（不是剪切组），plan_sync 幂等
+        # 100) Figure（五画布）：03 出整胶拉直图（0 个透明像素），Figure 段是它的矩形剪切组
         model = _model(True)
         model["meta"] = dict(model["meta"], prev_centres_cm=workbench.centres(model))
+        y_top, y_bot, x_ints, w_out, h_out, warped = figure.trans_meta(model)
+        assert _near(y_top, 0.475) and _near(y_bot, 3.175), (y_top, y_bot)
+        assert _near(w_out, 1.0) and _near(h_out, y_bot), (w_out, h_out)      # 顶帽区保留
+        assert len(x_ints) == 1 and _near(x_ints[0][0], 0.0) and _near(x_ints[0][1], w_out), x_ints
+        assert warped == [1], warped                                          # 曲边道进了 03 的列
         doc = figure.build_document(model, rep, png, "t")
-        document = vc_file.loads(vc_file.dumps(doc))[0]["document"]
+        top, blobs = vc_file.loads(vc_file.dumps(doc))
+        document = top["document"]
+        t_img = vc_file.transformed_gel_node(document)
+        assert t_img is not None, "03 - Transformation 上没有 transformed gel"
+        assert t_img.get("name") == workbench.TRANSFORMED_NAME == "transformed gel"
+        t_lay = [lay["name"] for lay in document["layers"]
+                 if any(n.get("id") == t_img.get("id") for n in vc_file.lay_children(lay))]
+        assert t_lay == ["transformed"], t_lay
+        t_key, t_w, t_h = t_img["kind"]["key"], t_img["kind"]["width"], t_img["kind"]["height"]
+        assert abs(t_w - w_out * PPC) <= 1.0 and abs(t_h - h_out * PPC) <= 1.0, (t_w, t_h)
+        # 整胶拉直图没有透明像素（spec §4.1）：每行都按列映射回源图，不允许留洞。
+        # 像素比较（不是容器字节）：`warp.rgba_to_png` 会带 magick 的 date:create/date:modify
+        # 文本块，同一秒内两次调用逐字节相同，跨秒就不同；同一份字节本身仍然稳定。
+        t_png, t_size, _t_blob = figure.rectify_gel(png, model)
+        assert t_size == (t_w, t_h), (t_size, (t_w, t_h))
+        rgba = _rgba(blobs[t_key])
+        assert len(rgba) == t_w * t_h * 4, (len(rgba), t_w, t_h)
+        assert min(rgba[3::4]) == 255, "拉直图里有透明像素：min alpha = %d" % min(rgba[3::4])
+        assert _rgba(t_png) == rgba, "文档里的 03 图不是这一份拉直的像素"
+        # Figure 的段落：拉直图的矩形剪切组（不是 clip_quad / clip_image）
+        board = next(a["rect"] for a in document["artboards"] if a["name"] == "Transformation")
+        t_xf = t_img["kind"]["xf"]
+        assert board["x0"] <= t_xf[4] <= board["x1"] and board["y0"] <= t_xf[5] <= board["y1"], (board, t_xf)
         segs = [n for n in vc_file.lay_children(vc_file.layer_by_name(document, "gel"))
                 if (n.get("name") or "").startswith("gel seg ")]
-        assert len(segs) == 1 and segs[0]["kind"].get("type") == "image", segs
+        assert len(segs) == 1, segs
+        seg = segs[0]
+        assert seg["kind"].get("type") == "group" and seg["kind"].get("clip") is True, seg["kind"]
+        clip = next(c for c in seg["kind"]["children"] if c["kind"].get("clipping"))
+        pts = vc_file.path_points(clip)
+        # 四条边都是直柱：宽 = W_out，高 = Y_bot（不是 Y_bot − Y_top，顶帽区还在 03 里）
+        assert len(pts) == 4, pts
+        assert _near(abs(pts[1][0] - pts[0][0]) / PT, w_out), pts
+        assert _near(abs(pts[2][0] - pts[3][0]) / PT, w_out), pts
+        assert _near(abs(pts[2][1] - pts[1][1]) / PT, h_out), pts
+        assert _near(abs(pts[2][1] - pts[1][1]), abs(pts[3][1] - pts[0][1])), pts
+        assert clip["kind"]["live"].get("shape") == "rectangle", clip["kind"].get("live")
+        img = next(c for c in seg["kind"]["children"] if c["kind"].get("type") == "image")
+        assert img["kind"].get("key") == t_key, (img["kind"].get("key"), t_key)
+        assert (img["kind"]["width"], img["kind"]["height"]) == (t_w, t_h), img["kind"]
+        assert _near(img["kind"]["xf"][4], pts[0][0]) and _near(img["kind"]["xf"][5], pts[0][1]), \
+            (img["kind"]["xf"], pts[0])
+        assert _near(img["kind"]["xf"][0], w_out * PT / t_w, 1e-9), img["kind"]["xf"]
+        # 03 的拉直图采样：`transformed_png=` 走垂直列，带仍在中点、面积因子逐行写出
+        rep_t = profiles.analyze(model, png, ["M"], transformed_png=t_png)
+        prof_t = rep_t["lanes"][0]["profile"]
+        assert rep_t["lanes"][0]["warped"] is True
+        assert "area_factor" in prof_t and len(prof_t["area_factor"]) == len(prof_t["y_cm"])
+        i_t = prof_t["ink"].index(max(prof_t["ink"]))
+        assert abs(prof_t["y_cm"][i_t] - Y0_CM) < 0.05, prof_t["y_cm"][i_t]
+        # 两条采样路径（源图逐点 vs 拉直图逐列）的行网格略有差别，带位置只要求同一层
+        assert abs(prof_t["y_cm"][i_t] - prof["y_cm"][peak_i]) < 0.05, (prof_t["y_cm"][i_t],
+                                                                       prof["y_cm"][peak_i])
+        assert 0.5 * A < max(prof_t["ink"]) <= A + 1.0, max(prof_t["ink"])
+        # plan_sync 幂等：唯一允许的差异是 ep-meta 的 `transform` 块（build_document 写、plan_sync
+        # 只从模型推 meta）；apply 之后必须彻底空
         ops, _m = figure.plan_sync(document, model, rep, png=png)
-        assert ops == [], ops[:3]
+        meta_lay = vc_file.layer_by_name(document, "ep-meta")
+        meta_node = next(n for n in vc_file.lay_children(meta_lay) if n.get("name") == "ep-meta")
+        rest = [o for o in ops if not (o.get("op") == "set_text" and o.get("id") == meta_node.get("id"))]
+        assert rest == [], rest[:3]
+        if ops:
+            got_meta = json.loads(vc_file.text_info(meta_node)["text"])
+            want_meta = json.loads(ops[0]["text"])
+            assert "transform" in got_meta and "transform" not in want_meta, (sorted(got_meta),
+                                                                             sorted(want_meta))
+            top = {"document": json.loads(json.dumps(document))}
+            figure.apply_ops_json(top, ops)
+            assert figure.plan_sync(top["document"], model, rep, png=png)[0] == []
         ok += 1
 
         # 101) 直边泳道仍然走剪切组（clip），不额外内嵌图，也不产生 area_factor

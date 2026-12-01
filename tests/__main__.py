@@ -2,6 +2,7 @@
 
 from .cli import test_cli, test_pipeline, test_workflow
 from .core import test_core
+from .core import test_layout
 from .densitometry import test_ep4xa_acceptance
 from .gel import test_lane_warp_acceptance, test_marker_redetect
 from .vc import test_workbench_io
@@ -9,6 +10,7 @@ from .vc import test_workbench_io
 
 def main():
     test_core.run()
+    test_layout.run()
     test_cli.run()
     test_workbench_io.run()
     test_workflow.run()

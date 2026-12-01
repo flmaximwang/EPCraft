@@ -1,20 +1,16 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""transitions —— 两个派生过渡：`canvas workbench-to-profile` 与 `canvas workbench-to-figure`。
+"""transitions —— 两个派生过渡：`canvas transform-to-profile` 与 `canvas transform-to-figure`。
 
-两者都读活文档里的 Workbench（用户改过的线），重算剖面 / 报告，然后用 `figure.plan_sync` 的**增量计划**
-只落地属于目标画板的操作（别的画板原样不动，spec §6 的 Never touches 列）：
+两者都读活文档里的 `02 - Lanes` / `03 - Transformation`（用户改过的分隔线或拉直后的胶面），
+然后用 `figure.plan_sync` 的**增量计划**只落地属于目标画板的操作（别的画板原样不动）：
 
-    workbench-to-profile   写 Profiles 的 `profiles` 图层
-    workbench-to-figure    写 Figure 的胶段（`gel seg`）、标签与画板尺寸
+    transform-to-profile   写 05 - Profiles 的 `profiles` 图层 + `<stem>.mw.json`
+    transform-to-figure    写 04 - Figure 的胶段（`gel seg`）、标签与画板尺寸
 
-plan_sync 把画板下标写死成 0 = Figure / 2 = Profiles，所以计划在一份**画板顺序规范化**的文档副本上做，
-落地前再把 artboard 操作的下标换成活文档里按名字找到的下标（用户拖过画板顺序也对）。
-`_stage_filter` 按 (画板名, 图层名) 过滤 —— plan_sync 顺手会重建 analysis / sample bands、给 Workbench
-的线重新上色、改 profiles 图层，那些属于 Workbench 的阶段，这里一律不落。
-
-两个过渡都写 `<stem>.mw.json`（spec §6：它们都要重算分析，报告必须跟着走），但**不导 PNG**
-（导出是顶层 `epcraft export` 的事）。改完统一 `client.save`：一个撤销步，⌘Z 可整体撤回。
+plan_sync 在一份**画板顺序规范化**的文档副本上计划，落地前按名字把 artboard 操作的下标
+映射回活文档（用户拖过画板顺序也对）。
+`_stage_filter` 按 (画板名, 图层名) 过滤，确保只改目标画板。
 """
 import copy
 import os
@@ -29,9 +25,7 @@ from ..vc import control as vc_control
 from . import document as wdoc
 
 
-# plan_sync 写死的画板下标 → 画板名（它只发这两个画板的 artboard 操作）
-_PLAN_INDEX_NAMES = {0: "Figure", 2: "Profiles"}
-_CANON_BOARDS = ("Figure", "Workbench", "Profiles", "Crop")
+_CANON_BOARDS = ("Crop", "Lanes", "Transformation", "Figure", "Profiles")
 
 # 每个派生阶段能落地的对象归属
 _STAGE_BOARDS = {"profile": {"Profiles"}, "figure": {"Figure"}}
@@ -41,7 +35,7 @@ _STAGE_LAYERS = {"profile": {"profiles"}, "figure": {"gel", "labels"}}
 # ---------------------------------------------------------------- 读回
 
 def _load(port, path):
-    """读活文档 → (client, document, model, png, layout)。**不跑剖面分析**，Figure 阶段用。"""
+    """读活文档 → (client, document, blobs, model, png, layout)。**不跑剖面分析**，Figure 阶段用。"""
     client, document, blobs = wdoc.live_document(port, path)
     _gel, png = wdoc.gel_png(document, blobs)
     model, notes = wdoc.model_from(document)
@@ -51,14 +45,14 @@ def _load(port, path):
     layout = meta.get("profiles_layout") or figure.PROFILE_LAYOUT
     if layout not in ("stack", "strips"):
         layout = figure.PROFILE_LAYOUT
-    return client, document, model, png, layout
+    return client, document, blobs, model, png, layout
 
 
 def _stub_report(model):
     """只给 Figure 用的最小报告：Figure 的胶段与标签不依赖剖面。
 
-    `report.lanes` 为空 —— Workbench 的刻度层 / Profiles 本来就不归 Figure 阶段落地（`_stage_filter`），
-    所以这里省掉整条 `profiles.analyze`，用户改完分隔线能立刻看到拉直后的 Figure（spec §5.2）。"""
+    `report.lanes` 为空 —— sample bands / Profiles 本来就不归 Figure 阶段落地（`_stage_filter`），
+    所以这里省掉整条 `profiles.analyze`。"""
     spans = [profiles.lane_span_cm(ln) for ln in model["lanes"]] or [(0.0, model["gel"]["height_cm"])]
     return {"lanes": [], "notes": [],
             "window": {"top_cm": min(sp[0] for sp in spans), "bottom_cm": max(sp[1] for sp in spans)},
@@ -66,13 +60,17 @@ def _stub_report(model):
 
 
 def _common(port, path):
-    """读活文档 → (client, document, model, report, layout)。"""
-    client, document, model, png, layout = _load(port, path)
+    """读活文档并在 03 - Transformation 上做剖面分析 → (client, document, model, report, layout, png)。"""
+    client, document, blobs, model, png, layout = _load(port, path)
+    if vc_file.transformed_gel_node(document) is None:
+        raise RuntimeError("03 - Transformation 缺 transformed gel —— 先跑 `epcraft canvas lanes-to-transform %s`" % path)
+    _tgel, t_png = wdoc.transformed_gel_png(document, blobs)
     meta = model["meta"]
     raw = {}
     report = gel_session.mark_low_confidence(
         model, profiles.analyze(model, png, [None] * len(model["lanes"]),
-                                overrides=meta.get("peak_overrides"), raw=raw))
+                                overrides=meta.get("peak_overrides"), raw=raw,
+                                transformed_png=t_png))
     meta.update(gel_session.meta_state(model, raw))
     names = meta.get("lane_names") or []
     report = dict(report, lanes=[dict(ln, label=names[ln["lane"] - 1] if ln["lane"] - 1 < len(names) else None)
@@ -83,7 +81,7 @@ def _common(port, path):
 # ---------------------------------------------------------------- 计划
 
 def _canonical(document):
-    """画板顺序规范化的副本：Figure / Workbench / Profiles / Crop 按这个顺序排前面，其余照原顺序。"""
+    """画板顺序规范化的副本：Crop / Lanes / Transformation / Figure / Profiles 按这个顺序排前面，其余照原顺序。"""
     doc = copy.deepcopy(document)
     by = {}
     for ab in doc["artboards"]:
@@ -96,13 +94,9 @@ def _canonical(document):
 
 
 def _stale_gel_segs(document):
-    """Figure 里对不上当前 Workbench 胶面图的 `gel seg ` 剪切组 → [(id, 名字)]。
-
-    plan_sync 只会移动已有胶段的图对象，从不换 key / 尺寸 / 比例；Crop 框改过并重播种后，Figure
-    里的胶段可能还嵌着旧胶面图。判据：内嵌图与 Workbench 那张 gel 图的 key、像素尺寸、每像素 pt
-    全对上才算新鲜；对不上就整段删掉，让 plan_sync 按当前图重建。
-    """
-    gel = vc_file.gel_node(document)
+    """Figure 里对不上当前胶面图（优先 03 - Transformation）的 `gel seg ` 剪切组 → [(id, 名字)]。"""
+    t_gel = vc_file.transformed_gel_node(document)
+    gel = t_gel or vc_file.gel_node(document)
     if gel is None:
         return []
     k = gel["kind"]
@@ -111,7 +105,9 @@ def _stale_gel_segs(document):
     for n in (vc_file.lay_children(lay) if lay else []):
         if not (n.get("name") or "").startswith("gel seg "):
             continue
-        if n["kind"].get("type") == "image":        # 拉直段的图（clip_image）：新鲜度由 plan_sync 按 key 比
+        if n["kind"].get("type") == "image":
+            if t_gel is not None:
+                out.append((n["id"], n.get("name")))
             continue
         img = next((c for c in n["kind"].get("children") or [] if c["kind"].get("type") == "image"), None)
         if img is None:
@@ -129,9 +125,7 @@ def _stale_gel_segs(document):
 
 
 def _plan(document, model, report, layout, rebuild_stale_gel=False, png=None):
-    """→ (ops, meta)：plan_sync 的计划，artboard 下标已换成活文档里的名字下标。
-
-    png = 胶面图字节：含曲边泳道的段要在 Figure 里重采样成拉直图（spec §5.2）。"""
+    """→ (ops, meta)：plan_sync 的计划，artboard 下标已换成活文档里的名字下标。"""
     base = _canonical(document)
     deletes = []
     if rebuild_stale_gel:
@@ -141,14 +135,15 @@ def _plan(document, model, report, layout, rebuild_stale_gel=False, png=None):
             kids = vc_file.lay_children(lay)
             kids[:] = [n for n in kids if n["id"] not in {i for i, _nm in stale}]
             deletes = [{"op": "delete", "id": i} for i, _nm in stale]
-            print("[i] Figure 里有 %d 个胶段嵌着旧的胶面图（%s）—— 按当前 Workbench 重建"
+            print("[i] Figure 里有 %d 个胶段嵌着旧的胶面图（%s）—— 按当前 03 - Transformation 重建"
                   % (len(stale), "、".join(nm for _i, nm in stale)))
-    planned, meta = figure.plan_sync(base, model, report, layout=layout)
+    planned, meta = figure.plan_sync(base, model, report, layout=layout, png=png)
+    canon_names = {i: ab.get("name") for i, ab in enumerate(base["artboards"])}
     live = {ab.get("name"): i for i, ab in enumerate(document["artboards"])}
     out = list(deletes)
     for op in planned:
         if op["op"] == "artboard":
-            name = _PLAN_INDEX_NAMES.get(op["index"])
+            name = canon_names.get(op["index"])
             if name is None or name not in live:
                 continue
             out.append(dict(op, index=live[name]))
@@ -205,8 +200,10 @@ def _apply(client, document, ops, path, label, title):
 
 
 def _run_figure(path, port):
-    """Figure 阶段：只重画 Figure 的胶段 / 标签，**不跑剖面分析、不写报告**（spec §5.2）。"""
-    client, document, model, png, layout = _load(port, path)
+    """Figure 阶段：从 03 - Transformation 重画 Figure 的胶段 / 标签，不跑剖面分析、不写报告。"""
+    client, document, _blobs, model, png, layout = _load(port, path)
+    if vc_file.transformed_gel_node(document) is None:
+        raise RuntimeError("03 - Transformation 缺 transformed gel —— 先跑 `epcraft canvas lanes-to-transform %s`" % path)
     report = _stub_report(model)
     ops, _meta = _plan(document, model, report, layout, rebuild_stale_gel=True, png=png)
     ops = _stage_filter(ops, document, "figure")
@@ -214,7 +211,7 @@ def _run_figure(path, port):
     kept = [i for i, ln in enumerate(model["lanes"], 1) if not ln["trimmed"]]
     if any(right - left > 1 for left, right in zip(kept, kept[1:])):
         print("[i] Figure 拼接了不相邻的泳道，请在图注中披露 %.2f cm 拼缝。" % figure.SPLICE_GAP_CM)
-    print("[i] 确认拉直效果后跑 `epcraft canvas workbench-to-profile %s` 出剖面与 MW 报告" % path)
+    print("[i] 确认 Figure 后跑 `epcraft canvas transform-to-profile %s` 出剖面与 MW 报告" % path)
     return 0
 
 
@@ -231,13 +228,13 @@ def _run(path, port, stage, title):
     return 0
 
 
-def cmd_workbench_to_profile(args):
-    """`epcraft canvas workbench-to-profile DOC`：只重建 Profiles 画板（+ 报告）。"""
-    path = wdoc.require_path(args.doc, "workbench-to-profile")
+def cmd_transform_to_profile(args):
+    """`epcraft canvas transform-to-profile DOC`：从 03 - Transformation 重建 05 - Profiles（+ 报告）。"""
+    path = wdoc.require_path(args.doc, "transform-to-profile")
     return _run(path, int(getattr(args, "port", vc_control.DEFAULT_PORT)), "profile", "Profiles")
 
 
-def cmd_workbench_to_figure(args):
-    """`epcraft canvas workbench-to-figure DOC`：只重建 Figure 画板（不跑剖面、不写 MW 报告）。"""
-    path = wdoc.require_path(args.doc, "workbench-to-figure")
+def cmd_transform_to_figure(args):
+    """`epcraft canvas transform-to-figure DOC`：从 03 - Transformation 重建 04 - Figure（简单矩形剪切）。"""
+    path = wdoc.require_path(args.doc, "transform-to-figure")
     return _run_figure(path, int(getattr(args, "port", vc_control.DEFAULT_PORT)))

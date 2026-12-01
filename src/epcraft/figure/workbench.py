@@ -59,17 +59,19 @@ PT = vc_file.PT_PER_CM
 # 颜色预设只用 0–8（打得开的文档里用过的值；更大的没验过）
 LAYERS = [
     ("gel", True, True, True, 0),
-    ("analysis", False, True, True, 5),          # 只有泳道号 tag n（每次 sync 重建）
-    ("sample bands", False, True, False, 5),     # 样品带刻度 peak n.k：用户可删 / 拖 / 补（spec §7.5）
-    ("lanes", False, True, False, 2),            # n+1 条纯锚点折线（无 live；y 递增；相邻泳道共用）
+    ("transformed", False, True, True, 1),        # Transformation 画板：拉直后的整胶 PNG "transformed gel"
+    ("analysis", False, True, True, 5),           # 泳道号 tag n / t-tag n 与起止边 edge n.*
+    ("sample bands", False, True, False, 5),      # 样品带刻度 peak n.k：用户可删 / 拖 / 补（spec §7.5）
+    ("lanes", False, True, False, 2),             # n+1 条纯锚点折线（无 live；y 递增；相邻泳道共用）
     ("trimmed", False, True, False, 6),
     ("marker bands", False, True, False, 3),
     ("labels", True, True, False, 4),
     ("profiles", True, True, True, 7),
     ("ep-meta", False, False, True, 8),
-    ("photo", False, True, True, 0),             # Crop 画板（crop-artboard spec §3）：照片预览，锁定
-    ("crop", False, True, False, 2),             # Crop 画板：裁切框，用户可移动 / 旋转 / 等比缩放
+    ("photo", False, True, True, 0),              # Crop 画板（crop-artboard spec §3）：照片预览，锁定
+    ("crop", False, True, False, 2),              # Crop 画板：裁切框，用户可移动 / 旋转 / 等比缩放
 ]
+TRANSFORMED_NAME = "transformed gel"
 RGB = {"lane": (0.0, 0.7, 1.0), "trimmed": (0.6, 0.6, 0.6),
        "band": (0.9, 0.0, 0.6), "edge": (0.55, 0.85, 0.95)}
 TRIM_Y_CM = 0.35                   # trim 标记画在胶面上沿之上多少 cm（泳道号在 0.14 cm 处）
@@ -447,9 +449,9 @@ def frame(model, x0, y0=0.0):
     return {"artboard": (x0, y0, w, h), "gel_x": x0 + m, "gel_y": y0 + m}
 
 
-def lane_span_pt(gx, lane, y_cm=0.0, height_cm=None):
+def lane_span_pt(gx, lane, y_cm=0.0, height_cm=None, x_interval=None):
     """band 横线在文档里的两端 x（pt）：泳道左右边各伸出 GRAB_CM（与 add_workbench / doc_edit 同一几何）。"""
-    xl, xr = lane_bounds(lane, y_cm, height_cm)
+    xl, xr = x_interval if x_interval is not None else lane_bounds(lane, y_cm, height_cm)
     return (gx + (xl - GRAB_CM) * PT, gx + (xr + GRAB_CM) * PT)
 
 
@@ -464,12 +466,12 @@ def band_mw(name):
     return float(m.group(1)) if m else None
 
 
-def band_spec(band, lane, gx, gy, layer="marker bands", height_cm=None):
+def band_spec(band, lane, gx, gy, layer="marker bands", height_cm=None, x_interval=None):
     """一条 band 线的建对象规格（横跨 marker 泳道的洋红线）：几何与样式只此一份。
 
-    `sync --reset-marker` 重检出的新线走这里，与 render 画出的线逐点一致（否则读回时 y 会差一点）。
+    x_interval 给定时画在 Transformation 画板拉直后的 x 区间上；否则按 Lanes 泳道在该行插值。
     """
-    x0, x1 = lane_span_pt(gx, lane, band["y_cm"], height_cm)
+    x0, x1 = lane_span_pt(gx, lane, band["y_cm"], height_cm, x_interval=x_interval)
     y = gy + float(band["y_cm"]) * PT
     return {"kind": "line", "layer": layer, "name": band_name(band["mw"]),
             "a": [x0, y], "b": [x1, y], "rgb": list(RGB["band"]), "width": LINE_W}
@@ -508,16 +510,20 @@ def edge_specs(model, gx, gy, layer="analysis"):
     return out
 
 
-def add_workbench(doc, layers, model, gel_key, gel_w_px, gel_h_px, x0, y0=0.0, peaks=(), tags=True):
-    """把模型画到 doc 上：Workbench 画板、整胶图、线、泳道号、ep-meta。返回 frame()。
+def add_workbench(doc, layers, model, gel_key, gel_w_px, gel_h_px, x0, y0=0.0, peaks=(), tags=True,
+                  transformed_origin=None, x_intervals=None):
+    """把模型画到 doc 上：Lanes 画板、整胶图、线、泳道号、ep-meta。返回 frame()。
 
-    gel_key/gel_w_px/gel_h_px = vc_file.add_image 的结果（胶面图，宽对应 gel.width_cm）；
-    peaks = [(泳道号, y_cm), …] 样品条带的小刻度（V4 的分析结果；建模时可以没有）：
-        写进 sample bands 图层、名字 `peak <lane>.<k>`（k = 道内自上而下，1 起）；marker 道不画；
-    tags=False 时不画泳道号（figure.build_document 让 targets() 统一画 analysis 层）。
+    transformed_origin=(tx, ty) 给出时，marker bands 与 sample bands 画在 Transformation 画板上
+    （按 x_intervals 横向定位）；否则画在 Lanes 上（旧/独立测试口径）。
     """
     fr = frame(model, x0, y0)
-    vc_file.add_artboard(doc, "Workbench", *fr["artboard"])
+    existing = next((a for a in doc["top"]["document"]["artboards"] if a.get("name") == "Lanes"), None)
+    if existing is not None:
+        ax, ay, aw, ah = fr["artboard"]
+        existing["rect"] = {"x0": float(ax), "y0": float(ay), "x1": float(ax + aw), "y1": float(ay + ah)}
+    else:
+        vc_file.add_artboard(doc, "Lanes", *fr["artboard"])
     gx, gy = fr["gel_x"], fr["gel_y"]
     W, H = model["gel"]["width_cm"], model["gel"]["height_cm"]
     s = W * PT / float(gel_w_px)
@@ -530,20 +536,16 @@ def add_workbench(doc, layers, model, gel_key, gel_w_px, gel_h_px, x0, y0=0.0, p
     kids(layers["gel"]).append(vc_file.image(doc, "gel", gel_key, gel_w_px, gel_h_px, gx, gy, s))
 
     lanes = model["lanes"]
-    # n+1 条分隔线（相邻泳道共用一条）：每条都是**纯锚点开放折线**（无 live），用户可以在
-    # VectorCraft 里直接往线上加锚点把它折弯（spec §2.1）。
     for sep in lane_separators(model):
         kids(layers["lanes"]).append(vc_file.polyline(
             doc, "lane", [(X(x), Y(y)) for x, y in sep], RGB["lane"], LINE_W))
-    # 每道顶 / 底起止边：没有 window 层之后，这四条浅色辅助线就是用户看清「这道从哪开始、到哪结束」的东西。
-    # tags=False（figure.build_document）时 analysis 层整体归 targets() 画，这里不能重复写。
     if tags:
         for sp in edge_specs(model, gx, gy):
             kids(layers["analysis"]).append(vc_file.line(doc, sp["name"], tuple(sp["a"]), tuple(sp["b"]),
                                                          tuple(sp["rgb"]), sp["width"]))
     for i, ln in enumerate(lanes, 1):
         left = side_points(ln, "left")
-        if ln["trimmed"]:                              # trim 标记落在胶顶那一行的边宽上（斜道也对齐）
+        if ln["trimmed"]:
             a, b = ln["left_cm"], ln["right_cm"]
             q = (b - a) / 4.0
             kids(layers["trimmed"]).append(vc_file.line(doc, "trim", (X(a + q), Y(-TRIM_Y_CM)), (X(b - q), Y(-TRIM_Y_CM)),
@@ -552,21 +554,29 @@ def add_workbench(doc, layers, model, gel_key, gel_w_px, gel_h_px, x0, y0=0.0, p
             kids(layers["analysis"]).append(vc_file.text(
                 doc, "tag %d" % i, X(lane_centre_at(ln, left[0][1], H)), gy - 4, str(i), size=6,
                 rgb=(0.35, 0.35, 0.35)))
-    mk = model["lanes"][model["marker_lane"] - 1]
+    bx0, by0 = transformed_origin if transformed_origin is not None else (gx, gy)
+    mk_idx = model["marker_lane"] - 1
+    mk = model["lanes"][mk_idx]
+    mk_iv = x_intervals[mk_idx] if x_intervals is not None else None
     for b in model["bands"]:
-        sp = band_spec(b, mk, gx, gy, height_cm=H)
+        sp = band_spec(b, mk, bx0, by0, height_cm=H, x_interval=mk_iv)
         kids(layers["marker bands"]).append(vc_file.line(doc, sp["name"], tuple(sp["a"]), tuple(sp["b"]),
                                                          RGB["band"], LINE_W))
     by_lane = {}
     for lane, y_cm in peaks:
-        if int(lane) != model["marker_lane"]:            # marker 道由 band <MW> 线表示，不画刻度
+        if int(lane) != model["marker_lane"]:
             by_lane.setdefault(int(lane), []).append(float(y_cm))
     for lane in sorted(by_lane):
         ln = model["lanes"][lane - 1]
         for k, y_cm in enumerate(sorted(by_lane[lane]), 1):
-            cx = lane_centre_at(ln, y_cm, H)             # 刻度在它那一行的泳道中点上
+            if x_intervals is not None:
+                cx = (x_intervals[lane - 1][0] + x_intervals[lane - 1][1]) / 2.0
+            else:
+                cx = lane_centre_at(ln, y_cm, H)
             kids(layers["sample bands"]).append(vc_file.line(
-                doc, "peak %d.%d" % (lane, k), (X(cx - 0.08), Y(y_cm)), (X(cx + 0.08), Y(y_cm)),
+                doc, "peak %d.%d" % (lane, k),
+                (bx0 + (cx - 0.08) * PT, by0 + y_cm * PT),
+                (bx0 + (cx + 0.08) * PT, by0 + y_cm * PT),
                 (0.1, 0.6, 0.1), LINE_W))
     kids(layers["ep-meta"]).append(vc_file.text(
         doc, "ep-meta", fr["artboard"][0], fr["artboard"][1] + fr["artboard"][3] + 12,
@@ -594,7 +604,12 @@ def from_document(document):
     cx = lambda pt: (pt - gx) / PT
     cy = lambda pt: (pt - gy) / PT
 
-    def paths(name):
+    t_img = vc_file.transformed_gel_node(document)
+    bx0, by0 = (t_img["kind"]["xf"][4], t_img["kind"]["xf"][5]) if t_img is not None else (gx, gy)
+    bcx = lambda pt: (pt - bx0) / PT
+    bcy = lambda pt: (pt - by0) / PT
+
+    def paths(name, ox=cx, oy=cy):
         """该图层里的开放路径 → [(点列表 [(x, y)] cm, 节点)]。**保留全部锚点**。
 
         泳道分隔线可以是多段折线（弯曲泳道），不能只看首末两点；闭合路径 / 非路径对象记提示后跳过。"""
@@ -607,7 +622,7 @@ def from_document(document):
                 if k.get("type") not in ("group",):
                     notes.append("%s 图层里有一个不是开放路径的对象（id %s），忽略" % (name, n.get("id")))
                 continue
-            pts = [(cx(p["p"][0]), cy(p["p"][1])) for p in subs[0].get("anchors") or []]
+            pts = [(ox(p["p"][0]), oy(p["p"][1])) for p in subs[0].get("anchors") or []]
             if len(pts) < 2:
                 notes.append("%s 图层里有一条只有 %d 个锚点的路径（id %s），忽略"
                              % (name, len(pts), n.get("id")))
@@ -615,11 +630,11 @@ def from_document(document):
             out.append((pts, n))
         return out
 
-    def lines(name):
+    def lines(name, ox=cx, oy=cy):
         """路径 → [(x0, y0, x1, y1, 是否竖, 节点)]（首末两点口径；band / trim 这种横线用）。"""
         return [(pts[0][0], pts[0][1], pts[-1][0], pts[-1][1],
                  abs(pts[-1][0] - pts[0][0]) <= abs(pts[-1][1] - pts[0][1]), n)
-                for pts, n in paths(name)]
+                for pts, n in paths(name, ox, oy)]
 
     meta = {}
     node, parsed = vc_file.doc_meta(document)
@@ -648,9 +663,9 @@ def from_document(document):
     # 泳道（n+1 条折线；相邻两条夹一道）
     lanes = _shared_lanes(paths("lanes"), paths("trimmed"), errs)
 
-    # marker 条带线
+    # marker 条带线（有 transformed gel 时坐标相对 Transformation 画板，否则相对 Lanes）
     bands, band_x, band_y, band_nm = [], [], [], []
-    for x0, y0, x1, y1, vert, n in lines("marker bands"):
+    for x0, y0, x1, y1, vert, n in lines("marker bands", bcx, bcy):
         m = _BAND_NAME.match(n.get("name") or "")
         x, y = (x0 + x1) / 2.0, (y0 + y1) / 2.0
         if vert:
@@ -668,9 +683,15 @@ def from_document(document):
     model = {"gel": {"width_cm": round(W, 4), "height_cm": round(H, 4)},
              "lanes": lanes, "bands": bands, "marker_lane": None, "meta": meta}
     if not errs and band_x:
-        where = [next((i for i, ln in enumerate(lanes, 1)
-                       if lane_bounds(ln, by, H)[0] <= x <= lane_bounds(ln, by, H)[1]), None)
-                 for x, by in zip(band_x, band_y)]
+        if t_img is not None:
+            from ..gel import warp
+            x_ints = warp.lane_x_intervals(lanes)
+            where = [next((i for i, (xa, xb) in enumerate(x_ints, 1) if xa <= x <= xb), None)
+                     for x in band_x]
+        else:
+            where = [next((i for i, ln in enumerate(lanes, 1)
+                           if lane_bounds(ln, by, H)[0] <= x <= lane_bounds(ln, by, H)[1]), None)
+                     for x, by in zip(band_x, band_y)]
         stray = [nm for nm, w in zip(band_nm, where) if w is None]
         hits = sorted({w for w in where if w is not None})
         if stray:
@@ -737,11 +758,15 @@ def _shared_lanes(seps_raw, trims_raw, errs):
     return lanes
 
 
-def lane_at(model, x_cm, y_cm=None):
+def lane_at(model, x_cm, y_cm=None, transformed=False):
     """点 (x, y) 落在哪条泳道（1 起）：闭区间、从左往右第一条；道外 → None。y 省略 = 胶顶那一行。
 
-    与 from_document 判 marker 条带线同一口径；样品带刻度按它归道（spec §7.5，名字不参与）。
-    梯形泳道按该行自己的 L(y)..R(y) 判（刻度 / 条带线在胶面下半时不会因斜边判错道）。"""
+    transformed=True 时按拉直胶面图上的横向区间 [x_0, x_1] 归道；否则按 Lanes 折线在该行的
+    L(y)..R(y) 判。"""
+    if transformed:
+        from ..gel import warp
+        return next((i for i, (xa, xb) in enumerate(warp.lane_x_intervals(model["lanes"]), 1)
+                     if xa <= x_cm <= xb), None)
     H = model.get("gel", {}).get("height_cm")
     return next((i for i, ln in enumerate(model["lanes"], 1)
                  if (lambda lr: lr[0] <= x_cm <= lr[1])(
@@ -751,10 +776,10 @@ def lane_at(model, x_cm, y_cm=None):
 def sample_ticks(document):
     """sample bands 图层的线 → [(中点 x_cm, 中点 y_cm, 节点)]（spec §7.5：名字不参与，按中点 x 归道）。
 
-    坐标与 from_document 同一口径：从 gel 图的 xf 把文档 pt 换成胶面 cm。图层不在 → []；
+    有 transformed gel 时相对 Transformation 画板取 cm；否则相对 Lanes 胶图。图层不在 → []；
     组里的线也读；不是单条直线的对象跳过（组、文字都不是刻度）。"""
     lay = vc_file.layer_by_name(document, "sample bands")
-    gel = vc_file.gel_node(document)
+    gel = vc_file.transformed_gel_node(document) or vc_file.gel_node(document)
     if not lay or gel is None:
         return []
     gx, gy = gel["kind"]["xf"][4], gel["kind"]["xf"][5]

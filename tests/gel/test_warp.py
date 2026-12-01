@@ -1,25 +1,41 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""test_warp — gel/warp.py 的独立自检：触发规则、折线求值、逆参数化、外推、质量守恒、RGBA→PNG。
+"""test_warp — gel/warp.py 的独立自检：旧 2D 拉直接口 + 新「全局对齐 + 四边形单应」管线。
 
-覆盖（与 spec curved-lane-rectification §3/§4 一一对应）：
-1. is_warped 真值表：2 点平顶平底 → False；2 点底边倾斜 → True；左 3 点 / 右 2 点 → True，
-   以及 1e-4 cm 的容差边界。
+旧接口（1–8 段，与 spec `curved-lane-rectification.md` §3/§4 对应）：
+1. is_warped 真值表：2 点平顶平底 → False；底边 / 顶边倾斜、任一侧 3 锚点 → True；
+   1e-4 cm 以内的倾斜按「等高」处理。
 2. eval_side 在**非等距**锚点上的分段线性：手算每个 t 的期望值，并证明「按等距假设」会算错。
 3. 左右锚点数不等（m=5 / n=2）：eval_point 有限，且落在该 t 的两条边界之间。
-4. point_at_y 与 eval_point 互逆：P(u,t) 的 y 只由 t 决定（与 u 无关），反解回来是同一点。
-5. 外推：t < 0 沿首段、t > 1 沿末段自身斜率，而不是竖直/水平地乱延。
+4. point_at_y 与 eval_point 互逆：P(u,t) 的 y 只由 t 决定（与 u 无关）。
+5. 外推：t < 0 沿首段、t > 1 沿末段自身斜率，而不是竖直 / 水平地乱延。
 6. 质量守恒：合成一条 4 点曲边 + 底边倾斜 20° 的泳道，胶面灰度 = 背景 200 − 20° 倾斜的
-   各向异性高斯带（二维积分有闭式 2π·A·σa·σb）。断言
-       sum(ink_row·J)·dy  ≈  (1/W)∬_Ω ink dA   （细网格参考积分，相对误差 < 3%）
-   平面闭式积分也在 1% 内；矩形泳道 J ≡ 1；rectify_lane_rgb 的 out_w/out_h 与逐像素
-   双线性恒等（对齐的矩形泳道，输出像素 = 源像素，≤ 1 灰度级）；越界 → 全透明。
-7. rgba_to_png：PNG 签名 + IHDR 宽高（大端），depth=8 / color type=6（真彩 RGBA），
-   再解码回裸 RGBA 验逐字节相同（alpha 不能被调色板化吃掉）。
-8. 退化输入：锚点少于 2 个、y 非严格递增（点名左侧 / 右侧）、零宽泳道都抛 RuntimeError。
+   各向异性高斯带（二维积分有闭式 2π·A·σa·σb）；还验矩形泳道 J ≡ 1、rectify_lane_rgb 的
+   out_w/out_h 与逐像素双线性恒等、越界 → 全透明。
+7. rgba_to_png：PNG 签名 + IHDR 宽高 + depth=8 / color type=6，解码回裸 RGBA 逐字节相同。
+8. 退化输入：锚点少于 2 个、y 非严格递增、零宽泳道都抛 RuntimeError。
 
-不读用户文件、不开 app；合成图在内存里现算。run() 成功时不打印任何东西（只返回检查段数），
-失败抛 AssertionError。MASS_REPORT 留住第 6 段的实测数字，供人工核对。
+新管线（9–15 段，与 spec `five-canvas-quad-rectification.md` §2/§4.1 对应）：
+9. homography：单位正方形四角精确落到 (q00, q10, q11, q01)（误差 < 1e-12 cm），边中点落在
+   对应边的直线上、中心在四边形内部；平行四边形走仿射分支，h20 == h21 == 0（精确 0）。
+10. 矩形 / 剪切平行四边形：lane_quads 只切一格、h20 == h21 == 0，lane_area_factors 每行
+    abs(J − 1) ≤ 1e-9（矩形泳道 J ≡ 1）。
+11. 左右锚点数不等（左 4 / 右 2）：station_union 收下所有归一化站位并把缺的插到另一侧；
+    相邻两道共享分隔线时，共享锚点站位上的接缝点逐点相同（C0，偏差 < 1e-9），任意目标 y
+    也都落在同一条接缝线上（沿线透视参数化逐格不同，是 spec §2.4 逐格单应的固有性质）；
+    rectify_gel_rgb 渲染出来的接缝两侧没有白缝 / 错位（两列都压在同一条源线上）。
+12. separators_of：n 道 → n+1 条共享分隔线（第 1 道左边 + 每道右边），lane_x_intervals 紧贴
+    累加、总宽 = 各道顶边宽度之和。
+13. 微笑胶整胶拉直：最外两条分隔线下垂（2 条弯曲道 + 2 条直道）、0 个透明像素
+    （min alpha == 255），顶边平齐 y_top（上方帽区保留到 y = 0）、底边平齐 y_bot，
+    同一条斜带在四道上对齐到 < 1 px。
+14. 质量守恒（新接口）：左右镜像的对称曲边道（每格 h20 == 0，逐行列平均 J 严格成立）+
+    20° 倾斜宽高斯带，Σ ink_rect·J·dy 与源胶二维积分相差 < 0.5%。
+15. 退化 / 自交 / 凹四边形：lane_quads 点名第几格、rectify_gel_rgb 补上第几道；
+    global_span 跨度不足、separators_of 不共用分隔线也抛 RuntimeError。
+
+不读用户文件、不开 app；合成图在内存里现算。run() 成功时只返回检查段数，失败抛 AssertionError。
+MASS_REPORT 留住第 6 / 14 段的实测数字，供人工核对。
 """
 import math
 import os
@@ -42,6 +58,27 @@ LEFT_POINTS = [[1.00, 0.60], [1.06, 1.55], [1.02, 2.90], [0.95, 4.10]]
 RIGHT_POINTS = [[3.00, 0.60], [2.96, 1.75], [3.04, 3.05], [2.95, 4.10 + 2.0 * math.tan(THETA)]]
 WARPED_LANE = {"left_points": LEFT_POINTS, "right_points": RIGHT_POINTS}
 RECT_LANE = {"left_points": [[1.0, 0.5], [1.0, 4.5]], "right_points": [[3.0, 0.5], [3.0, 4.5]]}
+
+# 新管线用的对称曲边道：两侧锚点 y 相同、x 关于 x = 2 镜像 → 每个切片 h20 == 0，
+# 逐行列平均 J 与墨量加权 J 相同，质量守恒恒等式严格成立（见第 14 段）。
+SYM_LEFT = [[1.00, 0.60], [1.15, 1.70], [1.25, 2.90], [1.40, 4.40]]
+SYM_RIGHT = [[3.00, 0.60], [2.85, 1.70], [2.75, 2.90], [2.60, 4.40]]
+SYM_LANE = {"left_points": SYM_LEFT, "right_points": SYM_RIGHT}
+
+# 微笑胶：5 条分隔线 / 4 道；中间三条底锚点 y = 4.40（直道），外面两条下垂到 4.90 / 5.10。
+# 首锚点全在 y = 0.80，所以 y_top = 0.80、y_bot = median(4.90, 4.40, 4.40, 4.40, 5.10) = 4.40。
+SMILE_SEPS = [
+    [[0.30, 0.80], [0.85, 2.60], [0.75, 4.90]],
+    [[1.75, 0.80], [1.80, 2.60], [1.78, 4.40]],
+    [[3.20, 0.80], [3.20, 2.60], [3.20, 4.40]],
+    [[4.65, 0.80], [4.62, 2.60], [4.63, 4.40]],
+    [[6.10, 0.80], [5.60, 2.60], [5.55, 5.10]],
+]
+SMILE_W_CM, SMILE_H_CM = 6.5, 6.0
+SMILE_PPC = 50.0
+SMILE_W, SMILE_H = int(round(SMILE_W_CM * SMILE_PPC)), int(round(SMILE_H_CM * SMILE_PPC))
+SMILE_OUT_PPC = 40.0
+SMILE_BAND_T = 0.45                            # 斜带在归一化纵向进度上的位置
 
 MASS_REPORT = {}
 
@@ -109,6 +146,147 @@ def _rgb_gel(gray):
         j = i * 3
         rgb[j] = rgb[j + 1] = rgb[j + 2] = gray[i]
     return rgb
+
+
+# ---------------------------------------------------------------- 新管线的测试辅助
+
+def _rgb_of(gray, w, h):
+    """任意尺寸的灰度 → 等通道 RGB 裸字节。"""
+    rgb = bytearray(w * h * 3)
+    j = 0
+    for i in range(w * h):
+        v = gray[i]
+        rgb[j] = rgb[j + 1] = rgb[j + 2] = v
+        j += 3
+    return bytes(rgb)
+
+
+def _map_h(h, u, v):
+    """单应矩阵作用在单位正方形上 → 源点（cm）：(x_s, y_s) = ((h00u+h01v+h02)/w, …)。"""
+    w = h[6] * u + h[7] * v + 1.0
+    return ((h[0] * u + h[1] * v + h[2]) / w, (h[3] * u + h[4] * v + h[5]) / w)
+
+
+def _polyline_point(points, t):
+    """测试自己的折线求值（不借 warp.eval_side）：y = y0 + t·(y_last − y0) 处线性插值 x。"""
+    xs = [p[0] for p in points]
+    ys = [p[1] for p in points]
+    y = ys[0] + t * (ys[-1] - ys[0])
+    i = 0
+    while i < len(ys) - 2 and y > ys[i + 1]:
+        i += 1
+    f = (y - ys[i]) / (ys[i + 1] - ys[i])
+    return (xs[i] + f * (xs[i + 1] - xs[i]), y)
+
+
+def _lane_point(lane, u, t):
+    """测试自己的 P(u, t) = (1 − u)·P_L(t) + u·P_R(t)。"""
+    ax, ay = _polyline_point(lane["left_points"], t)
+    bx, by = _polyline_point(lane["right_points"], t)
+    return ((1.0 - u) * ax + u * bx, (1.0 - u) * ay + u * by)
+
+
+def _seam_point(quads, at_right, y_cm):
+    """在 lane_quads 的某一格上取接缝点：目标 y → 该格 → 左（u=0）/ 右（u=1）边的源点。"""
+    for src, (_x0, _x1, yk, yk1) in quads:
+        if y_cm < yk1:
+            break
+    else:
+        src, (_x0, _x1, yk, yk1) = quads[-1]
+    v = (y_cm - yk) / (yk1 - yk)
+    return _map_h(warp.homography(src), 1.0 if at_right else 0.0, v)
+
+
+def _splat(gray, w, h, x_cm, y_cm, ink, ppc, rad=1):
+    """在 (x_cm, y_cm) 附近 rad 像素内把灰度压到 200 − ink（取最暗，不做平均）。"""
+    px = int(round(x_cm * ppc - 0.5))
+    py = int(round(y_cm * ppc - 0.5))
+    v = int(round(200.0 - ink))
+    for yy in range(py - rad, py + rad + 1):
+        if yy < 0 or yy >= h:
+            continue
+        row = yy * w
+        for xx in range(px - rad, px + rad + 1):
+            if 0 <= xx < w and gray[row + xx] > v:
+                gray[row + xx] = v
+
+
+def _smile_gel():
+    """微笑胶的源图：背景 200 + 顶边线（y = 0.80）+ 每道底边线 + t = 0.45 的斜带。
+
+    带和底边都按**测试自己**的 P 映射画：这样源图里的带就是「沿胶面同一个迁移进度」的
+    等 t 曲线，拉直后四道必须落在同一行上 —— 与实现无关的独立构造。
+    """
+    gray = bytearray(b"\xc8") * (SMILE_W * SMILE_H)
+    lanes = [{"left_points": SMILE_SEPS[i], "right_points": SMILE_SEPS[i + 1]}
+             for i in range(len(SMILE_SEPS) - 1)]
+    step = 0.5 / SMILE_PPC
+    # 顶边：所有分隔线首锚点都在 y = 0.80，画成一条横线（拉直后应压在第一行 body 上）
+    x = 0.20
+    while x <= 6.20:
+        _splat(gray, SMILE_W, SMILE_H, x, 0.80, 90.0, SMILE_PPC)
+        x += step
+    for lane in lanes:
+        # 底边：本道左右末锚点的连线（下垂道是一段斜线，拉直后应压在最后一行上）
+        a = lane["left_points"][-1]
+        b = lane["right_points"][-1]
+        m = max(2, int((abs(b[0] - a[0]) + abs(b[1] - a[1])) * 2.0 * SMILE_PPC))
+        for k in range(m + 1):
+            f = k / m
+            _splat(gray, SMILE_W, SMILE_H, a[0] + f * (b[0] - a[0]),
+                   a[1] + f * (b[1] - a[1]), 90.0, SMILE_PPC)
+        # 斜带：沿 t = 0.45 的一串等 t 线，墨量按 t 的高斯剖面叠（跨带 σ_t = 0.015）
+        for j in range(-60, 61):
+            tt = SMILE_BAND_T + j * 0.0005
+            ink = 150.0 * math.exp(-((tt - SMILE_BAND_T) ** 2) / (2.0 * 0.015 * 0.015))
+            if ink < 2.0 or tt < 0.0 or tt > 1.0:
+                continue
+            m = max(2, int(2.0 * SMILE_PPC))
+            for k in range(m + 1):
+                px, py = _lane_point(lane, k / m, tt)
+                _splat(gray, SMILE_W, SMILE_H, px, py, ink, SMILE_PPC, 0)
+    return gray, lanes
+
+
+def _sym_ink(x, y):
+    """第 14 段的宽高斯带：20° 倾斜、沿带很宽（跨满泳道）、跨带很窄。"""
+    dx, dy = x - 2.0, y - 2.6
+    a = dx * math.cos(THETA) + dy * math.sin(THETA)
+    b = -dx * math.sin(THETA) + dy * math.cos(THETA)
+    return AMP * math.exp(-(a * a / (2.0 * 1.2 * 1.2) + b * b / (2.0 * 0.12 * 0.12)))
+
+
+def _sym_gel():
+    """对称道整张胶的灰度：200 − _sym_ink。"""
+    g = bytearray(W * H)
+    for py in range(H):
+        y = (py + 0.5) / PPC
+        row = py * W
+        for px in range(W):
+            v = 200.0 - _sym_ink((px + 0.5) / PPC, y)
+            g[row + px] = 0 if v < 0.0 else (255 if v > 255.0 else int(round(v)))
+    return g
+
+
+def _ref_sym_mass(lane, nu=120, nt=800):
+    """(1/W)·∬_Ω _sym_ink dA：测试自己的 (u, t) 细网格 + 四角叉积，独立于 warp 的实现。"""
+    left = [_polyline_point(lane["left_points"], j / nt) for j in range(nt + 1)]
+    right = [_polyline_point(lane["right_points"], j / nt) for j in range(nt + 1)]
+    total = 0.0
+    for j in range(nt):
+        (a0x, a0y), (a1x, a1y) = left[j], left[j + 1]
+        (b0x, b0y), (b1x, b1y) = right[j], right[j + 1]
+        for i in range(nu):
+            u0, u1 = i / nu, (i + 1) / nu
+            p00 = (a0x + u0 * (b0x - a0x), a0y + u0 * (b0y - a0y))
+            p10 = (a0x + u1 * (b0x - a0x), a0y + u1 * (b0y - a0y))
+            p11 = (a1x + u1 * (b1x - a1x), a1y + u1 * (b1y - a1y))
+            p01 = (a1x + u0 * (b1x - a1x), a1y + u0 * (b1y - a1y))
+            d1 = (p11[0] - p00[0], p11[1] - p00[1])
+            d2 = (p10[0] - p01[0], p10[1] - p01[1])
+            total += _sym_ink((p00[0] + p11[0]) / 2.0, (p00[1] + p11[1]) / 2.0) * 0.5 * abs(
+                d1[0] * d2[1] - d1[1] * d2[0])
+    return total / warp.lane_width_cm(lane)
 
 
 def run():
@@ -299,6 +477,258 @@ def run():
     _raises(lambda: warp.lane_width_cm(zero_w), "宽度为 0")
     _raises(lambda: warp.sample_warped_lane(gray, W, H, PPC, zero_w), "宽度为 0")
     _raises(lambda: warp.sample_warped_lane(b"", 4, 4, PPC, WARPED_LANE), "缓冲区")
+    ok += 1
+
+    # 9) homography：单位正方形四角精确落到 q00/q10/q11/q01（< 1e-12 cm）；边中点落在对应
+    #    边的直线上；中心在四边形内部。换一组角点再验一次（不是只对某一种形状成立）。
+    quad = ((0.30, 0.40), (2.10, 0.55), (2.45, 3.60), (0.05, 3.30))
+    hq = warp.homography(quad)
+    assert len(hq) == 8
+    for (u, v), want in zip(((0.0, 0.0), (1.0, 0.0), (1.0, 1.0), (0.0, 1.0)), quad):
+        got = _map_h(hq, u, v)
+        assert _near(got, want, 1e-12), (u, v, got, want)
+    for (u, v), (pa, pb) in (((0.5, 0.0), (quad[0], quad[1])),
+                             ((1.0, 0.5), (quad[1], quad[2])),
+                             ((0.5, 1.0), (quad[2], quad[3])),
+                             ((0.0, 0.5), (quad[3], quad[0]))):
+        mx, my = _map_h(hq, u, v)
+        assert abs((pb[0] - pa[0]) * (my - pa[1]) - (pb[1] - pa[1]) * (mx - pa[0])) < 1e-12, (u, v)
+    cx, cy = _map_h(hq, 0.5, 0.5)
+    assert min(p[0] for p in quad) < cx < max(p[0] for p in quad), cx
+    assert min(p[1] for p in quad) < cy < max(p[1] for p in quad), cy
+    #    平行四边形（含剪切）：|Σ| = 0 → 仿射分支，h20 = h21 = 0（精确 0.0，不是 1e-17 的近似）
+    para = ((1.0, 0.5), (3.0, 0.5), (3.4, 4.5), (1.4, 4.5))
+    hp = warp.homography(para)
+    assert hp[6] == 0.0 and hp[7] == 0.0, hp
+    for (u, v), want in zip(((0.0, 0.0), (1.0, 0.0), (1.0, 1.0), (0.0, 1.0)), para):
+        assert _near(_map_h(hp, u, v), want, 1e-12), (u, v)
+    _raises(lambda: warp.homography(((0.0, 0.0), (1.0, 0.0), (1.0, 1.0))), "4 个")
+    ok += 1
+
+    # 10) 矩形 / 剪切平行四边形：lane_quads 只切一格、h20 == h21 == 0，lane_area_factors
+    #     每一行 abs(J − 1) ≤ 1e-9（目标条带与源四边形面积相等，w ≡ 1）。
+    quads = warp.lane_quads(RECT_LANE, 0.5, 4.5)
+    assert len(quads) == 2, len(quads)                 # 顶部帽区（0..0.5）+ 1 个 body
+    assert quads[0][1] == (0.0, 2.0, 0.0, 0.5), quads[0][1]
+    src, tgt = quads[1]
+    assert tgt == (0.0, 2.0, 0.5, 4.5), tgt
+    hr = warp.homography(src)
+    assert hr[6] == 0.0 and hr[7] == 0.0, hr
+    rect_js = warp.lane_area_factors(RECT_LANE, 0.5, 4.5, 25.0, 16)
+    assert len(rect_js) > 90, len(rect_js)
+    assert all(abs(j - 1.0) <= 1e-9 for j in rect_js), (min(rect_js), max(rect_js))
+    #    两侧同斜率斜边（剪切平行四边形）：仍然仿射、面积不变 → J ≡ 1
+    shear = {"left_points": [[1.0, 0.5], [1.4, 4.5]],
+             "right_points": [[3.0, 0.5], [3.4, 4.5]]}
+    sq = warp.lane_quads(shear, 0.5, 4.5)
+    assert len(sq) == 2, len(sq)                       # 帽区 + 1 个 body
+    hs = warp.homography(sq[1][0])
+    assert hs[6] == 0.0 and hs[7] == 0.0, hs
+    shear_js = warp.lane_area_factors(shear, 0.5, 4.5, 20.0, 8)
+    assert all(abs(j - 1.0) <= 1e-9 for j in shear_js), (min(shear_js), max(shear_js))
+    ok += 1
+
+    # 11) 左右锚点数不等（左 4 / 右 2）：station_union 收下所有归一化站位，并把右边界缺的
+    #     站位插进来；相邻两道共享分隔线时，接缝在 lane_quads 上是同一条折线（C0 < 1e-9），
+    #     rectify_gel_rgb 渲染出来的接缝两侧也没有缝 / 台阶。
+    ua_left = [[0.90, 0.50], [1.15, 1.55], [1.00, 3.05], [1.10, 4.50]]
+    ua_right = [[2.70, 0.50], [2.60, 4.50]]
+    assert len(ua_left) == 4 and len(ua_right) == 2
+    want_ts = [0.0, (1.55 - 0.50) / 4.0, (3.05 - 0.50) / 4.0, 1.0]
+    assert _near(warp.anchor_stations(ua_left), want_ts, 1e-15), warp.anchor_stations(ua_left)
+    assert _near(warp.anchor_stations(ua_right), [0.0, 1.0], 1e-15)
+    uni = warp.station_union(ua_left, ua_right)
+    assert _near(uni, want_ts, 1e-15), uni          # 右侧 2 点：左侧三个站位一个不少
+    assert _near(warp.station_union(ua_right, ua_left), want_ts, 1e-15)   # 顺序无关
+    #    两侧锚点数不同也切成同样的格数：左 4 锚点 → 3 个 body 小四边形
+    ua_quads = warp.lane_quads({"left_points": ua_left, "right_points": ua_right}, 0.5, 4.5)
+    assert len(ua_quads) == 4, len(ua_quads)           # 帽区 + 3 个 body
+
+    #    相邻两道共用同一条分隔线：接缝在两道里必须是**同一条折线**，共享锚点站位上逐点相同。
+    #    接缝做成竖直直线（x = 1.90），便于在像素上直接验证；中间锚点 y = 2.60 让两道的
+    #    站位并集都含 t = 0.5（真正的三处共享顶点，不是只有首末两点）。
+    c0_seps = [
+        [[0.40, 0.80], [0.60, 2.60], [0.50, 4.40]],
+        [[1.90, 0.80], [1.90, 2.60], [1.90, 4.40]],
+        [[3.20, 0.80], [3.25, 1.60], [3.30, 4.40]],
+    ]
+    c0_lanes = [{"left_points": c0_seps[0], "right_points": c0_seps[1]},
+                {"left_points": c0_seps[1], "right_points": c0_seps[2]}]
+    c0_top, c0_bot = warp.global_span(c0_seps)
+    assert abs(c0_top - 0.80) < 1e-12 and abs(c0_bot - 4.40) < 1e-12, (c0_top, c0_bot)
+    qa = warp.lane_quads(c0_lanes[0], c0_top, c0_bot)
+    qb = warp.lane_quads(c0_lanes[1], c0_top, c0_bot)
+    assert len(qa) == 3 and len(qb) == 4, (len(qa), len(qb))     # 帽区 + 2 / 3 格
+    c0_report = {"max_vertex": 0.0, "max_line": 0.0}
+    for t in (0.0, 0.5, 1.0):                                   # 两道共享的锚点站位
+        y = c0_top + t * (c0_bot - c0_top)
+        pa = _seam_point(qa, True, y)
+        pb = _seam_point(qb, False, y)
+        want = _polyline_point(c0_seps[1], t)
+        c0_report["max_vertex"] = max(c0_report["max_vertex"],
+                                      max(abs(pa[0] - pb[0]), abs(pa[1] - pb[1]),
+                                          abs(pa[0] - want[0]), abs(pa[1] - want[1])))
+    #    任意目标 y 上两道都落在同一条接缝线上：竖直分界线 → 源点 x 必须都是 1.90
+    #    （沿线方向的透视参数化逐格不同，是 spec §2.4 逐格单应的固有性质，接缝曲线本身不分叉）
+    for f in (0.01, 0.2, 0.37, 0.63, 0.9, 0.99):
+        y = c0_top + f * (c0_bot - c0_top)
+        pa = _seam_point(qa, True, y)
+        pb = _seam_point(qb, False, y)
+        c0_report["max_line"] = max(c0_report["max_line"],
+                                    abs(pa[0] - 1.90), abs(pb[0] - 1.90))
+        assert c0_top - 1e-9 <= pa[1] <= c0_bot + 1e-9, (f, pa)
+        assert c0_top - 1e-9 <= pb[1] <= c0_bot + 1e-9, (f, pb)
+    assert c0_report["max_vertex"] < 1e-9, c0_report
+    assert c0_report["max_line"] < 1e-9, c0_report
+
+    #    渲染路径：源图上画一条压着接缝的竖直暗线（x = 1.90），拉直后接缝两侧的那两列
+    #    必须都压在这条线上（没有白缝、没有错位），而离接缝两像素外仍是背景。
+    c0_w_cm, c0_h_cm = 4.0, 5.0
+    c0_ppc = 40.0
+    c0_w, c0_h = int(round(c0_w_cm * c0_ppc)), int(round(c0_h_cm * c0_ppc))
+    c0_gray = bytearray(b"\xc8") * (c0_w * c0_h)
+    for py in range(c0_h):
+        for dx in (-1, 0, 1):
+            px = int(round(1.90 * c0_ppc - 0.5)) + dx
+            if 0 <= px < c0_w:
+                c0_gray[py * c0_w + px] = 30
+    c0_ow, c0_oh, c0_rgba = warp.rectify_gel_rgb(_rgb_of(c0_gray, c0_w, c0_h), c0_w, c0_h,
+                                                 c0_ppc, c0_lanes, c0_ppc)
+    assert (c0_ow, c0_oh) == (112, 176), (c0_ow, c0_oh)     # 1.5 + 1.3 cm 宽、4.4 cm 高
+    seam_px = int(round(1.5 * c0_ppc))
+    assert min(c0_rgba[3::4]) == 255
+    for iy in (10, 60, 140):
+        o = (iy * c0_ow) * 4
+        left_edge = c0_rgba[o + (seam_px - 1) * 4]
+        right_edge = c0_rgba[o + seam_px * 4]
+        far_left = c0_rgba[o + (seam_px - 4) * 4]
+        far_right = c0_rgba[o + (seam_px + 3) * 4]
+        assert left_edge < 120 and right_edge < 120, (iy, left_edge, right_edge)
+        assert far_left > 180 and far_right > 180, (iy, far_left, far_right)
+    ok += 1
+
+    # 12) separators_of：n 道 → n+1 条共享分隔线（第 1 道左边 + 每道右边）；lane_x_intervals
+    #     按道紧贴累加，总宽 = 各道顶边宽度之和。
+    seps = warp.separators_of(c0_lanes)
+    assert len(seps) == 3, len(seps)
+    for got, want in zip(seps, c0_seps):
+        assert len(got) == len(want), (got, want)
+        for g, w in zip(got, want):
+            assert _near(g, w, 1e-12), (g, w)
+    xs = warp.lane_x_intervals(c0_lanes)
+    assert _near(xs[0], (0.0, 1.5), 1e-12) and _near(xs[1], (1.5, 2.8), 1e-12), xs
+    assert abs(xs[-1][1] - sum(abs(l["right_points"][0][0] - l["left_points"][0][0])
+                               for l in c0_lanes)) < 1e-12
+    one = warp.separators_of([c0_lanes[0]])
+    assert len(one) == 2, len(one)
+    ok += 1
+
+    # 13) 微笑胶整胶拉直：左 1–3 道下垂弯曲、右道直；0 个透明像素、顶边平齐 y_top（帽区保留
+    #     到 y = 0）、底边平齐 y_bot、同一条斜带在四道上对齐到 < 1 px。
+    smile_gray, smile_lanes = _smile_gel()
+    s_top, s_bot = warp.global_span(SMILE_SEPS)
+    assert abs(s_top - 0.80) < 1e-12 and abs(s_bot - 4.40) < 1e-12, (s_top, s_bot)
+    s_ow, s_oh, s_rgba = warp.rectify_gel_rgb(_rgb_of(smile_gray, SMILE_W, SMILE_H),
+                                              SMILE_W, SMILE_H, SMILE_PPC,
+                                              smile_lanes, SMILE_OUT_PPC)
+    assert (s_ow, s_oh) == (232, 176), (s_ow, s_oh)       # 4 × 1.45 cm × 40 ppc、4.40 cm
+    assert len(s_rgba) == s_ow * s_oh * 4
+    assert min(s_rgba[3::4]) == 255, "拉直图出现了透明像素"
+    #    帽区：y_top 之上（0..y_top）仍保留，第一行 body 正好在 y_top，最后一行在 y_bot 之内
+    iy0 = int(math.ceil(s_top * SMILE_OUT_PPC - 0.5))
+    assert iy0 == 32, iy0
+    assert (s_oh - 0.5) / SMILE_OUT_PPC <= s_bot + 1e-12
+    #    每道的像素列：按顶边宽度累加（1.45 cm → 58 px）
+    cols = [0, 58, 116, 174, 232]
+    want_row = s_top + SMILE_BAND_T * (s_bot - s_top)     # 2.42 cm
+    want_px = want_row * SMILE_OUT_PPC - 0.5
+    peaks = []
+    for k in range(len(cols) - 1):
+        best, best_v = -1, 1e9
+        for iy in range(iy0, s_oh):
+            o = iy * s_ow * 4
+            acc = 0
+            for ix in range(cols[k], cols[k + 1]):
+                acc += s_rgba[o + ix * 4]
+            m = acc / float(cols[k + 1] - cols[k])
+            if m < best_v:
+                best, best_v = iy, m
+        peaks.append(best)
+        assert abs(best - want_px) <= 1.0, (k + 1, best, want_px, best_v)
+    assert max(peaks) - min(peaks) <= 1, peaks        # 四道上的斜带落在同一行
+    #    顶 / 底对齐：第一条 body 行压在顶边线（y = 0.80）上，最后一行压在各道底边线上
+    #    （下垂道的底边在源图里是斜的，拉直后仍落在同一行）。
+    for k in range(len(cols) - 1):
+        for iy in (iy0, s_oh - 1):
+            o = iy * s_ow * 4
+            acc = 0
+            for ix in range(cols[k], cols[k + 1]):
+                acc += s_rgba[o + ix * 4]
+            assert acc / float(cols[k + 1] - cols[k]) < 140.0, (k + 1, iy)
+    MASS_REPORT["smile"] = {"out": (s_ow, s_oh), "iy0": iy0, "peaks": peaks,
+                            "want_px": want_px, "min_alpha": min(s_rgba[3::4])}
+    ok += 1
+
+    # 14) 质量守恒（新接口）：对称曲边道（每格 h20 == 0 → 逐行列平均 J 严格成立）+
+    #     20° 倾斜宽高斯带；Σ ink_rect·J·dy 与源胶二维积分相差 < 0.5%。
+    sym_top, sym_bot = warp.global_span([SYM_LEFT, SYM_RIGHT])
+    sym_quads = warp.lane_quads(SYM_LANE, sym_top, sym_bot)
+    assert len(sym_quads) == 4, len(sym_quads)          # 帽区 + 3 个 body
+    assert sym_quads[0][1][2] == 0.0 and abs(sym_quads[0][1][3] - sym_top) < 1e-12
+    for qsrc, _qtgt in sym_quads:
+        assert warp.homography(qsrc)[6] == 0.0, warp.homography(qsrc)[6]   # h20 精确为 0
+    sym_gray = _sym_gel()
+    sym_ow, sym_oh, sym_rgba = warp.rectify_gel_rgb(_rgb_of(sym_gray, W, H), W, H, PPC,
+                                                    [SYM_LANE], PPC)
+    sym_js = warp.lane_area_factors(SYM_LANE, sym_top, sym_bot, PPC, 64)
+    sym_iy0 = int(math.ceil(sym_top * PPC - 0.5))
+    assert sym_oh == int(round(sym_bot * PPC)), (sym_oh, sym_bot * PPC)
+    #    面积因子的行与拉直图 body 行逐行对齐：行数、行中心两边同一套 (iy + 0.5)/ppc
+    body_rows = [iy for iy in range(sym_oh) if (iy + 0.5) / PPC >= sym_top]
+    assert len(sym_js) == len(body_rows), (len(sym_js), len(body_rows))
+    assert sym_ow == int(round(warp.lane_width_cm(SYM_LANE) * PPC)), sym_ow
+    comp = 0.0
+    for j, J in enumerate(sym_js):
+        o = (sym_iy0 + j) * sym_ow * 4
+        acc = 0
+        for ix in range(sym_ow):
+            acc += 200 - sym_rgba[o + ix * 4]
+        comp += (acc / float(sym_ow)) * J
+    comp /= PPC
+    ref2 = _ref_sym_mass(SYM_LANE)
+    rel2 = abs(comp - ref2) / ref2
+    MASS_REPORT["quad"] = {"rows": len(sym_js), "iy0": sym_iy0, "computed": comp,
+                           "reference": ref2, "rel": rel2,
+                           "J_min": min(sym_js), "J_max": max(sym_js)}
+    assert rel2 < 0.005, MASS_REPORT["quad"]
+    assert min(sym_js) < 0.8 < max(sym_js), (min(sym_js), max(sym_js))   # J 真的偏离 1
+    ok += 1
+
+    # 15) 退化 / 自交 / 凹四边形：lane_quads 点名第几格、rectify_gel_rgb 再补上第几道；
+    #     global_span 跨度不足、separators_of 不共用分隔线也抛 RuntimeError。
+    crossed = {"left_points": [[3.0, 0.5], [3.0, 4.5]], "right_points": [[1.0, 0.5], [1.0, 4.5]]}
+    msg = _raises(lambda: warp.lane_quads(crossed, 0.0, 4.5), "det(H)")
+    assert "第 1 格" in msg, msg                                 # 左右翻过来 → det(H) < 0
+    msg = _raises(lambda: warp.rectify_gel_rgb(bytes(W * H * 3), W, H, PPC, [crossed], PPC), "第 1 道")
+    assert "帽区" in msg or "第 1 格" in msg, msg                 # 帽区先塌，报错也要点名第几道
+    #    凹（自交）四边形：第 2 格的下边翻了过来
+    bow = {"left_points": [[1.0, 0.5], [1.0, 2.6], [1.2, 4.6]],
+           "right_points": [[2.0, 0.5], [1.9, 2.6], [0.5, 4.6]]}
+    msg = _raises(lambda: warp.lane_quads(bow, 0.5, 4.6), "第 2 格")
+    assert "det(H)" in msg or "w" in msg, msg
+    #    全局跨度不足 0.05 cm：两条几乎重合的分隔线没有可拉直的内容
+    flat_seps = [[[1.0, 0.80], [1.0, 0.83]], [[2.0, 0.80], [2.0, 0.83]]]
+    _raises(lambda: warp.global_span(flat_seps), "跨度")
+    #    相邻两道没有共用分隔线（右边与下一道的左边坐标不同）
+    bad_pair = [{"left_points": c0_seps[0], "right_points": c0_seps[1]},
+                {"left_points": [[1.95, 0.80], [1.95, 4.40]], "right_points": c0_seps[2]}]
+    msg = _raises(lambda: warp.separators_of(bad_pair), "没有共用分隔线")
+    assert "第 1 道" in msg and "第 2 道" in msg, msg
+    #    锚点数对不上也不能悄悄当成同一条线
+    bad_len = [{"left_points": c0_seps[0], "right_points": c0_seps[1]},
+               {"left_points": [[1.90, 0.80], [1.90, 4.40]],
+                "right_points": c0_seps[2]}]
+    _raises(lambda: warp.separators_of(bad_len), "一一对应")
     ok += 1
 
     return ok

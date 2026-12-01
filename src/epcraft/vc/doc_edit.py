@@ -70,14 +70,22 @@ def plan_edit(document, model, trim=None, names=None, marker_lane=None):
             raise workbench.WorkbenchError("marker 泳道 %d 超出 1–%d" % (ml, n))
         ln = model["lanes"][ml - 1]
         H = model["gel"]["height_cm"]
+        t_origin = vc_file.transformed_origin(document)
+        if t_origin is not None:
+            from ..gel import warp
+            bx, by0 = t_origin
+            la, lb = warp.lane_x_intervals(model["lanes"])[ml - 1]
+        else:
+            bx, by0 = gx, gy
         moved = 0
         for c in vc_file.lay_children(L["marker bands"]):
-            (ax, ay), (bx, by) = vc_file.line_ends(c)
+            (ax, ay), (bx_end, by) = vc_file.line_ends(c)
             y = (ay + by) / 2.0
-            # band 线横跨泳道在它自己那一行的宽度（梯形泳道按 y 取 L(y)..R(y)），不是胶顶那行
-            la, lb = workbench.lane_bounds(ln, (y - gy) / PT, H)
-            x0, x1 = X(la - workbench.GRAB_CM), X(lb + workbench.GRAB_CM)
-            if max(abs(ax - x0), abs(bx - x1), abs(ay - y), abs(by - y)) > 0.01:
+            if t_origin is None:
+                la, lb = workbench.lane_bounds(ln, (y - by0) / PT, H)
+            x0 = bx + (la - workbench.GRAB_CM) * PT
+            x1 = bx + (lb + workbench.GRAB_CM) * PT
+            if max(abs(ax - x0), abs(bx_end - x1), abs(ay - y), abs(by - y)) > 0.01:
                 ops.append({"op": "reshape", "id": c["id"], "points": [[x0, y], [x1, y]], "closed": False})
                 moved += 1
         if moved:

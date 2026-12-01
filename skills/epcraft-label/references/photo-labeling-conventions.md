@@ -91,35 +91,35 @@ sync 就从 `ep-meta.photo` 的**原图**按新框重裁胶面图、原地换像
 
 ## 4. 文档结构（`fig.vectorcraft`）
 
-单位 pt，原点左上、y 向下；1 cm = 72/2.54 pt。四块画板（顺序固定）：
+单位 pt，原点左上、y 向下；1 cm = 72/2.54 pt。五块画板（按 `layout.BOARDS` 顺序，前四块自上而下排在左侧 `x = 0`、`BOARD_GAP = 36 pt`，`Profiles` 排在右侧 `x = max(左侧画板宽) + 36 pt, y = 0`）：
 
-| # | 画板 | 内容 | 导出 |
-|---|---|---|---|
-| 0 | `Figure` | 胶面（按保留泳道剪切/拼接）+ 泳道名 + marker 标签，页边距按页面规则 | → `fig.png`（`document.export {artboard: 0, ppi: dpi}`） |
-| 1 | `Workbench` | 整块胶面、所有泳道线、积分窗、marker 条带线、叫出来的带的刻度、泳道号 | 不导出 |
-| 2 | `Profiles` | 每道一条 `ink` 曲线 | 不导出（用户可手动导） |
-| 3 | `Crop` | 原照片预览 + 裁切框 | 从不导出 |
+| 画板 | 内容 | 导出 |
+|---|---|---|
+| `Crop` | 原照片预览 + 裁切框 | `--canvas crop` |
+| `Lanes` | 整块胶面、所有泳道分隔折线、`trimmed`、`tag n` / `edge n.*` | `--canvas lanes` |
+| `Transformation` | 分段 3×3 单应拉直后的 `"transformed gel"`、`t-tag n`、`marker bands`、`sample bands` | `--canvas transform` |
+| `Figure` | 从 `"transformed gel"` 简单矩形剪切出的 `gel seg k` + 泳道名 + marker 标签，页边距按页面规则 | → `fig.png`（`--canvas figure`） |
+| `Profiles` | 每道一条 `ink` 曲线（在拉直胶上采样，带逐行 Jacobian 补偿） | `--canvas profile` |
 
-Figure 在 Workbench **下方**（变宽变高不会压到 Workbench），Profiles 在 Workbench 右边，Crop 在 Workbench **左边**
-（`x = −(crop_w + BOARD_GAP)`、`y = 0`，Workbench 与 Profiles 怎么变都不挪它）。
-Crop 的比例：pt / 原图像素 `s = width_cm·PT / 框宽px`，所以框画出来正好和 Workbench 上的胶面一样宽；画板 = 预览图外扩 0.3 cm。
-非打印图层也会被 `document.export` 画出来，所以 Figure 画板上只放可打印的东西。
+Crop 的比例：pt / 原图像素 `s = width_cm·PT / 框宽px`，所以框画出来正好和 `Lanes` 上的胶面一样宽；画板 = 预览图外扩 0.3 cm。
+非打印图层也会被 `document.export` 画出来，所以 `Figure` 画板上只放可打印的东西。
 
 ### 图层与对象名（名字 / 图层就是文档与分析之间的绑定）
 
 | 图层 | 画板 | 锁 / 打印 | 对象 | 用户可改 |
 |---|---|---|---|---|
-| `gel` | 全部 | 锁定、打印 | Workbench：一张图 `gel`；Figure：每个保留段一个剪切组 `gel seg k` | 否 |
-| `analysis` | Workbench | 锁定、不打印 | 泳道号 `tag n`（灰）+ 每道顶 / 底起止边 `edge n.1` / `edge n.2`（浅蓝：把该道两条分隔线的首锚点、末锚点各自连起来，曲边道就跟着斜） | 否（每次 sync 重建） |
-| `sample bands` | Workbench | 不锁、不打印 | 样品带的短刻度 `peak n.k`（绿，k = 道内自上而下的序号）；中点落在哪道就是哪道，名字不参与判断，用户画的线叫什么都可以 | **拖、加、删**（= 该道的 override，见 spec §7.5） |
-| `lanes` | Workbench | 不锁、不打印 | 开放折线 `lane`（青，**无 `live`**）；是**分隔线**：相邻泳道共用一条，n 道 = n+1 条，任意锚点数（两点 = 直边，三点以上 = 曲边） | **拖、加锚点、加、删** |
-| `trimmed` | Workbench | 不锁、不打印 | trim 标记：胶顶上方横跨泳道的灰色短线 `trim`，中点落在哪道就拿掉哪道 | **画、删** |
-| `marker bands` | Workbench | 不锁、不打印 | 横线 `band <MW>`（品红），伸出 marker 泳道 0.15 cm | **拖、删、改名** |
-| `labels` | Figure | 不锁、打印 | `label lane n`、`label band <MW>`（并带：`label band 21/20`）、用户自加的任意文字 | **文字与样式**；位置归 agent |
-| `profiles` | Profiles | 锁定、打印 | 曲线、坐标、刻度、泳道说明 | 否（每次 sync 重建） |
-| `photo` | Crop | 锁定、不打印 | 一张图 `photo`：内嵌 JPEG 预览（长边 ≤ 2000 px，`xf = [s·k,0,0,s·k,X,Y]`，k = 原图px / 预览px） | 否 |
-| `crop` | Crop | 不锁、不打印 | 矩形 `crop`（4 锚点闭合路径，`live.shape:"rectangle"`），绿 `(0, 0.75, 0.25)`、0.75 pt、无填充；锚点顺序 = 胶面的 TL TR BR BL（TL–TR = 孔那条边，转多少度都一样） | **挪、转、按 Shift 缩放** |
-| `ep-meta` | Workbench 画板外 | 隐藏、锁定、不打印 | 一个文字对象 `ep-meta`：运行元数据 JSON | 否 |
+| `gel` | `Lanes` / `Figure` | 锁定、打印 | `Lanes`：一张图 `gel`；`Figure`：每个保留段一个简单矩形剪切组 `gel seg k`（裁自 `transformed gel`） | 否 |
+| `transformed` | `Transformation` | 锁定、打印 | 一张完整拉直后的图 `transformed gel`（保留顶孔 `[0, Y_top]`，无白角/锯齿） | 否 |
+| `analysis` | `Lanes` / `Transformation` | 锁定、不打印 | `Lanes`：`tag n`（灰）+ `edge n.1` / `edge n.2`（浅蓝起止边）；`Transformation`：`t-tag n`（灰） | 否（每次重建） |
+| `sample bands` | `Transformation` | 不锁、不打印 | 样品带的短刻度 `peak n.k`（绿，k = 道内自上而下的序号）；中点落在哪道就是哪道 | **拖、加、删**（= 该道的 override） |
+| `lanes` | `Lanes` | 不锁、不打印 | 开放折线 `lane`（青，**无 `live`**）；是**分隔线**：相邻泳道共用一条，n 道 = n+1 条，任意锚点数（两点 = 直边，三点以上 = 曲边） | **拖、加锚点、加、删** |
+| `trimmed` | `Lanes` | 不锁、不打印 | trim 标记：胶顶上方横跨泳道的灰色短线 `trim`，中点落在哪道就拿掉哪道 | **画、删** |
+| `marker bands` | `Transformation` | 不锁、不打印 | 横线 `band <MW>`（品红），伸出 marker 泳道 0.15 cm | **拖、删、改名** |
+| `labels` | `Figure` | 不锁、打印 | `label lane n`、`label band <MW>`（并带：`label band 21/20`）、用户自加的任意文字 | **文字与样式**；位置归 agent |
+| `profiles` | `Profiles` | 锁定、打印 | 曲线、坐标、刻度、泳道说明 | 否（每次重建） |
+| `photo` | `Crop` | 锁定、不打印 | 一张图 `photo`：内嵌 JPEG 预览（长边 ≤ 2000 px，`xf = [s·k,0,0,s·k,X,Y]`，k = 原图px / 预览px） | 否 |
+| `crop` | `Crop` | 不锁、不打印 | 矩形 `crop`（4 锚点闭合路径，`live.shape:"rectangle"`），绿 `(0, 0.75, 0.25)`、0.75 pt、无填充；锚点顺序 = 胶面的 TL TR BR BL | **挪、转、按 Shift 缩放** |
+| `ep-meta` | 画板外 | 隐藏、锁定、不打印 | 一个文字对象 `ep-meta`：运行元数据 JSON（含 `transform` 块记录 `ref_span_cm` / `lane_widths_cm` / `out_size_cm` / `warped_lanes` / `blob_key`） | 否 |
 
 线宽 0.5 pt。`ep-meta` 里存：skill 版本、照片路径、胶体预设、marker 预设、dpi、Profiles 版式、render 时的泳道名、
 marker 标签表、**上一次的泳道中心**（给标签匹配用）、上一次的 band 线（给 sync 的改动摘要用）、种子信息、
@@ -307,9 +307,9 @@ marker 标签表、**上一次的泳道中心**（给标签匹配用）、上一
 - **保留段**：没 trim 的泳道里，连续的成一段，泳道外的胶（第 1 道左边、第 n 道右边，以及任何一道自己的边界之外）**被丢弃**。
   相邻且都保留的两段**对接**（无白缝、无拼缝线）；被 trim 的泳道隔开的段边界仍留 `SPLICE_GAP_CM = 0.15 cm` 的白缝
   （拼缝披露；没有额外的线），拼缝规则本身不变。输出宽度 = 各保留段宽度之和 + （段数 − 1）× 0.15 cm。
-- **直边段**（两侧都只有两个锚点、且上下边水平）用矩形 / 四边形剪切组裁，与旧版逐像素一致；**曲边或斜边段**
-  （任一侧 ≥ 3 个锚点，或上下边不水平）先按 `P(u,t) = (1-u)P_L(t) + u P_R(t)` 重采样成矩形条（`gel seg k` 是一张
-  普通图片），拼进段里 —— 边界被拉直、斜着的带也被一起扶正。详见 spec `curved-lane-rectification.md`。
+- **全部泳道统一从 `03 - Transformation` 剪切**：`lanes-to-transform` 先按分隔线锚点并集把每条泳道切成多个小四边形，
+  每格做精确 3×3 透视单应变换（`Y_top = median(S_k[0].y)`、`Y_bot = median(S_k[-1].y)`，顶孔 `[0, Y_top]` 补一块顶盖四边形保留不裁剪，
+  底部不外推、整张拉直图完全不透明）合成一张矩形 `"transformed gel"`；`04 - Figure` 的每个 `gel seg k` 都只是对 `"transformed gel"` 做简单矩形 `clip` 剪切，边界平齐、条带扶正、没有底边锯齿。详见 spec `five-canvas-quad-rectification.md`。
   不拉伸、不上下位移、不调色（重采样只做几何，不做灰度变换）。
 - **泳道名**：`label lane n` 用**原泳道号**（留下的第 8 道还是 `label lane 8`），Arial 8 pt；
   **按墨迹框摆**：框的底边在胶顶上方 4 pt、框的中线对准泳道中心。角度 0° 时就是「水平居中、基线离胶顶 4 pt」；
@@ -335,21 +335,24 @@ marker 标签表、**上一次的泳道中心**（给标签匹配用）、上一
 
 ## 9. 阶段命令（原来的一次性 sync）
 
-一次性的 `sync` 已经拆成按画板分工的阶段命令：每个阶段只动自己那几层，所以「用户改到哪就重跑哪」是安全的。恢复用 `pipeline --entry=<stage>`，单跑一个阶段用同名的 `epcraft canvas` / `epcraft crop` / `epcraft workbench` 命令：
+一次性的 `sync` 已经拆成按画板分工的阶段命令：每个阶段只动自己那几层，所以「用户改到哪就重跑哪」是安全的。恢复用 `pipeline --entry=<stage>`，单跑一个阶段用同名的 `epcraft canvas` / `epcraft crop` / `epcraft lanes` / `epcraft transform` 命令：
 
 ```bash
-epcraft pipeline fig.vectorcraft --entry=crop-to-workbench   # Crop 框挪过：重裁胶面、重种子 Workbench
-epcraft pipeline fig.vectorcraft --entry=lane-position      # 分隔线由外部坐标重放
-epcraft pipeline fig.vectorcraft --entry=lane-label         # 分隔线定稿：只重做泳道号 / 名字 / trim
-epcraft pipeline fig.vectorcraft --entry=marker-band-detect # 梯子整体偏了：重建 band <MW> 线
-epcraft pipeline fig.vectorcraft --entry=sample-band-detect # 样品刻度：丢掉手改、按纯自动重叫
-epcraft pipeline fig.vectorcraft --entry=workbench-to-figure # 派生 Figure + fig.png + fig.mw.json
-epcraft pipeline fig.vectorcraft --entry=export              # 只重导 PNG
+epcraft pipeline fig.vectorcraft --entry=crop-to-lanes        # Crop 框挪过：重裁胶面、重种子 02 - Lanes
+epcraft pipeline fig.vectorcraft --entry=lane-position        # 分隔线由外部坐标重放
+epcraft pipeline fig.vectorcraft --entry=lane-label           # 分隔线定稿：只重做泳道号 / 名字 / trim
+epcraft pipeline fig.vectorcraft --entry=lanes-to-transform   # 分隔线拖弯过：分段单应拉直 → 03 - Transformation
+epcraft pipeline fig.vectorcraft --entry=marker-band-detect   # 梯子整体偏了：重建 band <MW> 线
+epcraft pipeline fig.vectorcraft --entry=sample-band-detect   # 样品刻度：丢掉手改、按纯自动重叫
+epcraft pipeline fig.vectorcraft --entry=transform-to-figure  # 派生 Figure + fig.png
+epcraft pipeline fig.vectorcraft --entry=transform-to-profile # 派生 Profiles + fig.mw.json
+epcraft pipeline fig.vectorcraft --entry=export               # 只重导 PNG
 
-epcraft canvas crop-to-workbench fig.vectorcraft [--dpi 300] [--port 7797]
-epcraft workbench lane-label fig.vectorcraft [--lanes lanes.json] [--trim-lanes 1,14-15] [--label-angle 0] [--port 7797]
-epcraft workbench marker-band-detect fig.vectorcraft [--markers src/epcraft/data/markers.json --preset 3] [--lane N] [--port 7797]
-epcraft workbench sample-band-detect fig.vectorcraft [--reset-peaks [N ...]] [--port 7797]
+epcraft canvas crop-to-lanes fig.vectorcraft [--dpi 300] [--port 7797]
+epcraft lanes lane-label fig.vectorcraft [--lanes lanes.json] [--trim-lanes 1,14-15] [--label-angle 0] [--port 7797]
+epcraft canvas lanes-to-transform fig.vectorcraft [--port 7797]
+epcraft transform marker-band-detect fig.vectorcraft [--markers src/epcraft/data/markers.json --preset 3] [--lane N] [--port 7797]
+epcraft transform sample-band-detect fig.vectorcraft [--reset-peaks [N ...]] [--port 7797]
 ```
 
 看门狗规则（`pipeline` 与单阶段命令一样）：每个阶段只写自己那一组对象，别的层一律不动；已经是最新时是 0 个改动（`[i]` 一行，算成功）。`--dpi` 只在 `ep-meta` 没记 dpi 时用。
@@ -465,15 +468,15 @@ epcraft pipeline fig.vectorcraft --entry=workbench-to-figure
 `lane-label` 管名字与 trim，`marker-band-detect` 管换梯子：
 
 ```bash
-epcraft workbench lane-label fig.vectorcraft [--lanes lanes.json] [--trim-lanes 1,8-15] \
+epcraft lanes lane-label fig.vectorcraft [--lanes lanes.json] [--trim-lanes 1,8-15] \
         [--shift-labels K] [--label N=TEXT …] [--label-angle 0] [--port 7797]
-epcraft workbench marker-band-detect fig.vectorcraft [--markers … --preset …] [--lane N] [--port 7797]
+epcraft transform marker-band-detect fig.vectorcraft [--markers … --preset …] [--lane N] [--port 7797]
 ```
 
-`lane-label` 读活文档（`workbench.from_document`，泳道号 = Workbench 上现在的泳道），生成与 `plan_sync` 同一套 op，
+`lane-label` 读活文档（`workbench.from_document`，泳道号 = `02 - Lanes` 上现在的泳道），生成与 `plan_sync` 同一套 op，
 落在一个撤销组里，只动 `analysis`（泳道号）、`trimmed`（trim 标记）与 `ep-meta`，**从不挪分隔线**。`marker-band-detect --lane N`
-把 `marker bands` 层的每条线 `reshape` 到泳道 N 并重写 `ep-meta.marker_lane`。两者完成后都用
-`--entry=workbench-to-figure`（需要曲线时再加 `--entry=workbench-to-profile`）刷新派生画板。
+把 `03 - Transformation` `marker bands` 层的每条线 `reshape` 到泳道 N 并重写 `ep-meta.marker_lane`。两者完成后都用
+`--entry=transform-to-figure`（需要曲线时再加 `--entry=transform-to-profile`）刷新派生画板。
 
 | 选项 | 做的事 |
 |---|---|
@@ -504,32 +507,35 @@ epcraft pipeline photo.jpeg --out fig.vectorcraft \
         --gel-size src/epcraft/data/gel_size.json [--trim-lanes 1,2,14-15] [--dpi 300] [--profiles stack|strips] \
         [--label-angle 90] [--marker-label-angle 0] [--port 7797]
 
-# 单阶段（与 pipeline 的阶段同名）：画板创建（离线）→ 打开文档 → 照片进 Crop → 自动放框 → 裁胶种 Workbench
+# 单阶段（与 pipeline 的阶段同名）：画板创建（离线）→ 打开文档 → 照片进 Crop → 自动放框 → 裁胶种 Lanes → 拉直进 Transformation
 epcraft canvas init-canvas fig.vectorcraft
 epcraft launch fig.vectorcraft
 epcraft canvas img-to-crop photo.jpeg --doc fig.vectorcraft --gel-size src/epcraft/data/gel_size.json
 epcraft crop detect fig.vectorcraft
-epcraft canvas crop-to-workbench fig.vectorcraft --markers src/epcraft/data/markers.json --preset 3 --lanes lanes.json
-epcraft workbench lane-position fig.vectorcraft --mode auto
-epcraft workbench lane-label fig.vectorcraft
-epcraft workbench marker-band-detect fig.vectorcraft
-epcraft workbench sample-band-detect fig.vectorcraft
+epcraft canvas crop-to-lanes fig.vectorcraft --markers src/epcraft/data/markers.json --preset 3 --lanes lanes.json
+epcraft lanes lane-position fig.vectorcraft --mode auto
+epcraft lanes lane-label fig.vectorcraft
+epcraft canvas lanes-to-transform fig.vectorcraft
+epcraft transform marker-band-detect fig.vectorcraft
+epcraft transform sample-band-detect fig.vectorcraft
 
 # 用户在 VectorCraft 里改完之后：从「改动归属的那一阶段」续跑
-epcraft pipeline fig.vectorcraft --entry=crop-to-workbench   # 挪了 Crop 框
-epcraft pipeline fig.vectorcraft --entry=lane-label          # 拖了分隔线，只重做号 / 名字 / trim
-epcraft pipeline fig.vectorcraft --entry=marker-band-detect  # 整把梯子偏了
-epcraft pipeline fig.vectorcraft --entry=workbench-to-figure # 派生 Figure + fig.png + fig.mw.json
+epcraft pipeline fig.vectorcraft --entry=crop-to-lanes        # 挪了 Crop 框
+epcraft pipeline fig.vectorcraft --entry=lane-label           # 拖了分隔线，只重做号 / 名字 / trim
+epcraft pipeline fig.vectorcraft --entry=lanes-to-transform   # 分隔线改过，重拉直进 Transformation
+epcraft pipeline fig.vectorcraft --entry=marker-band-detect   # 整把梯子偏了
+epcraft pipeline fig.vectorcraft --entry=transform-to-figure  # 派生 Figure + fig.png
+epcraft pipeline fig.vectorcraft --entry=transform-to-profile # 派生 Profiles + fig.mw.json
 
 # agent 替用户改 trim / 泳道名 / marker 泳道（§9d）
-epcraft workbench lane-label fig.vectorcraft --trim-lanes 1,8-15 --shift-labels 1 --label 9=M
-epcraft workbench marker-band-detect fig.vectorcraft --lane 2
+epcraft lanes lane-label fig.vectorcraft --trim-lanes 1,8-15 --shift-labels 1 --label 9=M
+epcraft transform marker-band-detect fig.vectorcraft --lane 2
 
 # 控制口 / 按画板导出 / 画板 JSON 交换（§13）
 epcraft launch [fig.vectorcraft] [--port 7797]
 epcraft export fig.vectorcraft --canvas figure [--out fig.png] [--dpi 300] [--background white] [--port 7797]
-epcraft export fig.vectorcraft --canvas workbench --format json [--out workbench.json]   # 省略 --out = <stem>.workbench.json
-epcraft import fig.vectorcraft --canvas workbench --input workbench.json [--port 7797]
+epcraft export fig.vectorcraft --canvas lanes --format json [--out lanes.json]   # 省略 --out = <stem>.lanes.json
+epcraft import fig.vectorcraft --canvas lanes --input lanes.json [--port 7797]
 
 ```
 
@@ -579,8 +585,8 @@ epcraft import fig.vectorcraft --canvas workbench --input workbench.json [--port
 
 | 已移除 | 代替 |
 |---|---|
-| 老扁平 `export` 子命令、`fig.html` 编辑器、`fig.scene.json`、`fig.gel.png` | VectorCraft 里改；`epcraft pipeline DOC --entry=workbench-to-figure` 重新导出 `fig.png`。要单独导出一个画板用 `epcraft export DOC --canvas {figure,crop,workbench,profile,all}` |
-| `epcraft workflow …` 整组、老扁平 `render` / `sync` / `edit`、`workbench export` / `import` | `epcraft canvas …` 的过渡、按画板分工的 `epcraft crop` / `epcraft workbench` 阶段命令，或 `epcraft pipeline --entry=<stage>`；画板数据用 `epcraft export` / `import --canvas …`（见 `docs/specs/canvas-pipeline.md` §9） |
+| 老扁平 `export` 子命令、`fig.html` 编辑器、`fig.scene.json`、`fig.gel.png` | VectorCraft 里改；`epcraft pipeline DOC --entry=transform-to-figure` 重新导出 `fig.png`。要单独导出一个画板用 `epcraft export DOC --canvas {figure,crop,lanes,transform,profile,all}` |
+| `epcraft workflow …` 整组、老扁平 `render` / `sync` / `edit`、`workbench export` / `import`、`epcraft workbench …` | `epcraft canvas …` 的过渡、按画板分工的 `epcraft crop` / `epcraft lanes` / `epcraft transform` 阶段命令，或 `epcraft pipeline --entry=<stage>`；画板数据用 `epcraft export` / `import --canvas …`（见 `docs/specs/five-canvas-quad-rectification.md`） |
 | `--svg` | `fig.vectorcraft` 本身是矢量文档；要 SVG 在 VectorCraft 里 File → Export |
 | `--no-editor` | 不再写 HTML 编辑器 |
 | `--debug` 覆盖图 | Workbench 画板（`lanes` / `marker bands` / `analysis` 图层） |
@@ -616,21 +622,23 @@ epcraft import fig.vectorcraft --canvas workbench --input workbench.json [--port
 | `src/epcraft/vc/control.py` | 控制口客户端：连接/启动、对话框、存盘轮询、导出核对、撤销组 |
 | `src/epcraft/vc/sync.py` | 把 `plan_sync` 的操作落到活文档上（阶段共用） |
 | `src/epcraft/cli/doctor.py` | `doctor` |
-| `src/epcraft/cli/canvas.py` | 公开命令树：`launch`、`pipeline`、`canvas` / `crop` / `workbench` 各阶段、`export` / `import` 的参数、路径保护与错误边界（spec `canvas-pipeline.md` §4） |
-| `src/epcraft/cli/stages.py` | 各阶段命令的处理函数接线（`canvas` 过渡、`crop` / `workbench` 阶段、`export` / `import`、`pipeline`） |
-| `src/epcraft/figure/workbench_io.py` | Workbench JSON 的导出 / 导入与整份校验（§13） |
-| `tests/` | 仓库回归测试，从仓库根运行 `PYTHONPATH=src python3 -m tests`。覆盖假控制口上的阶段命令、裁切框几何与读回、CLI 分发以及 Workbench JSON 往返与校验。 |
+| `src/epcraft/cli/canvas.py` | 公开命令树：`launch`、`pipeline`、`canvas` / `crop` / `lanes` / `transform` 各阶段、`export` / `import` 的参数、路径保护与错误边界（spec `five-canvas-quad-rectification.md` §3） |
+| `src/epcraft/cli/stages.py` | 各阶段命令的处理函数接线（`canvas` 过渡、`crop` / `lanes` / `transform` 阶段、`export` / `import`、`pipeline`） |
+| `src/epcraft/workflow/layout.py` | 五画板布局计算（`BOARDS` 顺序、36 pt 间距、按画板名对齐 reflow） |
+| `src/epcraft/gel/warp.py` | 分段四边形 3×3 透视单应矩阵拉直、顶孔保留与逐行 Jacobian 面积因子（spec `five-canvas-quad-rectification.md` §2） |
+| `src/epcraft/figure/workbench_io.py` | Lanes/Transformation JSON 的导出 / 导入与整份校验（§13） |
+| `tests/` | 仓库回归测试，从仓库根运行 `PYTHONPATH=src python3 -m tests`。覆盖假控制口上的阶段命令、裁切框几何与读回、CLI 分发、五画板布局、单应拉直以及 Lanes JSON 往返与校验。 |
 
-## 13. Workbench 数据交换（`src/epcraft/figure/workbench_io.py`）
+## 13. Lanes / Transformation 数据交换（`src/epcraft/figure/workbench_io.py`）
 
-两个公开命令（顶层 `export` / `import` 的 `--canvas workbench` 形式），读写的是**泳道数据**，不是检出配置（`lanes.json` / `markers.json`，§1），也不是 MW 报告（`fig.mw.json`，§7）：
+两个公开命令（顶层 `export` / `import` 的 `--canvas lanes` 形式），读写的是**泳道数据**，不是检出配置（`lanes.json` / `markers.json`，§1），也不是 MW 报告（`fig.mw.json`，§7）：
 
 ```bash
-epcraft export fig.vectorcraft --canvas workbench --format json [--out workbench.json]   # 省略 --out = <stem>.workbench.json
-epcraft import fig.vectorcraft --canvas workbench --input workbench.json [--port 7797]
+epcraft export fig.vectorcraft --canvas lanes --format json [--out lanes.json]   # 省略 --out = <stem>.lanes.json
+epcraft import fig.vectorcraft --canvas lanes --input lanes.json [--port 7797]
 ```
 
-导出连控制口读**活文档**（没开就打开），未存盘的泳道名也会带上；所有几何量都是胶面 cm（原点 = 胶面左上角，与 §4/§5 同一口径）。导入先整份校验，再改活文档，全部操作落在**一个**撤销组里，然后存盘；它**不跑下游阶段**，消息会告诉你接下来该跑哪条 `epcraft canvas …` 或 `pipeline --entry=…`（通常是 `--entry=workbench-to-figure` 来刷新 Figure / Profiles / `fig.png` / `fig.mw.json`）。
+导出连控制口读**活文档**（没开就打开），未存盘的泳道名也会带上；所有几何量都是胶面 cm（原点 = 胶面左上角，与 §4/§5 同一口径）。导入先整份校验，再改活文档，全部操作落在**一个**撤销组里，然后存盘；它**不跑下游阶段**，消息会告诉你接下来该跑哪条 `epcraft canvas …` 或 `pipeline --entry=…`（通常是 `--entry=lanes-to-transform` 来刷新 `Transformation` / `Figure` / `Profiles` / `fig.png` / `fig.mw.json`）。
 
 ### 13a. JSON 格式（`version: 2`）
 

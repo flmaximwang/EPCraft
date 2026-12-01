@@ -1,37 +1,34 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""2D 曲边泳道拉直：正向映射 P(u, t)、双线性重采样、逐行 Jacobian 面积因子（spec §3/§4）。
+"""整胶拉直：全局对齐 + 锚点并集切四边形 + 逐格 3×3 单应矩阵（homography）反采样。
 
 坐标口径（与 workbench / profiles 完全一致）：单位 cm，原点 = **未裁切**胶面左上角，x 向右、
-y 向下。一条泳道由左右两条开放折线给出（left_points / right_points），锚点 y 严格递增，
-两侧锚点数**可以不同**（m ≠ n）：顶边 = 左首 → 右首，底边 = 左末 → 右末。
+y 向下。n 条泳道由 n+1 条**共享**分隔线给出（第 i 道 = lanes[i-1].right_points，第 1 道左边 =
+lanes[0].left_points），锚点 y 严格递增，左右两侧锚点数可以不同。
 
-映射：t ∈ [0, 1] 是**归一化纵向进度**，不是弧长 ——
+全局目标帧（spec `five-canvas-quad-rectification.md` §2.2）：y_top / y_bot 取所有分隔线首 / 末
+锚点 y 的**中位数** —— 直道占多数时直道保持 1:1 纵向比例，弯曲的边缘道被拉平到同一条水平线。
+目标图高 = y_bot（顶部 y ∈ [0, y_top] 是加样孔帽区，源上边沿首段上延到 y = 0），目标图宽 =
+Σ W_i（W_i = 该道顶边宽度，按道顺序累加，道与道紧贴）。**没有 t > 1 外推**：拉直图在 y_bot 的
+水平线上干净收尾。
 
-    y_L(t) = L[0].y + t·(L[-1].y − L[0].y)，P_L(t) = (L 上 y = y_L(t) 处的 x, y_L(t))
-    P_R(t) 同理；P(u, t) = (1 − u)·P_L(t) + u·P_R(t)
+站位与切分（spec §2.3）：每条分隔线自己的锚点按 y 归一化成 t_j = (y_j − y_0)/(y_m − y_0)；
+一道两侧站位的并集（差值 < 1e-6 合并）把泳道切成 K 个小四边形。两侧锚点数不同也不会错位：
+同一条折线在它自己的线性段内，任何两组站位插出来的点都在同一条直线上，所以相邻两道在共享
+分隔线上的源点逐点相同（C0 连续），不再出现「各自取左右底锚点中点求平均」的白锯齿。
 
-所以 t = 0 / 1 正好落在顶边 / 底边的直线段上；两侧锚点数不同也不影响（各自按自己的 y 求 x，
-中间锚点不必等距）。t 越界时沿**首 / 末段自身**的斜率线性外推 —— Figure 要画满 0..H（spec §3.4）。
+映射（spec §2.4）：每个四边形用一个闭式 3×3 单应矩阵把**单位正方形** (u, v) ∈ [0, 1]² 映到源
+四边形，逐输出像素反算源点 (x_s, y_s)、换算成源像素后双线性采样；源点先 clamp 到
+[0, w−1] × [0, h−1]，**alpha 恒为 255**（不再有落到源图外就写透明的白三角）。
 
-目标纵坐标取「横截面中点守恒」：y_top_mid = (L[0].y + R[0].y)/2，
-y_bot_mid = (L[-1].y + R[-1].y)/2，t(y) = (y − y_top_mid)/(y_bot_mid − y_top_mid)。
-这样弯曲的 marker 道与旁边的直道在同一水平线上对齐，分子量标定才对得上（spec §3.3）。
-注意：底边倾斜时窗口只到 y_bot_mid，底边右端再往下的那一小块不在采样区内 —— 这是中点守恒
-本身的定义，不是截断误差。
+面积因子（spec §2.5）：单位正方形上 (x_s, y_s) = (N_x/w, N_y/w) 的雅可比行列式是 det(H)/w³，
+除以目标四边形的物理面积 W_i·Δy_k 得到局部面积膨胀系数，按目标行取列平均即 J_area(y)。
+矩形 / 平行四边形 J ≡ 1；任意弯曲、收窄、被拉平的道按真实面积膨胀给值，
+∫ ink_rect·J dy 守恒到源胶上的二维积分。
 
-面积因子：目标图上一行高 dy、宽 W_out = |R[0].x − L[0].x| 的条带，映射回源胶是一块微四边形。
-把一行切成 ncols 个格子，每格的源面积 dA 用两条对角线叉积算（双线性块上这是精确面积），
-
-    A_src(y) = Σ dA，      J(y) = A_src(y) / (W_out · dy)
-
-于是（spec §4.2 的质量守恒恒等式）
-
-    ∫ ink_rect(y)·J(y) dy = (1 / W_out) ∬_Ω ink_src(x, y) dx dy
-
-任意弯曲、倾斜、宽度变化下总墨量都不变；**矩形泳道** J ≡ 1。平顶平底但两侧斜的 2 点梯形
-虽然 is_warped = False，按定义却有 J = W(y)/W_out ≠ 1 —— 这种泳道在管线里走
-profiles.sample_lane（不经过本模块的重采样），这里保留真实的 Jacobian，不硬凑 1。
+旧接口（is_warped / lane_span_cm / lane_width_cm / eval_side / point_at / sample_warped_lane /
+rectify_lane_rgb / lane_area_factor_at）保持原语义，供 profiles / Figure 的既有调用方使用；
+新管线改用 rectify_gel_rgb / lane_area_factors 一次拉直整张胶。
 
 本模块只依赖标准库和 gfx.magick（PAM → PNG 外呼），不引第三方依赖。
 """
@@ -43,8 +40,11 @@ from ..gfx.magick import MAGICK, _run
 
 
 QUAD_TOL_CM = 1e-4          # 顶 / 底边「左右端点等高」的判定容差（cm，spec §3.1）
+MIN_GEL_SPAN_CM = 0.05      # 全局 y_top..y_bot 的下限（cm，spec §2.2）
 _EPS_Y = 1e-9               # 相邻锚点 y 的最小间隔：再小就当折返，按 y 求 x 会炸
 _EPS_SPAN = 1e-9            # 分析窗高（cm）的下限：低于它 t(y) 没有定义
+_EPS_STATION = 1e-6         # 两侧站位并集的合并容差（spec §2.3）
+_CAP_EPS_CM = 1e-6          # 顶部加样孔帽区的触发阈值（cm，spec §2.3）
 _JAC_DY_CM = 1e-3           # lane_area_factor_at 的单行厚度（J 与 dy 只差 O(dy²) 的相对量）
 _JAC_NCOLS = 64             # lane_area_factor_at 的行内列数（行面积对列数不敏感，见 _row_cells）
 
@@ -98,6 +98,133 @@ def _span(lys, rys):
         raise RuntimeError("泳道的纵向跨度为 0（y_top_mid=%.6f，y_bot_mid=%.6f）：无法建立 y→t 参数化"
                            % (y_top, y_bot))
     return y_top, y_bot
+
+
+# ---------------------------------------------------------------- 站位与全局对齐
+
+def _stations(xs, ys):
+    """已校验折线 → 归一化纵向站位：t_j = (y_j − y_0)/(y_m − y_0)，首 0 末 1。
+
+    站位是**每条分隔线自己的**纵向进度，只由锚点 y 决定；锚点间距不必等距。
+    """
+    y0, y1 = ys[0], ys[-1]
+    span = y1 - y0
+    if span <= _EPS_Y:
+        raise RuntimeError("折线的纵向跨度为 0（y_0 = y_m = %.6f）：无法归一化站位" % y0)
+    return [(y - y0) / span for y in ys]
+
+
+def anchor_stations(points):
+    """一条分隔线折线的归一化纵向站位 [t_0, …, t_m]（spec §2.1）。
+
+    t_j = (y_j − y_0)/(y_m − y_0)：首锚点 0、末锚点 1；锚点 y 必须严格递增。
+    两条锚点数不同的分隔线因此可以在**同一个 t** 上求值、比较、拼共享边。
+    """
+    xs, ys = _check_points(points, "折线 points")
+    return _stations(xs, ys)
+
+
+def station_union(left_points, right_points, eps=_EPS_STATION):
+    """一道两侧锚点站位的并集（排序 + 差值 < eps 合并），首 0 末 1（spec §2.3）。
+
+    左右锚点数不同时并集把另一侧的内部站位**插进来**（左 3 / 右 2 → 右边界在 t = 0.5 处
+    自动补一个点）。之后两侧都按这个并集切四边形：共享分隔线在任意 t 上的点都由同一条
+    折线给出，相邻两道不会各自用一套纵向网格。
+    """
+    lxs, lys = _check_points(left_points, "左边界 left_points")
+    rxs, rys = _check_points(right_points, "右边界 right_points")
+    ts = sorted(_stations(lxs, lys) + _stations(rxs, rys))
+    out = [ts[0]]
+    for t in ts[1:]:
+        if t - out[-1] >= eps:
+            out.append(t)
+    out[0] = 0.0
+    out[-1] = 1.0
+    return out
+
+
+def _median(values):
+    """中位数（偶数个取中间两个的平均）：直道占多数时正好落在直道的值上（spec §2.2）。"""
+    s = sorted(values)
+    n = len(s)
+    m = n // 2
+    return s[m] if n % 2 else 0.5 * (s[m - 1] + s[m])
+
+
+def global_span(separators):
+    """整胶的全局目标纵向区间 (y_top, y_bot)（cm，spec §2.2）。
+
+    y_top = median(分隔线首锚点 y)、y_bot = median(末锚点 y)：直道占多数时直道保持 1:1
+    纵向比例，弯曲的边缘道被拉平到同一条水平线。跨度 < MIN_GEL_SPAN_CM 说明锚点几乎重合、
+    没有可拉直的内容，直接抛 RuntimeError（不硬算出 0 高的图）。
+    """
+    if not isinstance(separators, (list, tuple)) or not separators:
+        raise RuntimeError("separators 不能为空：整胶至少要有 1 条分隔线")
+    tops, bots = [], []
+    for k, sep in enumerate(separators, 1):
+        xs, ys = _check_points(sep, "第 %d 条分隔线" % k)
+        tops.append(ys[0])
+        bots.append(ys[-1])
+    y_top = _median(tops)
+    y_bot = _median(bots)
+    if y_bot - y_top < MIN_GEL_SPAN_CM:
+        raise RuntimeError("整胶的全局纵向跨度只有 %.4f cm（y_top = %.4f，y_bot = %.4f）："
+                           "低于 %.2f cm，没有可拉直的内容"
+                           % (y_bot - y_top, y_top, y_bot, MIN_GEL_SPAN_CM))
+    return y_top, y_bot
+
+
+def separators_of(lanes):
+    """n 条泳道 → n+1 条**共享**分隔线（折线，cm）：第 1 道左边 + 每道的右边。
+
+    相邻两道必须真的共用同一条分隔线：第 i 道的 right_points 与第 i+1 道的 left_points
+    锚点一一对应、坐标逐点相差 ≤ 1e-6 cm；否则报错点名是哪两道、第几个锚点。
+    返回的折线可以原样塞回 lane_quads / global_span / lane_x_intervals。
+    """
+    if not isinstance(lanes, (list, tuple)) or not lanes:
+        raise RuntimeError("lanes 不能为空：整胶至少要有 1 条泳道")
+    sides = []
+    for i, lane in enumerate(lanes):
+        try:
+            lxs, lys, rxs, rys = _lane_sides(lane)
+        except RuntimeError as exc:
+            raise RuntimeError("第 %d 道：%s" % (i + 1, exc))
+        sides.append((list(zip(lxs, lys)), list(zip(rxs, rys))))
+    for i in range(1, len(sides)):
+        prev = sides[i - 1][1]
+        left = sides[i][0]
+        if len(prev) != len(left):
+            raise RuntimeError("第 %d 道与第 %d 道没有共用分隔线：左边 %d 个锚点、左邻道的右边 %d 个"
+                               "（共享分隔线的锚点必须一一对应）"
+                               % (i, i + 1, len(left), len(prev)))
+        for j, ((px, py), (lx, ly)) in enumerate(zip(prev, left), 1):
+            if abs(px - lx) > _EPS_STATION or abs(py - ly) > _EPS_STATION:
+                raise RuntimeError("第 %d 道与第 %d 道没有共用分隔线：第 %d 个锚点 "
+                                   "right = (%.6f, %.6f)、下一道 left = (%.6f, %.6f)（容差 %.0e cm）"
+                                   % (i, i + 1, j, px, py, lx, ly, _EPS_STATION))
+    seps = [sides[0][0]]
+    seps.extend(right for _left, right in sides)
+    return [[[float(x), float(y)] for x, y in sep] for sep in seps]
+
+
+def lane_x_intervals(lanes):
+    """n 条泳道 → 目标 x 区间 [(x0, x1), …]（cm）：W_i = |R_i[0].x − L_i[0].x|，按道累加。
+
+    道与道紧贴（x_{i+1,0} = x_{i,1}），总宽 = Σ W_i，正好是拉直图 out_w / out_px_per_cm。
+    """
+    if not isinstance(lanes, (list, tuple)) or not lanes:
+        raise RuntimeError("lanes 不能为空：整胶至少要有 1 条泳道")
+    out = []
+    x = 0.0
+    for i, lane in enumerate(lanes):
+        try:
+            lxs, lys, rxs, rys = _lane_sides(lane)
+            w = _width(lxs, lys, rxs, rys)
+        except RuntimeError as exc:
+            raise RuntimeError("第 %d 道：%s" % (i + 1, exc))
+        out.append((x, x + w))
+        x += w
+    return out
 
 
 # ---------------------------------------------------------------- 几何
@@ -187,6 +314,140 @@ def point_at_y(lane, u, y_cm):
     return point_at(lane, u, y_cm)
 
 
+# ---------------------------------------------------------------- 四边形与单应
+
+def homography(src_quad):
+    """单位正方形 → 源四边形 (q00, q10, q11, q01) 的闭式 3×3 单应矩阵（spec §2.4）。
+
+    角点顺序：左上、右上、右下、左下 —— H(0, 0) = q00、H(1, 0) = q10、H(1, 1) = q11、
+    H(0, 1) = q01。返回 (h00, h01, h02, h10, h11, h12, h20, h21)（h22 恒为 1，不进 tuple），
+    不建类：下游只要 unpack 就能算 (x_s, y_s) = ((h00·u + h01·v + h02)/w,
+    (h10·u + h11·v + h12)/w)，w = h20·u + h21·v + 1。
+
+    |Σx| + |Σy| < 1e-12（真正的平行四边形）或 |D| < 1e-12（三点共线）时走仿射分支，
+    h20 = h21 = 0 —— 退化成精确的 2×3 仿射矩阵，不靠浮点除法硬凑。
+    """
+    if not isinstance(src_quad, (list, tuple)) or len(src_quad) != 4:
+        raise RuntimeError("src_quad 必须是 4 个 (x, y) 角点（左上、右上、右下、左下），收到 %r"
+                           % (src_quad,))
+    q = []
+    for i, p in enumerate(src_quad):
+        try:
+            q.append((float(p[0]), float(p[1])))
+        except (TypeError, IndexError, ValueError):
+            raise RuntimeError("src_quad 的第 %d 个角点不是 (x, y) 数对：%r" % (i, p))
+    (x00, y00), (x10, y10), (x11, y11), (x01, y01) = q
+    dx1 = x10 - x11
+    dx2 = x01 - x11
+    sx = x00 - x10 + x11 - x01
+    dy1 = y10 - y11
+    dy2 = y01 - y11
+    sy = y00 - y10 + y11 - y01
+    det_abcd = dx1 * dy2 - dx2 * dy1
+    if abs(sx) + abs(sy) < 1e-12 or abs(det_abcd) < 1e-12:
+        h20 = h21 = 0.0
+    else:
+        h20 = (sx * dy2 - dx2 * sy) / det_abcd
+        h21 = (dx1 * sy - sx * dy1) / det_abcd
+    h02 = x00
+    h12 = y00
+    h00 = x10 * (1.0 + h20) - x00
+    h10 = y10 * (1.0 + h20) - y00
+    h01 = x01 * (1.0 + h21) - x00
+    h11 = y01 * (1.0 + h21) - y00
+    return (h00, h01, h02, h10, h11, h12, h20, h21)
+
+
+def _det3(h):
+    """3×3 单应矩阵的行列式（h22 = 1 不在 tuple 里，展开式见 spec §2.5）。"""
+    h00, h01, h02, h10, h11, h12, h20, h21 = h
+    return h00 * (h11 - h12 * h21) - h01 * (h10 - h12 * h20) + h02 * (h10 * h21 - h11 * h20)
+
+
+def _quad_matrix(src_quad, label):
+    """一个四边形的 H + 有效性校验（spec §2.4.5）：四角 w > 0 且 det(H) > 0。
+
+    任一条件不满足（自交 / 塌陷 / 折叠的四边形）抛 RuntimeError，消息点名是哪一格。
+    """
+    h = homography(src_quad)
+    h00, h01, h02, h10, h11, h12, h20, h21 = h
+    ws = (1.0, 1.0 + h20, 1.0 + h21, 1.0 + h20 + h21)
+    bad = [name for name, w in zip(("左上", "右上", "右下", "左下"), ws) if w <= 0.0]
+    if bad:
+        raise RuntimeError("%s：投影分母 w 在 %s 角点 ≤ 0（四边形自交或折叠，四角 w = %s）"
+                           % (label, "、".join(bad), "、".join("%.6g" % v for v in ws)))
+    det = _det3(h)
+    if det <= 0.0:
+        raise RuntimeError("%s：det(H) = %.6g ≤ 0（四边形自交或塌陷，角点 %r）"
+                           % (label, det, src_quad))
+    return h
+
+
+def _top_extrapolation(xs, ys, width_cm=None):
+    """分隔线首段上延到 y = 0 的 x（spec §2.3）：x_0 − y_0·(x_1 − x_0)/(y_1 − y_0)。
+
+    给了 width_cm 就 clamp 到 [0, width_cm]（源胶宽度）—— 上延点跑出胶面会把帽区四边形
+    拧成自交，clamp 之后帽区目标 [0, y_top] 仍然齐平。首锚点已在 y ≤ 0 时直接取 x_0。
+    """
+    if ys[0] <= 0.0 or len(ys) < 2:
+        x = xs[0]
+    else:
+        x = xs[0] - ys[0] * (xs[1] - xs[0]) / (ys[1] - ys[0])
+    if width_cm is not None:
+        w = float(width_cm)
+        if x < 0.0:
+            x = 0.0
+        elif x > w:
+            x = w
+    return x
+
+
+def _lane_body_quads(lxs, lys, rxs, rys, stations, y_top, y_bot, width):
+    """站位并集切出的 body 小四边形（不含顶部帽区）：[(src_quad, (0, W, y_k, y_k1)), …]。"""
+    y_top = float(y_top)
+    span = float(y_bot) - y_top
+    quads = []
+    for k in range(len(stations) - 1):
+        t0, t1 = stations[k], stations[k + 1]
+        src = (_eval_side(lxs, lys, t0), _eval_side(rxs, rys, t0),
+               _eval_side(rxs, rys, t1), _eval_side(lxs, lys, t1))
+        _quad_matrix(src, "第 %d 格（t = %.4f → %.4f）" % (k + 1, t0, t1))
+        quads.append((src, (0.0, width, y_top + t0 * span, y_top + t1 * span)))
+    return quads
+
+
+def lane_quads(lane, y_top, y_bot, width_cm=None):
+    """一条泳道 → [(src_quad, (x0, x1, y_k, y_k1)), …]（cm，spec §2.3）。
+
+    目标 x 是**道内局部坐标** [0, W_i]（W_i = 该道顶边宽度 |R[0].x − L[0].x|）；整图排版时
+    用 lane_x_intervals 拿到该道的全局 x 起点再加偏移。目标 y 是全局帧里的绝对高度。
+
+    顶部加样孔帽区只在 y_top > 1e-6 时出现：源上边 = 两条分隔线首段上延到 y = 0（给了
+    width_cm 就 clamp 到源胶宽度），目标 = [0, W_i] × [0, y_top]。之后是站位并集切出的
+    K 个 body 四边形，目标纵向按 t 线性铺满 [y_top, y_bot]。
+
+    每个四边形都校验 det(H) > 0 且四角 w > 0；退化时报错点名是第几格（帽区单独点名），
+    调用方（rectify_gel_rgb）再补上第几道。
+    """
+    lxs, lys, rxs, rys = _lane_sides(lane)
+    width = _width(lxs, lys, rxs, rys)
+    y_top, y_bot = float(y_top), float(y_bot)
+    if y_bot - y_top <= 0.0:
+        raise RuntimeError("全局目标区间无效：y_top = %.6f、y_bot = %.6f（必须 y_bot > y_top）"
+                           % (y_top, y_bot))
+    stations = station_union(lane["left_points"], lane["right_points"])
+    quads = []
+    if y_top > _CAP_EPS_CM:
+        src = ((_top_extrapolation(lxs, lys, width_cm), 0.0),
+               (_top_extrapolation(rxs, rys, width_cm), 0.0),
+               (rxs[0], rys[0]),
+               (lxs[0], lys[0]))
+        _quad_matrix(src, "顶部加样孔帽区")
+        quads.append((src, (0.0, width, 0.0, y_top)))
+    quads.extend(_lane_body_quads(lxs, lys, rxs, rys, stations, y_top, y_bot, width))
+    return quads
+
+
 # ---------------------------------------------------------------- 面积因子
 
 def _row_cells(lxs, lys, rxs, rys, t0, t1, ncols):
@@ -239,6 +500,84 @@ def lane_area_factor_at(lane, y_cm):
     t1 = (y + 0.5 * dy - y_top) / span
     area = sum(dA for dA, _cx, _cy in _row_cells(lxs, lys, rxs, rys, t0, t1, _JAC_NCOLS))
     return area / (width * dy)
+
+
+def _body_rows(y_top, y_bot, px_per_cm):
+    """输出图 body 区的行范围 (out_h, iy0)：行中心 (iy + 0.5)/px_per_cm 落进 [y_top, y_bot]。
+
+    out_h = round(y_bot·ppc) 是整图高度；iy0 是第一个行中心 ≥ y_top 的行号。拉直与面积因子
+    共用这一个口径，两边的 body 行才能逐行对上（同一套 (iy + 0.5)/ppc）。
+    """
+    out_h = max(1, int(round(float(y_bot) * px_per_cm)))
+    iy0 = int(math.ceil(float(y_top) * px_per_cm - 0.5))
+    if iy0 < 0:
+        iy0 = 0
+    elif iy0 > out_h - 1:
+        iy0 = out_h - 1
+    return out_h, iy0
+
+
+def _quad_index_at(y_edges, y_cm):
+    """覆盖目标高度 y_cm 的那一格（0 基）：第一个满足 y_cm < y_{k+1} 的格，末端夹到最后一格。
+
+    拉直与面积因子共用同一个选择规则，避免浮点毛刺让两边各挑一格（缝上的行）。
+    """
+    for k, y1 in enumerate(y_edges):
+        if y_cm < y1:
+            return k
+    return len(y_edges) - 1
+
+
+def lane_area_factors(lane, y_top, y_bot, px_per_cm, ncols=_JAC_NCOLS):
+    """一条泳道在拉直图 body 区逐行的 Jacobian 面积因子 [J…]（spec §2.5）。
+
+    行与 rectify_gel_rgb 的 body 行**逐行对齐**：行中心 y = (iy + 0.5)/px_per_cm，从第一个
+    行中心 ≥ y_top 的那行起、到 y_bot 为止（行数 = 输出图 body 区的行数，正常情况就是
+    round((y_bot − y_top)·px_per_cm)）。这样下游把拉直图 [x0, x1] × [y_top, y_bot] 的逐行
+    墨量乘以本函数同一顺序的 J，就是守恒的那一对。
+
+    每行对 ncols 个列中心 u_c = (c + 0.5)/ncols 取平均：
+    J = (1/ncols)·Σ |det(H_k)| / (W_i·Δy_k·w(u_c, v)³)，v 由该行在那一格里的相对高度给出。
+    矩形 / 平行四边形 w ≡ 1、|det(H_k)| = W_i·Δy_k，J ≡ 1。
+    """
+    lxs, lys, rxs, rys = _lane_sides(lane)
+    width = _width(lxs, lys, rxs, rys)
+    ppc = float(px_per_cm)
+    if ppc <= 0.0:
+        raise RuntimeError("px_per_cm 必须 > 0（收到 %r）" % (px_per_cm,))
+    ncols = int(ncols)
+    if ncols <= 0:
+        raise RuntimeError("ncols 必须 > 0（收到 %r）" % (ncols,))
+    y_top, y_bot = float(y_top), float(y_bot)
+    if y_bot - y_top <= 0.0:
+        raise RuntimeError("全局目标区间无效：y_top = %.6f、y_bot = %.6f（必须 y_bot > y_top）"
+                           % (y_top, y_bot))
+    stations = station_union(lane["left_points"], lane["right_points"])
+    slices = []
+    for k, (src, (_qx0, _qx1, yk, yk1)) in enumerate(
+            _lane_body_quads(lxs, lys, rxs, rys, stations, y_top, y_bot, width)):
+        h = homography(src)
+        slices.append((h, abs(_det3(h)) / (width * (yk1 - yk)), yk, yk1))
+    edges = [s[3] for s in slices]
+    us = [(c + 0.5) / ncols for c in range(ncols)]
+    out_h, iy0 = _body_rows(y_top, y_bot, ppc)
+    js = []
+    for iy in range(iy0, out_h):
+        y = (iy + 0.5) / ppc
+        h, scale, yk, yk1 = slices[_quad_index_at(edges, y)]
+        h20, h21 = h[6], h[7]
+        v = (y - yk) / (yk1 - yk)
+        if v < 0.0:
+            v = 0.0
+        elif v > 1.0:
+            v = 1.0
+        b21 = h21 * v
+        acc = 0.0
+        for u in us:
+            w = h20 * u + b21 + 1.0
+            acc += 1.0 / (w * w * w)
+        js.append(scale * acc / ncols)
+    return js
 
 
 # ---------------------------------------------------------------- 采样
@@ -414,6 +753,133 @@ def rectify_lane_rgb(rgb, w, h, px_per_cm, lane, out_px_per_cm, height_cm=None):
     return out_w, out_h, bytes(rgba)
 
 
+def _bilinear_rgb_clamped(rgb, w, h, x, y):
+    """RGB 图的双线性采样 → (r, g, b)：越界按最近边缘钳制（新管线不允许透明像素）。
+
+    x / y 是像素中心坐标系（0 = 第一个像素中心）。钳制在换算像素下标之前做，
+    所以 [0, w−1] × [0, h−1] 外的源点取边缘像素，不会丢成透明。
+    """
+    if x < 0.0:
+        x = 0.0
+    elif x > w - 1.0:
+        x = w - 1.0
+    if y < 0.0:
+        y = 0.0
+    elif y > h - 1.0:
+        y = h - 1.0
+    x0 = int(x)
+    y0 = int(y)
+    fx = x - x0
+    fy = y - y0
+    x1 = x0 + 1 if x0 + 1 < w else x0
+    y1 = y0 + 1 if y0 + 1 < h else y0
+    i00 = (y0 * w + x0) * 3
+    i10 = (y0 * w + x1) * 3
+    i01 = (y1 * w + x0) * 3
+    i11 = (y1 * w + x1) * 3
+    w00 = (1.0 - fx) * (1.0 - fy)
+    w10 = fx * (1.0 - fy)
+    w01 = (1.0 - fx) * fy
+    w11 = fx * fy
+    return (int(rgb[i00] * w00 + rgb[i10] * w10 + rgb[i01] * w01 + rgb[i11] * w11 + 0.5),
+            int(rgb[i00 + 1] * w00 + rgb[i10 + 1] * w10 + rgb[i01 + 1] * w01 + rgb[i11 + 1] * w11 + 0.5),
+            int(rgb[i00 + 2] * w00 + rgb[i10 + 2] * w10 + rgb[i01 + 2] * w01 + rgb[i11 + 2] * w11 + 0.5))
+
+
+def rectify_gel_rgb(rgb, w, h, px_per_cm, lanes, out_px_per_cm, height_cm=None):
+    """整张胶一次拉直：全局对齐 + 逐格单应矩阵反采样（spec §2.2–§2.4）。
+
+    rgb 是 w·h·3 的 P6 PPM 裸字节。lanes 是 n 条泳道（左右折线，相邻道共用分隔线）；
+    输出是高 = round(y_bot·out_px_per_cm)、宽 = round(Σ W_i·out_px_per_cm) 的 RGBA：
+
+      * y ∈ [0, y_top]：顶部加样孔帽区（y_top > 1e-6 时），目标上边贴 y = 0；
+      * y ∈ [y_top, y_bot]：body 区，t = 0 / 1 的锚点分别落在 y_top / y_bot 的**同一条水平线**上，
+        所以直道与弯曲道在同一行对齐，底边不再有锯齿；
+      * 每道占 [x0, x1) 一段像素列（lane_x_intervals 累加，道与道紧贴）。
+
+    每个输出像素用它所在那一格（帽区或第 k 个 body 四边形）的 H 反算源点：
+    u = (x − x0)/W_i、v 由该行在目标矩形里的相对高度给出，(x_s, y_s) =
+    ((h00u + h01v + h02)/w, (h10u + h11v + h12)/w)，w = h20u + h21v + 1；换算成源像素
+    (x_s·px_per_cm − 0.5, y_s·px_per_cm − 0.5) 后**先 clamp 再双线性采样**，alpha 恒为 255
+    —— 任何输出像素都不会透明，也不会有源点落在胶外。
+
+    height_cm 只为兼容旧调用方保留（旧 rectify_lane_rgb 用它覆盖整胶高）；新口径的输出高度
+    由全局 y_bot 决定，这个参数被忽略。
+    """
+    w, h = int(w), int(h)
+    ppc = float(px_per_cm)
+    out_ppc = float(out_px_per_cm)
+    if w <= 0 or h <= 0:
+        raise RuntimeError("源图尺寸必须为正：w=%r h=%r" % (w, h))
+    if ppc <= 0:
+        raise RuntimeError("px_per_cm 必须 > 0（收到 %r）" % (px_per_cm,))
+    if out_ppc <= 0:
+        raise RuntimeError("out_px_per_cm 必须 > 0（收到 %r）" % (out_px_per_cm,))
+    if len(rgb) < w * h * 3:
+        raise RuntimeError("RGB 缓冲区长度 %d < w*h*3 = %d（需要 P6 PPM 的裸数据）"
+                           % (len(rgb), w * h * 3))
+    seps = separators_of(lanes)
+    y_top, y_bot = global_span(seps)
+    # 用共享分隔线重建道：相邻两道的接缝取自**同一条**折线，接缝坐标逐位相同（C0）
+    canon = [{"left_points": seps[i], "right_points": seps[i + 1]}
+             for i in range(len(seps) - 1)]
+    intervals = lane_x_intervals(canon)
+    src_w_cm = w / ppc
+    out_w = max(1, int(round(intervals[-1][1] * out_ppc)))
+    out_h = max(1, int(round(y_bot * out_ppc)))
+    # 每道一像素列区间：cm 边界换算成像素后强制单调（每道至少 1 px），末位钉在 out_w
+    px = [0]
+    for _x0, x1 in intervals[:-1]:
+        px.append(int(round(x1 * out_ppc)))
+    px.append(out_w)
+    for i in range(1, len(px) - 1):
+        if px[i] <= px[i - 1]:
+            px[i] = px[i - 1] + 1
+    if px[-2] >= out_w:
+        raise RuntimeError("输出宽度 %d px 装不下 %d 条泳道（每条至少要 1 px）：请提高 out_px_per_cm"
+                           % (out_w, len(canon)))
+    lanes_quads = []
+    for i, lane in enumerate(canon):
+        try:
+            quads = lane_quads(lane, y_top, y_bot, src_w_cm)
+        except RuntimeError as exc:
+            raise RuntimeError("第 %d 道：%s" % (i + 1, exc))
+        lanes_quads.append([(homography(src), x0, x1, yk, yk1)
+                            for src, (x0, x1, yk, yk1) in quads])
+    rgba = bytearray(out_w * out_h * 4)
+    for iy in range(out_h):
+        y_cm = (iy + 0.5) / out_ppc
+        row = iy * out_w * 4
+        for i, quads in enumerate(lanes_quads):
+            k = _quad_index_at([q[4] for q in quads], y_cm)
+            mat, qx0, qx1, qy0, qy1 = quads[k]
+            h00, h01, h02, h10, h11, h12, h20, h21 = mat
+            v = (y_cm - qy0) / (qy1 - qy0) if qy1 > qy0 else 0.0
+            if v < 0.0:
+                v = 0.0
+            elif v > 1.0:
+                v = 1.0
+            # 固定 v 之后，源点沿 u 是 (h00u + A)/(h20u + C) 形式：先把 v 项并进常数
+            a02 = h01 * v + h02
+            a12 = h11 * v + h12
+            a22 = h21 * v + 1.0
+            lane_x0 = intervals[i][0]
+            dqx = qx1 - qx0
+            o = row + px[i] * 4
+            for ix in range(px[i], px[i + 1]):
+                u = ((ix + 0.5) / out_ppc - lane_x0 - qx0) / dqx
+                wq = h20 * u + a22
+                sx = (h00 * u + a02) / wq
+                sy = (h10 * u + a12) / wq
+                r, g, b = _bilinear_rgb_clamped(rgb, w, h, sx * ppc - 0.5, sy * ppc - 0.5)
+                rgba[o] = r
+                rgba[o + 1] = g
+                rgba[o + 2] = b
+                rgba[o + 3] = 255
+                o += 4
+    return out_w, out_h, bytes(rgba)
+
+
 def rgba_to_png(rgba, w, h):
     """RGBA 裸字节 → PNG 字节：写 PAM(P7) 临时文件，交给 magick 编码，finally 里删临时文件。
 
@@ -432,9 +898,11 @@ def rgba_to_png(rgba, w, h):
             f.write(("P7\nWIDTH %d\nHEIGHT %d\nDEPTH 4\nMAXVAL 255\n"
                      "TUPLTYPE RGB_ALPHA\nENDHDR\n" % (w, h)).encode("ascii"))
             f.write(rgba)
-        # 不写 date:create / date:modify / tIME：PNG 必须**逐字节确定**，否则每次 sync 都算出
-        # 新 key（内容寻址），Figure 的拉直段会被判成过期而反复重建、幂等性失效。
-        return _run([MAGICK, path, "-depth", "8", "-define", "png:color-type=6",
-                     "+set", "date:create", "+set", "date:modify", "png:-"])
+        # 不写 date:create / date:modify / date:timestamp / mime:type / tIME：PNG 必须**逐字节确定**，
+        # 否则每次 sync 都算出新 key（内容寻址），Figure 的拉直段会被判成过期而反复重建、幂等性失效。
+        return _run([MAGICK, path, "-strip", "-depth", "8", "-define", "png:color-type=6",
+                     "-define", "png:exclude-chunk=tEXt,zTXt,iTXt,tIME",
+                     "+set", "date:create", "+set", "date:modify",
+                     "+set", "date:timestamp", "+set", "mime:type", "png:-"])
     finally:
         os.unlink(path)

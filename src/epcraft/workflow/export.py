@@ -2,27 +2,27 @@
 # -*- coding: utf-8 -*-
 """export / import —— 顶层 I/O：按画板导出 PNG / JSON，或把 JSON 写回一块画板（spec §8）。
 
-    export DOC --canvas {crop,workbench,profile,figure,all} [--format png|json] [--out PATH]
-    import DOC --canvas {crop,workbench} --input PATH
+    export DOC --canvas {crop,lanes,transform,profile,figure,all} [--format png|json] [--out PATH]
+    import DOC --canvas {crop,lanes} --input PATH
 
 PNG（`--format png`，默认）
     --canvas figure    → `<stem>.png`（+ `<stem>.mw.json`，报告从活文档重算、**不改文档**）
-    --canvas crop|workbench|profile → `<stem>.<canvas>.png`
+    --canvas crop|lanes|transform|profile → `<stem>.<canvas>.png`
     --canvas all       → 上面四张 + `<stem>.png`，再写报告；`--out DIR` 时都写进那个目录
-    `--dpi` 缺省：figure = 300，其它画板 = ep-meta.dpi；显式 --dpi 对四张图都生效。
+    `--dpi` 缺省：figure = 300，其它画板 = ep-meta.dpi；显式 --dpi 对全部 PNG 都生效。
 
-JSON（`--format json`，只收 crop / workbench）
-    crop       → 活文档的 frame_px（从 Crop 图层解析，不读磁盘旧值）+ ep-meta.crop + dpi
-    workbench  → `figure/workbench_io.py` 的版本化快照（`schema: "ep-craft-workbench-lanes"`）
+JSON（`--format json`，只收 crop / lanes）
+    crop   → 活文档的 frame_px（从 Crop 图层解析，不读磁盘旧值）+ ep-meta.crop + dpi
+    lanes  → `figure/workbench_io.py` 的版本化快照（`schema: "ep-craft-workbench-lanes"`）
 
-`import` 只认 crop / workbench，严格全有或全无，写回后存盘，**不跑下游**、不自动 sync；
+`import` 只认 crop / lanes，严格全有或全无，写回后存盘，**不跑下游**、不自动 sync；
 结束时告诉用户下一步该跑哪个 `canvas …`（spec §8）。crop 的写回先校验（目标照片尺寸、角点、
-预设比例），全部通过才经 `document.commit_document` 原子替换；workbench 的写回走活文档的
+预设比例），全部通过才经 `document.commit_document` 原子替换；lanes 的写回走活文档的
 一个撤销组（`figure/workbench_io.plan_import` + `vc.sync`），不触下游。
 
 输出保护（一次校验完再写）：`--out` / 默认输出不能是指向命令读的文件的别名（文档、原照片、
 导入 JSON；realpath 与 `os.path.samefile` 两道，硬链接同样拒绝）、不能是目录、父目录必须已存在
-（绝不隐式建目录）；`all` 的四张 PNG 与报告也互不为别名。
+（绝不隐式建目录）；`all` 的五张 PNG 与报告也互不为别名。
 """
 import filecmp
 import json
@@ -42,8 +42,9 @@ from . import document as wdoc
 
 PNG_SUFFIX = ".png"
 JSON_SUFFIX = ".json"
-CANVAS_BOARD = {"figure": "Figure", "workbench": "Workbench", "profile": "Profiles", "crop": "Crop"}
-PNG_ORDER = ("figure", "crop", "workbench", "profile")
+CANVAS_BOARD = {"figure": "Figure", "lanes": "Lanes", "transform": "Transformation",
+                "profile": "Profiles", "crop": "Crop"}
+PNG_ORDER = ("figure", "crop", "lanes", "transform", "profile")
 
 
 # ---------------------------------------------------------------- 路径保护
@@ -88,9 +89,13 @@ def _report(document, blobs):
     """按当前活文档重算分析 → 报告 v2 dict（**不改文档**）。"""
     model, _notes = wdoc.model_from(document)
     _gel, png = wdoc.gel_png(document, blobs)
+    if vc_file.transformed_gel_node(document) is None:
+        raise RuntimeError("03 - Transformation 缺 transformed gel —— 先跑 `epcraft canvas lanes-to-transform`")
+    _tgel, t_png = wdoc.transformed_gel_png(document, blobs)
     report = gel_session.mark_low_confidence(
         model, profiles.analyze(model, png, [None] * len(model["lanes"]),
-                                overrides=model["meta"].get("peak_overrides")))
+                                overrides=model["meta"].get("peak_overrides"),
+                                transformed_png=t_png))
     names = model["meta"].get("lane_names") or []
     return dict(report, lanes=[dict(ln, label=names[ln["lane"] - 1] if ln["lane"] - 1 < len(names) else None)
                                for ln in report["lanes"]])
@@ -213,8 +218,8 @@ def cmd_export(args):
     out = getattr(args, "out", None)
     port = int(getattr(args, "port", vc_control.DEFAULT_PORT))
     stem = os.path.splitext(path)[0]
-    if fmt == "json" and canvas_name not in ("crop", "workbench"):
-        raise ValueError("--format json 只支持 crop / workbench（figure / profile / all 导出的是 PNG）")
+    if fmt == "json" and canvas_name not in ("crop", "lanes"):
+        raise ValueError("--format json 只支持 crop / lanes（transform / figure / profile / all 导出的是 PNG）")
     if getattr(args, "dpi", None) is not None:
         _dpi(args, {})
 
@@ -239,7 +244,7 @@ def cmd_export(args):
             print("[i] %s" % n)
         data = workbench_io.build_export(document, model)
         data["doc"] = path
-        target = os.path.abspath(out) if out else stem + ".workbench" + JSON_SUFFIX
+        target = os.path.abspath(out) if out else stem + ".lanes" + JSON_SUFFIX
         wdoc.check_outputs([target], inputs)
         _write_json(target, data)
         print("[i] 写出 %d 条泳道、%d 条 marker 带 → %s"
@@ -312,14 +317,14 @@ def cmd_import(args):
     for line in lines:
         print("[i] %s" % line)
     if ops:
-        done = sync_exec.apply_ops_live(client, ops, document, label="epcraft import workbench")
-        print("[i] 已写入：%s（一个撤销步「epcraft import workbench」，⌘Z 可整体撤回）"
+        done = sync_exec.apply_ops_live(client, ops, document, label="epcraft import lanes")
+        print("[i] 已写入：%s（一个撤销步「epcraft import lanes」，⌘Z 可整体撤回）"
               % sync_exec.describe(done))
         client.save(path)
     else:
         print("[i] 文档已经是最新的（0 个改动）")
-    print("[i] 没跑下游：需要的话再跑 `epcraft workbench lane-label %s` / "
-          "`epcraft canvas workbench-to-figure %s`" % (path, path))
+    print("[i] 没跑下游：需要的话再跑 `epcraft lanes lane-label %s` / "
+          "`epcraft canvas lanes-to-transform %s`" % (path, path))
     return 0
 
 
@@ -343,5 +348,5 @@ def _import_crop(path, port, data):
     wdoc.commit_document(client, builder, path)
     print("[i] 已写回 Crop 框（%.1f, %.1f）–（%.1f, %.1f）原图 px"
           % (frame[0][0], frame[0][1], frame[2][0], frame[2][1]))
-    print("下一步：`epcraft canvas crop-to-workbench %s`" % path)
+    print("下一步：`epcraft canvas crop-to-lanes %s`" % path)
     return 0
