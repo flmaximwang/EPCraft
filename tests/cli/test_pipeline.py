@@ -230,3 +230,7 @@ def run():
     for case in cases:
         case()
     print(f"test_pipeline {len(cases)}/{len(cases)} passed")
+
+
+if __name__ == "__main__":
+    run()

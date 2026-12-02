@@ -42,6 +42,9 @@ MIN_SPAN_CM = 0.05
 MIN_SLICE_CM = 0.02
 #: 输出网格的像素高上限（与常见 32 位图像库的单边上限一致），超过就整组拒绝。
 _MAX_OUT_H = 2 ** 31 - 1
+#: 胶面边界容差（cm）：覆盖 4 位小数舍入的最大半步 5e-5 cm（300 dpi 下约 0.012 px）。
+#: 只用于「舍入造成的差一点点」——真正越出胶面（> 边界 + 本容差）依然报错拒绝。
+BOUNDARY_TOL_CM = 1e-4
 
 
 class LaneMappingError(ValueError):
@@ -232,11 +235,35 @@ def resample_separator(points, anchor_count, what="分隔线"):
     return out
 
 
-def resample_separators(seps, anchor_count):
-    """n+1 条分隔线一起重采样到 K 个源锚点（逐条保留自己的首末点）。"""
+def _clamp_boundary(value, upper, tol=BOUNDARY_TOL_CM):
+    """把舍入造成的「差一点点出界」贴回边界：[-tol, 0) → 0，(upper, upper+tol] → upper。
+
+    真正越界（< -tol 或 > upper+tol）原样返回，交给 `check_source` 点名报错——钳位只能
+    修 4 位小数舍入，不能掩盖用户把锚点拖出胶面的真实错误。
+    """
+    if -tol <= value < 0.0:
+        return 0.0
+    if upper is not None and upper < value <= upper + tol:
+        return float(upper)
+    return value
+
+
+def resample_separators(seps, anchor_count, *, width_cm=None, height_cm=None):
+    """n+1 条分隔线一起重采样到 K 个源锚点（逐条保留自己的首末点）。
+
+    给了 `width_cm` / `height_cm` 时，把落在 `[-BOUNDARY_TOL_CM, 0)` / `(W, W+容差]`
+    （`y` 同理 `(H, H+容差]`）的坐标贴齐到 `0` / `W` / `H`——导入 / 落盘锚点按 4 位小数
+    舍入后可能比胶面宽高多出不到 `5e-5 cm`，贴齐后严格落在 `[0, W] × [0, H]` 内，
+    不再触发「出了胶面」的假阳性；真正越界的值不动，仍由校验拒绝。
+    """
     k = check_anchor_count(anchor_count)
-    return [resample_separator(sep, k, "第 %d 条分隔线" % i)
-            for i, sep in enumerate(seps, 1)]
+    w = float(width_cm) if _is_num(width_cm) else None
+    h = float(height_cm) if _is_num(height_cm) else None
+    out = [resample_separator(sep, k, "第 %d 条分隔线" % i)
+           for i, sep in enumerate(seps, 1)]
+    if w is None and h is None:
+        return out
+    return [[(_clamp_boundary(x, w), _clamp_boundary(y, h)) for x, y in sep] for sep in out]
 
 
 # ---------------------------------------------------------------- 校验：源 / 片 / 目标网格
@@ -269,10 +296,10 @@ def _source_errors(seps, anchor_count, gel_width_cm=None, gel_height_cm=None):
         for j, pt in enumerate(coords, 1):
             if pt is None:
                 continue
-            if w is not None and not (-1e-9 <= pt[0] <= w + 1e-9):
+            if w is not None and not (-BOUNDARY_TOL_CM <= pt[0] <= w + BOUNDARY_TOL_CM):
                 errs.append("第 %d 条分隔线的第 %d 个锚点 x = %.4f cm 出了胶面（0–%.3f cm）"
                             % (i, j, pt[0], w))
-            if h is not None and not (-1e-6 <= pt[1] <= h + 1e-6):
+            if h is not None and not (-BOUNDARY_TOL_CM <= pt[1] <= h + BOUNDARY_TOL_CM):
                 errs.append("第 %d 条分隔线的第 %d 个锚点 y = %.4f cm 出了胶面（0–%.3f cm）"
                             % (i, j, pt[1], h))
     return errs

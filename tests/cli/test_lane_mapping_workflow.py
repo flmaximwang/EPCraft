@@ -406,6 +406,43 @@ def test_crop_to_lanes_rebuild_anchor_count_syncs_targets_and_labels():
         _assert_lane_targets(document_json, meta)
 
 
+def test_pipeline_crop_to_lanes_rebuild_keeps_curved_separators():
+    """spec §2.3：pipeline 的 --mode 是标签规则（"label"），不能漏进 lane-position 触发 auto 重种子。
+
+    `--entry=crop-to-lanes --anchor-count 5 --rebuild-lane-anchors` 之后紧接的 `lane-position`
+    必须按 manual 保留刚重采样出来的弯边，而不是把分隔线拉直；02 - Lanes 仍要有 5 条目标线。
+    """
+    with tempfile.TemporaryDirectory() as directory:
+        root = Path(directory)
+        doc, _photo, _preset, _tabs = _scene(root)
+
+        top, blobs = vc_file.read(doc)
+        document_json = top["document"]
+        separator = vc_file.lay_children(vc_file.layer_by_name(document_json, "lanes"))[1]
+        anchors = separator["kind"]["path"]["subpaths"][0]["anchors"]
+        assert len(anchors) == 3
+        anchors[1]["p"][0] = float(anchors[1]["p"][0]) + 0.4 * fwb.PT       # 把第二条分隔线拖弯
+        vc_file.write({"top": top, "blobs": blobs}, str(doc))
+
+        out = _run_cli("pipeline", doc, "--entry", "crop-to-lanes",
+                       "--anchor-count", "5", "--rebuild-lane-anchors")
+        assert "K = 5" in out, out
+
+        top, _blobs = vc_file.read(doc)
+        document_json = top["document"]
+        meta = document.load_meta(document_json)
+        assert lane_mapping.mapping_of(meta)["anchor_count"] == 5
+        seps = _seps(document_json)
+        assert all(len(sep) == 5 for sep in seps), [len(sep) for sep in seps]
+        middle = seps[1][2]
+        chord = (seps[1][0][0] + seps[1][-1][0]) / 2.0
+        assert abs(middle[0] - chord) > 5.0, "弯边被 lane-position 的 auto 分支拉直了：%r" % (seps[1],)
+        targets = lane_targets.target_nodes(document_json)
+        assert sorted(targets) == [1, 2, 3, 4, 5], sorted(targets)
+        assert len(_layer_children(document_json, "lane targets")) == 5
+        _assert_lane_targets(document_json, meta)
+
+
 def test_lanes_to_transform_refreshes_label_and_extends_lanes_board():
     """spec §3.5：拖动 target j 刷新 label j；目标超出胶面时延伸 Lanes 板且不重叠。"""
     with tempfile.TemporaryDirectory() as directory:

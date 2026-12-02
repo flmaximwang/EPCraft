@@ -266,8 +266,12 @@ def read_for_commit(document: Dict[str, Any], model: Dict[str, Any], *,
 
 # ---------------------------------------------------------------- 生成 / 标准化
 
-def label_text(ordinal: int, row_cm: float) -> str:
-    return "目标 %d · %.4f cm" % (ordinal, row_cm)
+def label_text(ordinal: int, row_cm: float = 0.0) -> str:
+    """标签文本：纯编号（``"1"``、``"2"`` …）。
+
+    ``row_cm`` 只为兼容旧调用方保留，不再参与文本。
+    """
+    return "%d" % int(ordinal)
 
 
 def target_board_height_cm(model: Dict[str, Any], rows: Sequence[float]) -> float:

@@ -84,7 +84,14 @@ def apply_ops_live(client, ops, document, label=LABEL, *, during=None):
             for op in ops:
                 if op["op"] == "layer":
                     _new_layer(client, op, layers)   # create 的目标层要先存在（叠层顺序、落层核对都靠它）
-            opened = _open_layers(client, layers, {op["layer"] for op in ops if op["op"] == "create"})
+            # 0.25.1 对锁定层里的对象发 object.move 会报 no such object id（spec §2.2）：所有变更 op 的
+            # 目标层都要临时解锁，不只是 create 的目标层。id → 所属顶层图层（嵌套子对象归顶层图层）。
+            owner = {n["id"]: lay["name"] for lay, n in vc_file.walk(document)}
+            open_names = {op["layer"] for op in ops if op["op"] == "create"}
+            open_names |= {owner[op["id"]] for op in ops
+                           if op["op"] in ("delete", "move", "rename", "set_text", "stroke", "reshape", "anchors")
+                           and op.get("id") in owner}
+            opened = _open_layers(client, layers, open_names)
             try:
                 cur = [None]
                 for op in ops:

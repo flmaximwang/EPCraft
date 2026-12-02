@@ -362,7 +362,8 @@ def _target_mapping(seps, anchor_count, width_cm, height_cm, px_per_cm):
     k = lane_mapping.check_anchor_count(anchor_count, "目标行锚点数")
     try:
         lane_mapping.check_anchor_capacity(seps, k, px_per_cm)
-        new_seps = lane_mapping.resample_separators(seps, k)
+        new_seps = lane_mapping.resample_separators(seps, k, width_cm=width_cm,
+                                                    height_cm=height_cm)
     except lane_mapping.LaneMappingError as e:
         raise RuntimeError("旧分隔线的源锚点读不通（什么都没动）：\n- %s" % e) from None
     return new_seps, _mapping_from_seps(new_seps, k, width_cm, height_cm, px_per_cm)
@@ -834,7 +835,9 @@ def cmd_lane_position(args):
             seps = [list(sep) for sep in seps]
             if k is not None and any(len(sep) != k for sep in seps):
                 lane_mapping.check_anchor_capacity(seps, k, _source_ppc(model, ctx["png"]))
-                seps = lane_mapping.resample_separators(seps, k)
+                seps = lane_mapping.resample_separators(
+                    seps, k, width_cm=float(model["gel"]["width_cm"]),
+                    height_cm=float(model["gel"]["height_cm"]))
         for value in getattr(args, "move", None) or []:
             idx, dx = _parse_move(value)
             if idx > n + 1:

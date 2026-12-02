@@ -113,6 +113,11 @@ def _stage_args(base, stage, doc, image=None):
                 "rebuild_lane_anchors", "target_heights_cm"):
         if not hasattr(ns, key):
             setattr(ns, key, None)
+    if stage == "lane-position" and getattr(ns, "mode", None) not in ("auto", "manual"):
+        # pipeline 的 --mode 是标签规则（默认 "label"），不是 lane-position 的 auto/manual：
+        # 原样透传会落进 cmd_lane_position 的 else: 自动重种子，把刚 --rebuild-lane-anchors
+        # 重采样的弯边拉直。pipeline 里没有「明确要求拉直」的意思，一律按 manual 保形。
+        ns.mode = "manual"
     if stage == "export":
         ns.out_png = None
     return ns

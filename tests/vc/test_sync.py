@@ -235,6 +235,28 @@ def run():
         fa.close()
     ok += 1
 
+    # 1b) move 的目标在锁定层（这里还是组里的嵌套子对象）：0.25.1 会报 no such object id，
+    #     所以必须先解锁所属图层，object.move 之后在返回前锁回（spec §2.2）。
+    fa = _fake()
+    try:
+        c = vc_control.Client(fa.port, timeout=5)
+        nested = {"id": 10, "name": "gel seg 1", "kind": {"type": "group", "children": [
+            {"id": 11, "name": "gel", "kind": {"type": "image", "key": "imgK", "width": 860, "height": 625,
+                                                "xf": [GEL_S, 0.0, 0.0, GEL_S, 17.0, 17.0]}}]}}
+        document = {"layers": [dict(DOCUMENT["layers"][0], kind={"type": "layer", "children": [nested]})]
+                              + DOCUMENT["layers"][1:]}
+        s = sync_exec.apply_ops_live(c, [{"op": "move", "id": 11, "dx": 1.0, "dy": -2.0}], document)
+        assert fa.between_group() == [
+            ("layer.setProps", {"id": 1, "locked": False}),
+            ("object.move", {"ids": [11], "dx": 1.0, "dy": -2.0}),
+            ("layer.setProps", {"id": 1, "locked": True}),
+        ], fa.between_group()
+        assert fa.layers[1]["locked"], "move 之后图层没锁回"
+        assert s["move"] == 1
+    finally:
+        fa.close()
+    ok += 1
+
     # 2) 新建文字（labels，不锁）：setCurrent → 清选择 → text.create（Arial、justify 小写、颜色 0–1、基线）→ 起名。
     fa = _fake()
     try:

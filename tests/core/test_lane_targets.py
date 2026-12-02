@@ -167,7 +167,7 @@ def test_labels_and_layers():
     _check(len(vc_file.lay_children(tlay)) == len(ROWS), "目标线数量")
     _check(len(vc_file.lay_children(llay)) == len(ROWS), "标签数量")
     first = vc_file.lay_children(llay)[0]
-    _check(vc_file.text_info(first)["text"] == "目标 1 · 0.1500 cm", "标签文本：%r" % vc_file.text_info(first))
+    _check(vc_file.text_info(first)["text"] == "1", "标签文本：%r" % vc_file.text_info(first))
     _check(tlay.get("locked") is None, "目标层未锁定")
     _check(llay.get("locked") is True, "标签层锁定")
 
