@@ -1679,19 +1679,105 @@ def plan_area_factors(plan, lane_no):
     iy0, out_h = plan_rows(plan)
     ppc_x, ppc_y = plan["ppc_x"], plan["ppc_y"]
     dw = lane["x1"] - lane["x0"]
-    ncols = lane["px1"] - lane["px0"]
+    px0, px1 = lane["px0"], lane["px1"]
+    ncols = px1 - px0
+    us = [((ix + 0.5) / ppc_x - lane["x0"]) / dw for ix in range(px0, px1)]
+
     out = []
+    cur_cell = None
     for iy in range(iy0, out_h):
         y_cm = (iy + 0.5) / ppc_y
         cell = _cell_at(lane, y_cm)
-        v = (y_cm - cell["y0"]) / (cell["y1"] - cell["y0"])
+        if cell is not cur_cell:
+            cur_cell = cell
+            h00, h01, h02, h10, h11, h12, h20, h21 = cell["h"]
+            eb, et, el, er = cell["edges"]
+            eb_e, eb_b = eb
+            et_e, et_b = et
+            el_e, el_b = el
+            er_e, er_b = er
+            eb_live, et_live = eb_e.live, et_e.live
+            el_live, er_live = el_e.live, er_e.live
+            any_live = eb_live or et_live or el_live or er_live
+            if not any_live:
+                det_h = (h00 * (h11 - h12 * h21)
+                         - h01 * (h10 - h12 * h20)
+                         + h02 * (h10 * h21 - h11 * h20))
+            else:
+                # 水平边（下/上）只依赖 u，按片预计算一次；竖直边（左/右）只依赖 v，按行算一次
+                if eb_live:
+                    eb_dx, eb_dy = eb_e.d
+                    eb_g = [_edge_gap(eb_b, eb_e.beta_c, u) for u in us]
+                    eb_gp = [_edge_dgap(eb_b, eb_e.beta_c, u) for u in us]
+                if et_live:
+                    et_dx, et_dy = et_e.d
+                    et_g = [_edge_gap(et_b, et_e.beta_c, u) for u in us]
+                    et_gp = [_edge_dgap(et_b, et_e.beta_c, u) for u in us]
+                if el_live:
+                    el_dx, el_dy = el_e.d
+                if er_live:
+                    er_dx, er_dy = er_e.d
+                b1 = h01 * h20 - h00 * h21
+                b0 = h01 - h02 * h21
+                d1 = h11 * h20 - h10 * h21
+                d0 = h11 - h12 * h21
+            cell_y0 = cell["y0"]
+            cell_dy = cell["y1"] - cell_y0
+            inv_denom = 1.0 / (ncols * dw * cell_dy)
+
+        v = (y_cm - cell_y0) / cell_dy
         if v < 0.0:
             v = 0.0
         elif v > 1.0:
             v = 1.0
-        acc = 0.0
-        for ix in range(lane["px0"], lane["px1"]):
-            u = ((ix + 0.5) / ppc_x - lane["x0"]) / dw
-            acc += _cell_det(cell, u, v)
-        out.append(acc / (ncols * dw * (cell["y1"] - cell["y0"])))
+
+        wq0 = h21 * v + 1.0
+        if not any_live:
+            acc = 0.0
+            for u in us:
+                wq = h20 * u + wq0
+                acc += det_h / (wq * wq * wq)
+        else:
+            a_num = h00 * wq0 - (h01 * v + h02) * h20
+            c_num = h10 * wq0 - (h11 * v + h12) * h20
+            xu_v = yu_v = xv_v0 = yv_v0 = xv_vu = yv_vu = 0.0
+            if el_live:
+                gl = _edge_gap(el_b, el_e.beta_c, v)
+                gpl = _edge_dgap(el_b, el_e.beta_c, v)
+                xu_v -= gl * el_dx
+                yu_v -= gl * el_dy
+                xv_v0 += gpl * el_dx
+                yv_v0 += gpl * el_dy
+                xv_vu -= gpl * el_dx
+                yv_vu -= gpl * el_dy
+            if er_live:
+                gr = _edge_gap(er_b, er_e.beta_c, v)
+                gpr = _edge_dgap(er_b, er_e.beta_c, v)
+                xu_v += gr * er_dx
+                yu_v += gr * er_dy
+                xv_vu += gpr * er_dx
+                yv_vu += gpr * er_dy
+            omv = 1.0 - v
+            acc = 0.0
+            for idx, u in enumerate(us):
+                wq = h20 * u + wq0
+                inv_w2 = 1.0 / (wq * wq)
+                xu = a_num * inv_w2 + xu_v
+                yu = c_num * inv_w2 + yu_v
+                xv = (b1 * u + b0) * inv_w2 + xv_v0 + xv_vu * u
+                yv = (d1 * u + d0) * inv_w2 + yv_v0 + yv_vu * u
+                if eb_live:
+                    g, gp = eb_g[idx], eb_gp[idx]
+                    xu += omv * gp * eb_dx
+                    yu += omv * gp * eb_dy
+                    xv -= g * eb_dx
+                    yv -= g * eb_dy
+                if et_live:
+                    g, gp = et_g[idx], et_gp[idx]
+                    xu += v * gp * et_dx
+                    yu += v * gp * et_dy
+                    xv += g * et_dx
+                    yv += g * et_dy
+                acc += xu * yv - xv * yu
+        out.append(acc * inv_denom)
     return out

@@ -19,6 +19,7 @@ render（探测出来的线）和 sync（用户改过的线）走同一份代码
 """
 import math
 import os
+import struct
 import tempfile
 
 from ..gfx.magick import read_ppm, to_gray
@@ -495,7 +496,7 @@ def transformed_lane_profile(transformed_png, model, lane, decoded=None, plan=No
         for y in range(iy0, out_h):
             row = y * wt
             ys.append((y + 0.5) / ppc_y)
-            gs.append(sum(gray_t[row + x] for x in range(xa_px, xb_px + 1)) / nx)
+            gs.append(sum(gray_t[row + xa_px : row + xb_px + 1]) / nx)
         return ys, gs, ppc_y, plan["y_top"], plan["y_bot"], ncols
     lanes = model["lanes"]
     seps = warp.separators_of(lanes)
@@ -515,8 +516,19 @@ def transformed_lane_profile(transformed_png, model, lane, decoded=None, plan=No
     for y in range(iy0, ht):
         row = y * wt
         ys.append((y + 0.5) / ppc_y)
-        gs.append(sum(gray_t[row + x] for x in range(xa_px, xb_px + 1)) / nx)
+        gs.append(sum(gray_t[row + xa_px : row + xb_px + 1]) / nx)
     return ys, gs, ppc_y, y_top, y_bot, ncols
+
+
+def _png_size(png):
+    """从 PNG IHDR 头直读 (w, h)，非 PNG 时退回 gel_gray 解码。"""
+    if (isinstance(png, (bytes, bytearray)) and len(png) >= 24
+            and png[:8] == b"\x89PNG\r\n\x1a\n" and png[12:16] == b"IHDR"):
+        w, h = struct.unpack(">II", png[16:24])
+        if w > 0 and h > 0:
+            return w, h
+    w, h, _g = gel_gray(png)
+    return w, h
 
 
 def analyze(model, png, lane_names, overrides=None, raw=None, transformed_png=None,
@@ -551,7 +563,7 @@ def analyze(model, png, lane_names, overrides=None, raw=None, transformed_png=No
             x_ints = warp.lane_x_intervals(model["lanes"])
             ppc_t = ht / float(g_bot)
         if png is not None:
-            w, h, _g = gel_gray(png)
+            w, h = _png_size(png)
             ppc = w / float(model["gel"]["width_cm"])
             if abs(h / ppc - H) > max(0.02, 2.0 / ppc):
                 raise RuntimeError("胶面图 %dx%d px 与胶面 %.3f×%.3f cm 不成比例"

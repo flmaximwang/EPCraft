@@ -68,11 +68,11 @@ def read_ppm(path, longest=700):
 
 
 def to_gray(w, h, rgb):
-    g = bytearray(w * h)
-    for i in range(w * h):
-        j = i * 3
-        g[i] = (rgb[j] * 77 + rgb[j + 1] * 150 + rgb[j + 2] * 29) >> 8
-    return g
+    n = w * h * 3
+    return bytearray(
+        (r * 77 + g * 150 + b * 29) >> 8
+        for r, g, b in zip(rgb[0:n:3], rgb[1:n:3], rgb[2:n:3])
+    )
 
 
 # ---------------------------------------------------------------- 找胶面
