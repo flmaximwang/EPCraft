@@ -89,6 +89,19 @@ def _ordinal(name: Any, prefix: str) -> Optional[int]:
     return int(rest) if rest.isdigit() else None
 
 
+def _label_ordinal(name: Any) -> Optional[int]:
+    """``label N`` / ``label N.m`` → N；其他名字 → None（outline 拆出的子路径带 .m 后缀）."""
+    if not isinstance(name, str) or not name.startswith(LABEL_PREFIX):
+        return None
+    rest = name[len(LABEL_PREFIX):]
+    head, sep, tail = rest.partition(".")
+    if not head.isdigit():
+        return None
+    if sep and not tail.isdigit():
+        return None
+    return int(head)
+
+
 def _mapping(model: Dict[str, Any]) -> Optional[Dict[str, Any]]:
     meta = (model or {}).get("meta") or {}
     if not lane_mapping.has_mapping(meta):
@@ -345,20 +358,30 @@ def _same_points(a: Sequence[Sequence[float]], b: Sequence[Sequence[float]]) -> 
                for (x1, y1), (x2, y2) in zip(a, b))
 
 
+def _target_spec(name: str, pts: Sequence[Sequence[float]]) -> Dict[str, Any]:
+    """``target N`` 线的 create op（sync 与 standardize 共用同一份 spec）。"""
+    return {"op": "create", "layer": TARGET_LAYER,
+            "spec": {"kind": "polyline", "layer": TARGET_LAYER, "name": name,
+                     "points": [[float(p[0]), float(p[1])] for p in pts],
+                     "rgb": TARGET_RGB, "width": TARGET_WIDTH}}
+
+
 def standardize_ops(document: Dict[str, Any], model: Dict[str, Any], draft: TargetDraft) -> List[Dict[str, Any]]:
     """把草稿行标准化成 live ops：全宽、水平、规范 y；缺失行创建，坏行替换。"""
     if not draft.anchor_count:
         return []
     gx, gy = draft.origin_pt
     ops: List[Dict[str, Any]] = layer_op(document, TARGET_LAYER)
+    for node in _children(document, TARGET_LAYER):
+        ordinal = _ordinal(node.get("name"), TARGET_PREFIX)
+        if ordinal is not None and (ordinal < 1 or ordinal > draft.anchor_count):
+            ops.append({"op": "delete", "id": node["id"]})
     for j, row in enumerate(draft.rows_cm, 1):
         pts = target_line_points(model, gx, gy, row)
         node = draft.paths[j - 1]
         name = "%s%d" % (TARGET_PREFIX, j)
         if node is None:
-            ops.append({"op": "create", "layer": TARGET_LAYER,
-                        "spec": {"kind": "polyline", "layer": TARGET_LAYER, "name": name,
-                                 "points": pts, "rgb": TARGET_RGB, "width": TARGET_WIDTH}})
+            ops.append(_target_spec(name, pts))
             continue
         try:
             _line_y(node)
@@ -367,9 +390,56 @@ def standardize_ops(document: Dict[str, Any], model: Dict[str, Any], draft: Targ
             ok_shape = False
         if not ok_shape:
             ops.append({"op": "delete", "id": node["id"]})
-            ops.append({"op": "create", "layer": TARGET_LAYER,
-                        "spec": {"kind": "polyline", "layer": TARGET_LAYER, "name": name,
-                                 "points": pts, "rgb": TARGET_RGB, "width": TARGET_WIDTH}})
+            ops.append(_target_spec(name, pts))
+            continue
+        if _same_points(vc_file.path_points(node), pts):
+            continue
+        ops.append({"op": "anchors", "id": node["id"],
+                    "subpaths": [{"anchors": [{"x": pts[0][0], "y": pts[0][1]},
+                                              {"x": pts[1][0], "y": pts[1][1]}], "closed": False}]})
+    return ops
+
+
+def sync_target_ops(document: Dict[str, Any], model: Dict[str, Any], rows: Sequence[float], *,
+                    gx: Optional[float] = None, gy: Optional[float] = None) -> List[Dict[str, Any]]:
+    """把 ``02 - Lanes`` 的 ``lane targets`` 同步到 ``rows``（全宽水平线，0-op 幂等）。
+
+    编号是唯一契约：删除编号 ``< 1`` / ``> K`` 的残留线；同编号重复、形状不是
+    2 锚点开放线时删旧重建；几何未变时什么都不发。
+    """
+    rows = tuple(float(v) for v in rows)
+    if gx is None or gy is None:
+        gx, gy = _origin(document, model)
+    ops: List[Dict[str, Any]] = layer_op(document, TARGET_LAYER)
+    k = len(rows)
+    existing: Dict[int, List[Dict[str, Any]]] = {}
+    for node in _children(document, TARGET_LAYER):
+        ordinal = _ordinal(node.get("name"), TARGET_PREFIX)
+        if ordinal is None:
+            continue
+        if ordinal < 1 or ordinal > k:
+            ops.append({"op": "delete", "id": node["id"]})
+            continue
+        existing.setdefault(ordinal, []).append(node)
+    for j, row in enumerate(rows, 1):
+        pts = target_line_points(model, gx, gy, row)
+        name = "%s%d" % (TARGET_PREFIX, j)
+        create = _target_spec(name, pts)
+        nodes = existing.get(j, [])
+        if len(nodes) > 1:
+            for node in nodes:
+                ops.append({"op": "delete", "id": node["id"]})
+            ops.append(create)
+            continue
+        if not nodes:
+            ops.append(create)
+            continue
+        node = nodes[0]
+        try:
+            _line_y(node)
+        except LaneTargetError:
+            ops.append({"op": "delete", "id": node["id"]})
+            ops.append(create)
             continue
         if _same_points(vc_file.path_points(node), pts):
             continue
@@ -416,32 +486,48 @@ def _descendant_paths(document: Dict[str, Any], root_ids: Sequence[Any]) -> List
 
 
 def label_ops(document: Dict[str, Any], model: Dict[str, Any], *,
-              rows: Optional[Sequence[float]] = None) -> List[Dict[str, Any]]:
-    """补齐/修正目标标签文本（普通 text，需要 :func:`install_labels` 再转 guide）。"""
+              rows: Optional[Sequence[float]] = None,
+              prev_rows: Optional[Sequence[float]] = None) -> List[Dict[str, Any]]:
+    """补齐/修正目标标签文本（普通 text，需要 :func:`install_labels` 再转 guide）。
+
+    ``prev_rows`` 是本次提交前的目标行（缺省回退 ``target_rows(model)``）：guide 标签
+    没有文字可改，只能靠行值判断是否过期；不传它会让拖动后的标签永远显得“没变”。
+    """
     rows = tuple(rows if rows is not None else target_rows(model))
-    committed = tuple(target_rows(model))
+    committed = tuple(prev_rows if prev_rows is not None else target_rows(model))
     gx, gy = vc_file.doc_origin(_flat(document))
-    existing = {}
+    existing: Dict[int, List[Dict[str, Any]]] = {}
     for node in _children(document, LABEL_LAYER):
-        j = _ordinal(node.get("name"), LABEL_PREFIX)
+        j = _label_ordinal(node.get("name"))
         if j is not None:
-            existing[j] = node
+            existing.setdefault(j, []).append(node)
     ops: List[Dict[str, Any]] = layer_op(document, LABEL_LAYER)
+    for j, nodes in sorted(existing.items()):
+        if j < 1 or j > len(rows):
+            for old in nodes:
+                ops.append({"op": "delete", "id": old["id"]})
     for j, row in enumerate(rows, 1):
         name = "%s%d" % (LABEL_PREFIX, j)
         want = label_text(j, row)
-        node = existing.get(j)
-        if node is not None and (node.get("kind") or {}).get("type") == "text":
-            info = vc_file.text_info(node)
-            if info.get("text") == want:
+        want_y = gy + vc_file.PT_PER_CM * float(row) - 2.0
+        nodes = existing.get(j, [])
+        text_node = next((n for n in nodes if (n.get("kind") or {}).get("type") == "text"), None)
+        if text_node is not None:
+            info = vc_file.text_info(text_node)
+            if info.get("text") == want and abs(float(info.get("y", 0.0)) - want_y) <= 0.01:
                 continue
-            ops.append({"op": "set_text", "id": node["id"], "text": want})
+            # 文本或 y 变了：普通 text 可以原地 set_text，但 y 动不了，只能删掉重建。
+            ops.append({"op": "delete", "id": text_node["id"]})
+            ops.append({"op": "create", "layer": LABEL_LAYER,
+                        "spec": {"kind": "text", "layer": LABEL_LAYER, "name": name,
+                                 "text": want, "size": LABEL_SIZE, "x": gx + 1.0, "y": want_y,
+                                 "justify": "Left", "rgb": LABEL_RGB}})
             continue
-        stale = j <= len(committed) and float(rows[j - 1]) != float(committed[j - 1])
-        if node is not None and _is_guide_label(document, node) and not stale:
+        stale = j > len(committed) or float(rows[j - 1]) != float(committed[j - 1])
+        if nodes and all(_is_guide_label(document, n) for n in nodes) and not stale:
             # 已是 guide 且草稿没离开已提交行：重复标准化不动它。
             continue
-        if node is not None:
+        if nodes:
             # 草稿变了：guide 标签没有文字可改，删掉整组（label N 和 label N.k）再重建文本。
             prefix = "%s%d" % (LABEL_PREFIX, j)
             for old in _children(document, LABEL_LAYER):
@@ -451,7 +537,7 @@ def label_ops(document: Dict[str, Any], model: Dict[str, Any], *,
         ops.append({"op": "create", "layer": LABEL_LAYER,
                     "spec": {"kind": "text", "layer": LABEL_LAYER, "name": name,
                                               "text": want, "size": LABEL_SIZE, "x": gx + 1.0,
-                                              "y": gy + vc_file.PT_PER_CM * float(row) - 2.0,
+                                              "y": want_y,
                                               "justify": "Left", "rgb": LABEL_RGB}})
     return ops
 
@@ -672,7 +758,8 @@ __all__ = [
     "TARGET_LAYER", "LABEL_LAYER", "HIGHLIGHT_LAYER", "TARGET_PREFIX", "LABEL_PREFIX",
     "LaneTargetError", "TargetDraft", "read_rows", "read_explicit_rows", "read_for_commit",
     "target_rows", "target_nodes", "target_line_points", "target_specs", "label_specs",
-    "write_targets", "standardize_ops", "label_ops", "ensure_layers", "source_anchor_points",
+    "write_targets", "standardize_ops", "sync_target_ops", "label_ops", "ensure_layers",
+    "source_anchor_points",
     "highlight_points", "install_targets", "install_labels", "make_guides", "target_board_height_cm",
     "watch", "highlight_signature",
 ]

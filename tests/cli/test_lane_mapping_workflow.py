@@ -8,7 +8,9 @@ from unittest.mock import patch
 from epcraft.figure import workbench as fwb
 from epcraft.gel import lane_mapping
 from epcraft.vc import control, file as vc_file
-from epcraft.workflow import document, workbench as wworkbench
+from epcraft.workflow import document, lane_targets
+from epcraft.workflow import layout as wlayout
+from epcraft.workflow import workbench as wworkbench
 from ..gel.test_marker_redetect import DPI, H_CM, LANES, MARK_PASS, PAD_CM, PPC, W_CM, _marker_cfg, gel_png
 from .test_pipeline import _Tabs, _cli, _run
 
@@ -41,6 +43,74 @@ def _seps(document_json):
     return out
 
 
+def _layer_children(document_json, layer_name):
+    layer = vc_file.layer_by_name(document_json, layer_name)
+    return vc_file.lay_children(layer) if layer is not None else []
+
+
+def _label_nodes(document_json):
+    out = {}
+    for node in _layer_children(document_json, "lane target labels"):
+        head = (node.get("name") or "").split(".")[0]
+        if not head.startswith("label "):
+            continue
+        ordinal = int(head.split()[1])
+        assert ordinal not in out, "label %d 重名" % ordinal
+        out[ordinal] = node
+    return out
+
+
+def _assert_lane_targets(document_json, meta):
+    """spec §3.1：02 - Lanes 上 K 条全宽水平 guide 线 + K 个 guide 标签。"""
+    mapping = lane_mapping.mapping_of(meta)
+    k = mapping["anchor_count"]
+    rows = mapping["target_y_cm"]
+    assert len(rows) == k, (k, rows)
+    geometry = fwb.exact_geometry(document_json)
+    gx, gy = (float(v) for v in geometry["origin"])
+    full_width = float(geometry["width_cm"]) * fwb.PT
+
+    targets = lane_targets.target_nodes(document_json)
+    assert sorted(targets) == list(range(1, k + 1)), sorted(targets)
+    lane_rect = wlayout.board_rect(document_json, "Lanes")
+    transformation = wlayout.board_rect(document_json, "Transformation")
+    for j in range(1, k + 1):
+        node = targets[j]
+        assert (node.get("kind") or {}).get("guide"), "target %d 不是 guide" % j
+        points = vc_file.path_points(node)
+        assert len(points) == 2, (j, points)
+        (x0, y0), (x1, y1) = points
+        assert abs(x0 - gx) < 1e-6 and abs(x1 - (gx + full_width)) < 1e-6, (j, points)
+        assert abs(y0 - y1) < 1e-6, (j, points)
+        want_y = gy + float(rows[j - 1]) * fwb.PT
+        assert abs(y0 - want_y) < 1e-6, (j, y0, want_y)
+        assert lane_rect[1] <= y0 <= lane_rect[1] + lane_rect[3], (j, lane_rect, y0)
+        assert not (transformation[1] < y0 < transformation[1] + transformation[3]), \
+            "target %d 画到 03 - Transformation 上了" % j
+
+    labels = _label_nodes(document_json)
+    assert sorted(labels) == list(range(1, k + 1)), sorted(labels)
+    for j in range(1, k + 1):
+        node = labels[j]
+        assert (node.get("kind") or {}).get("guide"), "label %d 不是 guide" % j
+        points = vc_file.path_points(node)
+        assert points, "label %d 没有轮廓" % j
+        top = min(p[1] for p in points)
+        want_y = gy + float(rows[j - 1]) * fwb.PT
+        assert 0.0 < want_y - top < 12.0, (j, top, want_y)
+
+    # 水平线 / 标签只属于 lane targets / lane target labels 两层，绝不在拉直图里
+    names = [node.get("name") or "" for node in _layer_children(document_json, "transformed")]
+    assert not [name for name in names if name.startswith(("target ", "label "))], names
+
+
+def _run_cli(*argv):
+    tabs = _Tabs()
+    with patch.object(control, "listening", return_value=True), \
+            patch.object(control, "Client", return_value=tabs):
+        return _run(*argv)
+
+
 def test_new_document_default_k3_and_plain_rerun_changes_nothing():
     with tempfile.TemporaryDirectory() as directory:
         root = Path(directory)
@@ -68,8 +138,12 @@ def test_new_document_default_k3_and_plain_rerun_changes_nothing():
         assert doc.read_bytes() == before, "普通重跑必须 0 改动（不碰源点 / 目标数组）"
 
 
-def _make_legacy(doc, legacy):
-    """把合成文档退回旧工程：去掉 lane_mapping、分隔线压回 2 锚点（端点保留）。"""
+def _make_legacy(doc, legacy, clear_targets=False):
+    """把合成文档退回旧工程：去掉 lane_mapping、分隔线压回 2 锚点（端点保留）。
+
+    `clear_targets=True` 连 `lane targets` / `lane target labels` 一起清空，得到
+    “还没有参考水平线”的旧工程（spec §3.4）。
+    """
     top, blobs = vc_file.read(doc)
     document_json = top["document"]
     meta = document.load_meta(document_json)
@@ -81,6 +155,11 @@ def _make_legacy(doc, legacy):
     for n in vc_file.lay_children(lay):
         anchors = n["kind"]["path"]["subpaths"][0]["anchors"]
         anchors[:] = [anchors[0], anchors[-1]]
+    if clear_targets:
+        for layer_name in ("lane targets", "lane target labels"):
+            layer = vc_file.layer_by_name(document_json, layer_name)
+            if layer is not None:
+                vc_file.lay_children(layer).clear()
     vc_file.write({"top": top, "blobs": blobs}, str(legacy))
     return lang, fwb.exact_geometry(document_json)["separators"]
 
@@ -169,6 +248,212 @@ def test_anchor_count_change_requires_explicit_rebuild():
         else:
             raise AssertionError("改 K 不给 --rebuild-lane-anchors 该被拒绝")
         assert doc.read_bytes() == before, "拒绝时什么都不写"
+
+
+def test_manual_anchor_count_five_draws_targets_and_labels_on_lanes():
+    """spec §3.1：5 锚点 + 02 - Lanes 上 5 条全宽水平 guide 线 / 5 个 guide 标签。"""
+    with tempfile.TemporaryDirectory() as directory:
+        root = Path(directory)
+        doc, _photo, _preset, _tabs = _scene(root)
+        out = _run_cli("lanes", "lane-position", doc, "--mode", "manual",
+                       "--anchor-count", "5")
+        assert "K = 5" in out, out
+
+        top, _blobs = vc_file.read(doc)
+        document_json = top["document"]
+        meta = document.load_meta(document_json)
+        mapping = lane_mapping.mapping_of(meta)
+        assert mapping["anchor_count"] == 5 and len(mapping["target_y_cm"]) == 5
+        seps = _seps(document_json)
+        assert len(seps) == len(LANES) + 1
+        assert all(len(sep) == 5 for sep in seps), [len(sep) for sep in seps]
+        _assert_lane_targets(document_json, meta)
+
+
+def test_auto_anchor_count_two_prunes_and_rerun_is_byte_identical():
+    """spec §3.2：缩回 K=2 修剪 target/label 3..5；同参数重跑 0 改动且逐字节不变。"""
+    with tempfile.TemporaryDirectory() as directory:
+        root = Path(directory)
+        doc, _photo, _preset, _tabs = _scene(root)
+        _run_cli("lanes", "lane-position", doc, "--mode", "manual", "--anchor-count", "5")
+
+        out = _run_cli("lanes", "lane-position", doc, "--mode", "auto", "--anchor-count", "2")
+        assert "K = 2" in out, out
+        top, _blobs = vc_file.read(doc)
+        document_json = top["document"]
+        meta = document.load_meta(document_json)
+        mapping = lane_mapping.mapping_of(meta)
+        assert mapping["anchor_count"] == 2 and len(mapping["target_y_cm"]) == 2
+        assert all(len(sep) == 2 for sep in _seps(document_json))
+        assert sorted(lane_targets.target_nodes(document_json)) == [1, 2]
+        assert sorted(_label_nodes(document_json)) == [1, 2]
+        _assert_lane_targets(document_json, meta)
+
+        before = doc.read_bytes()
+        again = _run_cli("lanes", "lane-position", doc, "--mode", "auto",
+                         "--anchor-count", "2")
+        assert "0 个改动" in again, again
+        assert doc.read_bytes() == before, "同参数重跑必须逐字节不变"
+
+
+def test_manual_move_on_curved_separator_keeps_curvature():
+    """spec §3.3：--move 只平移锚点，不把弯边拉直。"""
+    with tempfile.TemporaryDirectory() as directory:
+        root = Path(directory)
+        doc, _photo, _preset, _tabs = _scene(root)
+
+        top, blobs = vc_file.read(doc)
+        document_json = top["document"]
+        lanes = vc_file.layer_by_name(document_json, "lanes")
+        separator = vc_file.lay_children(lanes)[1]
+        anchors = separator["kind"]["path"]["subpaths"][0]["anchors"]
+        assert len(anchors) == 3
+        anchors[1]["p"][0] = float(anchors[1]["p"][0]) + 0.4 * fwb.PT   # 把边拖弯
+        vc_file.write({"top": top, "blobs": blobs}, str(doc))
+
+        top, _blobs = vc_file.read(doc)
+        meta_before = document.load_meta(top["document"])
+        rows_before = list(lane_mapping.mapping_of(meta_before)["target_y_cm"])
+        before = _seps(top["document"])
+
+        _run_cli("lanes", "lane-position", doc, "--mode", "manual", "--move", "2=+0.05")
+
+        top, _blobs = vc_file.read(doc)
+        document_json = top["document"]
+        after = _seps(document_json)
+        shift = 0.05 * fwb.PT
+        assert len(after[1]) == 3, "弯边被拉直了：%r" % (after[1],)
+        for old, new in zip(before[1], after[1]):
+            assert abs(new[0] - (old[0] + shift)) < 1e-6, (old, new)
+            assert abs(new[1] - old[1]) < 1e-6, (old, new)
+        assert after[1][1][0] - after[1][0][0] > 5.0, "中间锚点仍应明显偏离首末弦"
+        for index in (0, 2, 3):                     # 没点名的分隔线原样不动
+            assert after[index] == before[index], index
+
+        meta = document.load_meta(document_json)
+        assert lane_mapping.mapping_of(meta)["target_y_cm"] == rows_before
+        _assert_lane_targets(document_json, meta)
+
+
+def test_legacy_move_without_anchor_count_stays_legacy_then_anchor_count_migrates():
+    """spec §3.4：旧工程不给 K 保持原样；给 K=4 才启用 lane_mapping 并画参考线。"""
+    with tempfile.TemporaryDirectory() as directory:
+        root = Path(directory)
+        doc, _photo, _preset, _tabs = _scene(root)
+        legacy = root / "legacy.vectorcraft"
+        _lang, old_seps = _make_legacy(doc, legacy, clear_targets=True)
+
+        top_before, _blobs = vc_file.read(legacy)
+        document_json = top_before["document"]
+        assert "lane_mapping" not in document.load_meta(document_json)
+        assert _layer_children(document_json, "lane targets") == []
+        assert _layer_children(document_json, "lane target labels") == []
+        assert all(len(sep) == 2 for sep in old_seps)
+        before_seps = _seps(document_json)
+
+        _run_cli("lanes", "lane-position", legacy, "--mode", "manual", "--move", "2=+0.02")
+
+        top, _blobs = vc_file.read(legacy)
+        document_json = top["document"]
+        meta = document.load_meta(document_json)
+        assert "lane_mapping" not in meta, "旧工程没给 --anchor-count 不该被悄悄迁移"
+        assert _layer_children(document_json, "lane targets") == []
+        assert _layer_children(document_json, "lane target labels") == []
+        seps = _seps(document_json)
+        assert all(len(sep) == 2 for sep in seps), [len(sep) for sep in seps]
+        for old, new in zip(before_seps[1], seps[1]):
+            assert abs(new[0] - (old[0] + 0.02 * fwb.PT)) < 1e-6
+            assert abs(new[1] - old[1]) < 1e-6
+
+        _run_cli("lanes", "lane-position", legacy, "--mode", "manual", "--anchor-count", "4")
+
+        top, _blobs = vc_file.read(legacy)
+        document_json = top["document"]
+        meta = document.load_meta(document_json)
+        mapping = lane_mapping.mapping_of(meta)
+        assert mapping["anchor_count"] == 4 and len(mapping["target_y_cm"]) == 4
+        assert all(len(sep) == 4 for sep in _seps(document_json))
+        _assert_lane_targets(document_json, meta)
+
+
+def test_crop_to_lanes_rebuild_anchor_count_syncs_targets_and_labels():
+    """spec §3.4/§3.5：crop-to-lanes --rebuild-lane-anchors --anchor-count 同步 02 - Lanes。"""
+    with tempfile.TemporaryDirectory() as directory:
+        root = Path(directory)
+        doc, _photo, _preset, _tabs = _scene(root)
+        legacy = root / "legacy.vectorcraft"
+        _make_legacy(doc, legacy, clear_targets=True)
+
+        out = _run_cli("canvas", "crop-to-lanes", doc,
+                       "--rebuild-lane-anchors", "--anchor-count", "5")
+        assert "K = 5" in out, out
+        top, _blobs = vc_file.read(doc)
+        document_json = top["document"]
+        meta = document.load_meta(document_json)
+        assert lane_mapping.mapping_of(meta)["anchor_count"] == 5
+        assert all(len(sep) == 5 for sep in _seps(document_json))
+        _assert_lane_targets(document_json, meta)
+
+        # 旧工程同样能从 0 条参考线直接建出 4 条
+        legacy_out = _run_cli("canvas", "crop-to-lanes", legacy,
+                              "--rebuild-lane-anchors", "--anchor-count", "4")
+        assert "K = 4" in legacy_out, legacy_out
+        top, _blobs = vc_file.read(legacy)
+        document_json = top["document"]
+        meta = document.load_meta(document_json)
+        assert lane_mapping.mapping_of(meta)["anchor_count"] == 4
+        assert all(len(sep) == 4 for sep in _seps(document_json))
+        _assert_lane_targets(document_json, meta)
+
+
+def test_lanes_to_transform_refreshes_label_and_extends_lanes_board():
+    """spec §3.5：拖动 target j 刷新 label j；目标超出胶面时延伸 Lanes 板且不重叠。"""
+    with tempfile.TemporaryDirectory() as directory:
+        root = Path(directory)
+        doc, _photo, _preset, _tabs = _scene(root)
+
+        top, blobs = vc_file.read(doc)
+        document_json = top["document"]
+        rows_before = list(lane_mapping.mapping_of(document.load_meta(document_json))["target_y_cm"])
+        label_tops = {j: min(p[1] for p in vc_file.path_points(node))
+                      for j, node in _label_nodes(document_json).items()}
+
+        target_2 = lane_targets.target_nodes(document_json)[2]
+        for anchor in target_2["kind"]["path"]["subpaths"][0]["anchors"]:
+            anchor["p"][1] = float(anchor["p"][1]) + 0.3 * fwb.PT
+        vc_file.write({"top": top, "blobs": blobs}, str(doc))
+
+        _run_cli("canvas", "lanes-to-transform", doc)
+
+        top, _blobs = vc_file.read(doc)
+        document_json = top["document"]
+        meta = document.load_meta(document_json)
+        rows = lane_mapping.mapping_of(meta)["target_y_cm"]
+        assert abs(rows[1] - (rows_before[1] + 0.3)) < 1e-4, (rows_before, rows)
+        new_tops = {j: min(p[1] for p in vc_file.path_points(node))
+                    for j, node in _label_nodes(document_json).items()}
+        for j, node in _label_nodes(document_json).items():
+            assert (node.get("kind") or {}).get("guide"), "label %d 不是 guide" % j
+        assert abs((new_tops[2] - label_tops[2]) - 0.3 * fwb.PT) < 1e-4, (label_tops, new_tops)
+        assert abs(new_tops[1] - label_tops[1]) < 1e-6, (label_tops, new_tops)
+        assert abs(new_tops[3] - label_tops[3]) < 1e-6, (label_tops, new_tops)
+        _assert_lane_targets(document_json, meta)
+
+        # 目标 K=6.5 cm > 胶面 3.5 cm：Lanes 板向下延伸，五块画板仍互不重叠
+        _run_cli("canvas", "lanes-to-transform", doc,
+                 "--target-heights-cm", "0.15,1.7725,6.5")
+
+        top, _blobs = vc_file.read(doc)
+        document_json = top["document"]
+        meta = document.load_meta(document_json)
+        rows = lane_mapping.mapping_of(meta)["target_y_cm"]
+        assert abs(rows[-1] - 6.5) < 1e-6, rows
+        lane_rect = wlayout.board_rect(document_json, "Lanes")
+        assert abs(lane_rect[3] - (6.5 + 2 * fwb.MARGIN_CM) * fwb.PT) < 1e-6, lane_rect
+        rects = {name: wlayout.board_rect(document_json, name) for name in wlayout.BOARDS}
+        wlayout.assert_no_overlap(rects)
+        _assert_lane_targets(document_json, meta)
+
 
 
 def run():

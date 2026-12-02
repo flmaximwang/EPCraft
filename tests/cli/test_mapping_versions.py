@@ -6,6 +6,7 @@
 2. marker / sample 两个版本互相独立：marker 过期不标定但样品照跑，sample 过期不吃旧手工刻度；
 3. `--anchor-count` / `--target-heights-cm` 只在各自的阶段生效，`--entry` 从下游起步时点名拒绝。
 """
+import argparse
 import contextlib
 import json
 import shutil
@@ -18,7 +19,7 @@ from unittest.mock import patch
 from epcraft.figure import workbench as fwb
 from epcraft.gel import lane_mapping
 from epcraft.vc import control, file as vc_file
-from epcraft.workflow import document, lane_targets, versions
+from epcraft.workflow import document, lane_targets, pipeline, versions
 from .test_lane_mapping_workflow import _scene
 from .test_pipeline import _Tabs, _cli
 
@@ -287,6 +288,24 @@ def test_batch_target_count_must_match_k(root, base):
     assert doc.read_bytes() == base.read_bytes()
 
 
+def test_anchor_count_is_accepted_from_lane_position_entry(_root, base):
+    """spec §3.2：--anchor-count 在 lane-position 及上游生效，下游起步仍点名拒绝。"""
+    args = argparse.Namespace(anchor_count=4, rebuild_lane_anchors=False,
+                              target_heights_cm=None)
+    for entry in ("init-canvas", "crop-to-lanes", "lane-position"):
+        pipeline._check_entry_flags(entry, args)            # 不抛
+    for entry in ("lane-label", "sample-band-detect"):
+        try:
+            pipeline._check_entry_flags(entry, args)
+        except RuntimeError as exc:
+            message = str(exc)
+            assert "只在" in message and "阶段生效" in message, message
+            assert "--anchor-count" in message and entry in message, message
+        else:
+            raise AssertionError("--entry=%s 带 --anchor-count 该被拒绝" % entry)
+    assert base.is_file()                                   # 只校验参数，不碰文档
+
+
 def run():
     cases = [test_version_records_and_binds_grid,
              test_target_height_change_blocks_export_until_lanes_to_transform,
@@ -297,7 +316,8 @@ def run():
              test_stale_sample_drops_manual_ticks_and_reset_clears_them,
              test_board_stamps_cover_marker_and_sample,
              test_pipeline_rejects_flags_of_skipped_stages,
-             test_batch_target_count_must_match_k]
+             test_batch_target_count_must_match_k,
+             test_anchor_count_is_accepted_from_lane_position_entry]
     with tempfile.TemporaryDirectory() as directory:
         root = Path(directory)
         # 本模块只验版本门禁；.3 的标签→guide 属于它的画板测试，这里不碰假控制口的那几条命令。

@@ -172,6 +172,166 @@ def test_labels_and_layers():
     _check(llay.get("locked") is True, "标签层锁定")
 
 
+def test_standardize_prunes_out_of_range_targets():
+    b, model = _builder()
+    doc = b["top"]["document"]
+    draft = lt.read_explicit_rows(doc, model, ROWS)
+    tlay = vc_file.layer_by_name(doc, lt.TARGET_LAYER)
+    for name in ("target 0", "target 6"):
+        vc_file.lay_children(tlay).append(
+            vc_file.polyline(b, name, lt.target_line_points(model, GX, GY, 0.5),
+                             lt.TARGET_RGB, lt.TARGET_WIDTH))
+    extra = {n["id"] for n in vc_file.lay_children(tlay)
+             if n.get("name") in ("target 0", "target 6")}
+    ops = lt.standardize_ops(doc, model, draft)
+    _check(all(o["op"] == "delete" for o in ops), "只该删多余编号：%r" % ops)
+    _check({o["id"] for o in ops} == extra, "删掉的应是 target 0/6：%r" % ops)
+
+
+def _add_gel(b, gx=GX, gy=GY):
+    lay = vc_file.add_layer(b, "gel")
+    vc_file.lay_children(lay).append(
+        {"id": 990001, "name": "gel",
+         "kind": {"type": "image", "key": "imgtest", "width": 1, "height": 1,
+                  "xf": [1.0, 0.0, 0.0, 1.0, gx, gy]}})
+    return lay
+
+
+def _add_guide_label(b, name, y):
+    doc = b["top"]["document"]
+    lay = vc_file.layer_by_name(doc, lt.LABEL_LAYER)
+    node = vc_file.polyline(b, name, [(GX, y), (GX + 20.0, y)], lt.LABEL_RGB, 0.5)
+    node["kind"]["guide"] = True
+    vc_file.lay_children(lay).append(node)
+    return node
+
+
+def _names_by_id(doc):
+    return {n["id"]: n.get("name") for _lid, n in vc_file.walk(doc)}
+
+
+def test_sync_targets_creates_layer_and_lines():
+    b = vc_file.new_doc("targets")
+    vc_file.add_artboard(b, "Lanes", 0, 0, 300, 300)
+    model = {"gel": {"width_cm": W_CM, "height_cm": H_CM},
+             "frame": {"gel_x": GX, "gel_y": GY}}
+    ops = lt.sync_target_ops(b["top"]["document"], model, ROWS)
+    _check(ops and ops[0]["op"] == "layer" and ops[0]["name"] == lt.TARGET_LAYER,
+           "缺层时先补 layer op：%r" % (ops[:1],))
+    creates = [o for o in ops if o["op"] == "create"]
+    _check(len(creates) == len(ROWS), "每行建一条：%d" % len(creates))
+    _check([o["spec"]["name"] for o in creates] == ["target %d" % j for j in range(1, len(ROWS) + 1)],
+           "编号顺序")
+    for o, row in zip(creates, ROWS):
+        _check(o["spec"]["points"] == lt.target_line_points(model, GX, GY, row),
+               "创建点是胶面全宽：%r" % (o["spec"]["points"],))
+
+
+def test_sync_targets_idempotent():
+    b, model = _builder()
+    _check(lt.sync_target_ops(b["top"]["document"], model, ROWS) == [], "几何未变 0 ops")
+
+
+def test_sync_targets_prunes_extra_ordinals():
+    b, model = _builder()
+    doc = b["top"]["document"]
+    names = _names_by_id(doc)
+    ops = lt.sync_target_ops(doc, model, ROWS[:3])
+    _check(all(o["op"] == "delete" for o in ops), "缩 K 只删线：%r" % ops)
+    _check({names[o["id"]] for o in ops} == {"target 4", "target 5"},
+           "应删 target 4/5：%r" % [names[o["id"]] for o in ops])
+
+
+def test_sync_targets_replaces_broken_and_duplicate():
+    b, model = _builder(dup=True)
+    doc = b["top"]["document"]
+    dup_ids = {n["id"] for n in vc_file.lay_children(vc_file.layer_by_name(doc, lt.TARGET_LAYER))
+               if n.get("name") == "target 1"}
+    ops = lt.sync_target_ops(doc, model, ROWS)
+    deletes = [o for o in ops if o["op"] == "delete"]
+    creates = [o for o in ops if o["op"] == "create"]
+    _check({o["id"] for o in deletes} == dup_ids, "重复编号的两条都删：%r" % deletes)
+    _check([o["spec"]["name"] for o in creates] == ["target 1"], "重复后重建一条")
+    _check(len(ops) == len(dup_ids) + 1, "重复只影响 target 1：%r" % ops)
+
+    b, model = _builder()
+    doc = b["top"]["document"]
+    node = lt.target_nodes(doc)[3]
+    node["kind"]["path"]["subpaths"][0]["anchors"].append({"p": [GX, GY]})
+    ops = lt.sync_target_ops(doc, model, ROWS)
+    _check([o["op"] for o in ops] == ["delete", "create"], "坏形状删旧重建：%r" % ops)
+    _check(ops[0]["id"] == node["id"] and ops[1]["spec"]["name"] == "target 3", "点名 target 3")
+
+
+def test_sync_targets_reshapes_moved_line():
+    b, model = _builder()
+    doc = b["top"]["document"]
+    node = lt.target_nodes(doc)[2]
+    for a in node["kind"]["path"]["subpaths"][0]["anchors"]:
+        a["p"][1] += 2.5
+    ops = lt.sync_target_ops(doc, model, ROWS)
+    _check(len(ops) == 1 and ops[0]["op"] == "anchors" and ops[0]["id"] == node["id"],
+           "只 reshape 移动的 target 2：%r" % ops)
+    anchors = ops[0]["subpaths"][0]["anchors"]
+    pts = lt.target_line_points(model, GX, GY, ROWS[1])
+    _check([(a["x"], a["y"]) for a in anchors] == [tuple(p) for p in pts], "reshape 回全宽水平")
+
+
+def test_label_ops_prev_rows_marks_guide_stale():
+    b, model = _builder()
+    _add_gel(b)
+    l2 = _add_guide_label(b, "label 2", GY + PT * ROWS[1])
+    l2b = _add_guide_label(b, "label 2.1", GY + PT * ROWS[1] + 1.0)
+    doc = b["top"]["document"]
+    new_rows = ROWS[:1] + (ROWS[1] + 0.5,) + ROWS[2:]
+    ops = lt.label_ops(doc, model, rows=new_rows, prev_rows=ROWS)
+    deletes = {o["id"] for o in ops if o["op"] == "delete"}
+    _check(deletes == {l2["id"], l2b["id"]}, "过期的 label 2 / 2.1 整组删：%r" % deletes)
+    made = [o for o in ops if o["op"] == "create" and o["spec"]["name"] == "label 2"]
+    _check(len(made) == 1, "重建 label 2 文本")
+    _check(made[0]["spec"]["text"] == lt.label_text(2, new_rows[1]), "文本跟着新行")
+    _check(abs(made[0]["spec"]["y"] - (GY + PT * new_rows[1] - 2.0)) < 1e-9, "y 也跟着新行")
+
+    ops = lt.label_ops(doc, model, rows=ROWS)
+    _check(not [o for o in ops if o["op"] == "delete"], "未拖动时 guide 标签不动：%r" % ops)
+
+
+def test_label_ops_prunes_when_k_shrinks():
+    b, model = _builder()
+    _add_gel(b)
+    l5 = _add_guide_label(b, "label 5", GY + PT * ROWS[4])
+    l5b = _add_guide_label(b, "label 5.1", GY + PT * ROWS[4] + 1.0)
+    l0 = _add_guide_label(b, "label 0", GY + 1.0)
+    doc = b["top"]["document"]
+    ops = lt.label_ops(doc, model, rows=ROWS[:3], prev_rows=ROWS)
+    deletes = {o["id"] for o in ops if o["op"] == "delete"}
+    _check(deletes == {l5["id"], l5b["id"], l0["id"]}, "label 5 / 5.1 / 0 都应剪掉：%r" % deletes)
+    made = [o["spec"]["name"] for o in ops if o["op"] == "create"]
+    _check(made == ["label 1", "label 2", "label 3"], "只补 1..3：%r" % made)
+
+
+def test_label_ops_idempotent_and_moves_text_y():
+    b, model = _builder()
+    _add_gel(b)
+    doc = b["top"]["document"]
+    llay = vc_file.layer_by_name(doc, lt.LABEL_LAYER)
+    made = {}
+    for j, row in enumerate(ROWS, 1):
+        node = vc_file.text(b, "label %d" % j, GX + 1.0, GY + PT * row - 2.0,
+                            lt.label_text(j, row), size=lt.LABEL_SIZE, rgb=lt.LABEL_RGB,
+                            justify="Left")
+        vc_file.lay_children(llay).append(node)
+        made[j] = node
+    _check(lt.label_ops(doc, model) == [], "已就位时 0 ops")
+    moved = ROWS[:1] + (ROWS[1] + 0.5,) + ROWS[2:]
+    ops = lt.label_ops(doc, model, rows=moved, prev_rows=ROWS)
+    deletes = [o for o in ops if o["op"] == "delete"]
+    _check([o["id"] for o in deletes] == [made[2]["id"]], "文本 y 变化要删掉重建：%r" % ops)
+    made2 = [o for o in ops if o["op"] == "create"]
+    _check(len(made2) == 1 and abs(made2[0]["spec"]["y"] - (GY + PT * moved[1] - 2.0)) < 1e-9,
+           "重建到新 y：%r" % made2)
+
+
 def run():
     n = 0
     for name, fn in sorted(globals().items()):

@@ -122,27 +122,33 @@ def _stage_prefix(stage):
     return "[i] 阶段 %s：" % stage
 
 
-# 这三个旗标只属于对应阶段；`--entry` 从下游起步却带着它们，说明用户以为能从中间改
-# 目标行/锚点 —— 那些改动必须由产生它们的阶段写进文档，静默忽略会做出错误的图。
+# 这三个旗标只属于对应阶段（及其上游）；`--entry` 从它们下游起步却带着它们，说明用户以为能从
+# 中间改目标行/锚点 —— 那些改动必须由产生它们的阶段写进文档，静默忽略会做出错误的图。
+# 每项 = (args 属性, 允许的阶段元组, CLI 旗标)；入口不晚于元组里最后一个阶段才允许。
 _ENTRY_FLAGS = (
-    ("anchor_count", "crop-to-lanes", "--anchor-count"),
-    ("rebuild_lane_anchors", "crop-to-lanes", "--rebuild-lane-anchors"),
-    ("target_heights_cm", "lanes-to-transform", "--target-heights-cm"),
+    ("anchor_count", ("crop-to-lanes", "lane-position"), "--anchor-count"),
+    ("rebuild_lane_anchors", ("crop-to-lanes",), "--rebuild-lane-anchors"),
+    ("target_heights_cm", ("lanes-to-transform",), "--target-heights-cm"),
 )
-_ENTRY_HINT = {"anchor_count": "crop-to-lanes", "rebuild_lane_anchors": "crop-to-lanes",
+_ENTRY_HINT = {"anchor_count": "crop-to-lanes / lane-position",
+               "rebuild_lane_anchors": "crop-to-lanes",
                "target_heights_cm": "lanes-to-transform"}
 
 
 def _check_entry_flags(entry, args):
-    """跳阶段参数：显式给了就必须由它自己的阶段消费，否则点名拒绝并指出入口。"""
-    for attr, stage, flag in _ENTRY_FLAGS:
+    """跳阶段参数：显式给了就必须由它自己的阶段（或上游）消费，否则点名拒绝并指出入口。"""
+    for attr, stages, flag in _ENTRY_FLAGS:
         value = getattr(args, attr, None)
-        if value in (None, False) or entry == stage:
+        if value in (None, False):
             continue
+        last = max(STAGES.index(stage) for stage in stages)
+        if STAGES.index(entry) <= last:
+            continue
+        where = " / ".join(stages)
         raise RuntimeError(
             "%s 只在 %s 阶段生效，`--entry=%s` 从它下游起步时给这个参数不会改变任何东西"
             "（映射必须由它自己的阶段写进文档）。要么 `--entry=%s`，要么去掉 %s。"
-            % (flag, stage, entry, stage, flag))
+            % (flag, where, entry, stages[-1], flag))
 
 
 # ---------------------------------------------------------------- 命令

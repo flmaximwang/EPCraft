@@ -132,6 +132,9 @@ def test_parser_hierarchy():
     assert not hasattr(a, "dpi") and a.port == vc_control.DEFAULT_PORT
     a = ap.parse_args(["lanes", "lane-position", "f.vectorcraft"])
     assert a.mode == "auto" and a.positions is None and a.move is None and a.line is None
+    assert a.anchor_count is None
+    a = ap.parse_args(["lanes", "lane-position", "f.vectorcraft", "--anchor-count", "5"])
+    assert a.anchor_count == 5
     a = ap.parse_args(["lanes", "lane-label", "f.vectorcraft"])
     assert a.shift_labels == 0 and a.lanes is None
     a = ap.parse_args(["transform", "marker-band-detect", "f.vectorcraft"])

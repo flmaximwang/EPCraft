@@ -368,11 +368,40 @@ def _target_mapping(seps, anchor_count, width_cm, height_cm, px_per_cm):
     return new_seps, _mapping_from_seps(new_seps, k, width_cm, height_cm, px_per_cm)
 
 
+def _lanes_reflow_ops(document, model, rows):
+    """目标行超过胶面底边时把 02 - Lanes 画板拉高并重排五块画板（0-op 幂等）。"""
+    want_h = lane_targets.target_board_height_cm(model, rows) * PT + 2 * wb.MARGIN_CM * PT
+    _x, _y, cur_w, cur_h = wlayout.board_rect(document, "Lanes")
+    if abs(want_h - cur_h) <= 1e-3:
+        return []
+    return wlayout.reflow_ops(document, sizes={"Lanes": (cur_w, want_h)})
+
+
+def _sync_target_labels_and_guides(ctx, path, model, rows, prev_rows, did_commit):
+    """同步 lane target labels 并转 guide；返回 labels / targets / labels-guide 是否有改动。
+
+    `did_commit` 为真时刚存过盘，要从磁盘重读（活文档里的 Python dict 不一定带着新 op）；
+    标签提交是独立撤销组，失败不会回滚已经写好的几何。
+    """
+    fresh = vc_file.read(path)[0]["document"] if did_commit else ctx["document"]
+    changed = False
+    labels = lane_targets.label_ops(fresh, model, rows=rows, prev_rows=prev_rows)
+    if labels:
+        commit(ctx, labels, path, "epcraft lane labels")
+        changed = True
+    if lane_targets.install_targets(ctx["client"], path):
+        changed = True
+    if lane_targets.install_labels(ctx["client"], path):
+        changed = True
+    return changed
+
+
 def _migrate_lane_mapping(path, port, meta, patch, anchor_count):
     """显式迁移 / 改 K：**就地**把已有分隔线重采样成 K 个源锚点，重建目标行数组。
 
     只动 `lanes` 图层的分隔线与 ep-meta（配置 patch + lane_mapping）；胶面图、拉直图、检带结果、
     版本字段一个都不碰，所以旧产物仍在（下游版本校验会提示过期，由 lanes-to-transform 重做）。
+    同时在 02 - Lanes 上同步 `lane targets` / 画板重排 / `lane target labels` 并转 guide。
     失败时什么都不写（校验先于落盘）。
     """
     patch = {key: value for key, value in patch.items()
@@ -391,16 +420,28 @@ def _migrate_lane_mapping(path, port, meta, patch, anchor_count):
     k = lane_mapping.check_anchor_count(anchor_count, "目标行锚点数")
     new_seps, mapping = _target_mapping(seps, k, geo["width_cm"], geo["height_cm"],
                                         geo["px_per_cm"])
-    ops = _separator_ops(document, new_seps, *geo["origin"])
+    rows = list(mapping["target_y_cm"])
     merged = dict(meta, **patch)
     merged["lane_mapping"] = mapping
+    model = {"gel": {"width_cm": geo["width_cm"], "height_cm": geo["height_cm"]}, "meta": merged}
+    gx, gy = geo["origin"]
+    ops = _separator_ops(document, new_seps, gx, gy)
     ops += _meta_ops(ctx, merged)
-    if not ops:
+    ops += _lanes_reflow_ops(document, model, rows)
+    ops += lane_targets.sync_target_ops(document, model, rows, gx=gx, gy=gy)
+    did_commit = bool(ops)
+    if did_commit:
+        commit(ctx, ops, path, "epcraft lane-mapping")
+    try:
+        prev_rows = lane_targets.target_rows({"meta": meta})     # 提交前的旧行（坏 mapping → 空）
+    except lane_mapping.LaneMappingError:
+        prev_rows = ()
+    aux_changed = _sync_target_labels_and_guides(ctx, path, model, rows, prev_rows, did_commit)
+    if not did_commit and not aux_changed:
         print("[i] 目标行映射已是最新（0 个改动）")
         return 0
-    commit(ctx, ops, path, "epcraft lane-mapping")
     print("[i] 目标行映射：K = %d，目标高度 %s cm（源锚点沿原线按 y 等距重采样）"
-          % (k, "、".join("%.4f" % v for v in mapping["target_y_cm"])))
+          % (k, "、".join("%.4f" % v for v in rows)))
     return 0
 
 
@@ -741,27 +782,38 @@ def _k_sep(sep, k, xt=None, xb=None):
 
 
 def cmd_lane_position(args):
-    """`epcraft lanes lane-position DOC [--mode auto|manual]`：只重建 lanes 图层。
+    """`epcraft lanes lane-position DOC [--mode auto|manual] [--anchor-count K]`：只重建 lanes 图层。
 
     分隔线是**纯锚点折线**：`--move` 平移整条折线的全部锚点（保住用户已经拖弯的形状）；
-    `--positions` / `--line` / `--mode auto` 是明确要求「摆成直的」，会把对应分隔线重建为 2 锚点直线。
+    `--positions` / `--line` / `--mode auto` 是明确要求「摆成直的」，会把对应分隔线重建为直线。
+    给了 `--anchor-count` 或文档已有 `lane_mapping` 时，同时在 `02 - Lanes` 上同步目标行
+    参考线 / 标签并转 guide；纯旧工程、没给 `--anchor-count` 时保持原样（不悄悄启用映射）。
     """
     path = wdoc.require_path(args.doc, "lanes lane-position")
     port = int(getattr(args, "port", vc_control.DEFAULT_PORT))
-    ctx = live(path, port)
-    model = ctx["model"]
-    meta = model["meta"]
+    anchor_arg = getattr(args, "anchor_count", None)
+    if anchor_arg is not None:
+        anchor_arg = lane_mapping.check_anchor_count(anchor_arg, "--anchor-count")
+    ctx = live(path, port, check_mapping=(anchor_arg is None))
+    document, model, meta = ctx["document"], ctx["model"], ctx["model"]["meta"]
     _warning_lines(ctx["notes"])
     n = len(model["lanes"])
-    seps = wb.lane_separators(model)                 # 现行 n+1 条折线（cm）
+    mapping0 = None
+    if lane_mapping.has_mapping(meta):
+        try:
+            mapping0 = lane_mapping.mapping_of(meta)
+        except lane_mapping.LaneMappingError:
+            if anchor_arg is None:                    # 没给新 K：坏 mapping 不能拿来做任何事
+                raise
+    k = anchor_arg if anchor_arg is not None else (
+        mapping0["anchor_count"] if mapping0 is not None else None)
+    if anchor_arg is not None and mapping0 is None:
+        seps = wb.exact_geometry(document)["separators"]   # 旧工程：读未四舍五入的真端点
+    else:
+        seps = wb.lane_separators(model)                   # 现行 n+1 条折线（cm）
     y0 = min(sep[0][1] for sep in seps)
     y1 = max(sep[-1][1] for sep in seps)
     mode = getattr(args, "mode", "auto")
-    k = lane_mapping.mapping_of(meta)["anchor_count"] if lane_mapping.has_mapping(meta) else None
-    if k is not None:
-        straight = [_k_sep(sep, k) for sep in seps]
-    else:                                            # 旧工程：全局首 / 末行 + 2 锚点（逐字节不变）
-        straight = [[(sep[0][0], y0), (sep[-1][0], y1)] for sep in seps]
     if mode == "manual":
         want_straight = bool(getattr(args, "positions", None)) or bool(getattr(args, "line", None))
         if want_straight:
@@ -774,10 +826,15 @@ def cmd_lane_position(args):
                     raise RuntimeError("--line 的第 %d 条越界：本胶只有 1–%d 条分隔线" % (idx, n + 1))
                 edges[idx - 1] = xy
             if k is not None:
-                straight = [_k_sep(sep, k, xt, xb) for sep, (xt, xb) in zip(seps, edges)]
+                seps = [_k_sep(sep, k, xt, xb) for sep, (xt, xb) in zip(seps, edges)]
             else:
-                straight = [[(xt, y0), (xb, y1)] for xt, xb in edges]
-        seps = [list(sep) for sep in straight]
+                seps = [[(xt, y0), (xb, y1)] for xt, xb in edges]
+        else:
+            # 没要求拉直：保住用户拖弯的中间锚点（旧实现这里会把 seps 覆盖成直线）。
+            seps = [list(sep) for sep in seps]
+            if k is not None and any(len(sep) != k for sep in seps):
+                lane_mapping.check_anchor_capacity(seps, k, _source_ppc(model, ctx["png"]))
+                seps = lane_mapping.resample_separators(seps, k)
         for value in getattr(args, "move", None) or []:
             idx, dx = _parse_move(value)
             if idx > n + 1:
@@ -792,20 +849,49 @@ def cmd_lane_position(args):
         else:
             seps = [[(xt, y0), (xb, y1)] for xt, xb in edges]
     _validate_seps(seps, model, anchor_count=k)
-    gx, gy = vc_file.doc_origin(ctx["document"])
+    W, H = float(model["gel"]["width_cm"]), float(model["gel"]["height_cm"])
+    ppc = _source_ppc(model, ctx["png"])
+    mapping, rows = None, None
+    if k is not None:
+        if mapping0 is not None and mapping0["anchor_count"] == k:
+            mapping = _kept_mapping(mapping0, seps, W, H, ppc)
+        else:
+            mapping = _mapping_from_seps(seps, k, W, H, ppc)
+        rows = list(mapping["target_y_cm"])
+    gx, gy = vc_file.doc_origin(document)
     lanes = _lanes_from_seps(seps)
-    ops = _separator_ops(ctx["document"], seps, gx, gy)
     for lane, old in zip(lanes, model["lanes"]):
         lane["trimmed"] = bool(old.get("trimmed"))
     patch = {"prev_centres_cm": [round((ln["left_cm"] + ln["right_cm"]) / 2.0, 4) for ln in lanes],
              "lane_geometry": {"edges": [[round(sep[0][0], 4), round(sep[-1][0], 4)] for sep in seps]}}
+    if mapping is not None:
+        patch["lane_mapping"] = mapping
+    ops = _separator_ops(document, seps, gx, gy)
     ops += meta_patch(ctx, patch)
-    if ops:
+    render_model = model
+    if mapping is not None:
+        render_model = dict(model, meta=dict(meta, lane_mapping=mapping))
+        ops += _lanes_reflow_ops(document, render_model, rows)
+        ops += lane_targets.sync_target_ops(document, render_model, rows, gx=gx, gy=gy)
+    did_commit = bool(ops)
+    if did_commit:
         commit(ctx, ops, path, "epcraft lane-position")
-        print("[i] 泳道分隔线：%d 条（%s）" % (len(seps), "直边" if all(
-            len(sep) == 2 for sep in seps) else "有弯曲边（折线锚点已保留）"))
-    else:
+    aux_changed = False
+    if mapping is not None:
+        try:
+            prev_rows = lane_targets.target_rows(model)
+        except lane_mapping.LaneMappingError:
+            prev_rows = ()
+        aux_changed = _sync_target_labels_and_guides(
+            ctx, path, render_model, rows, prev_rows, did_commit)
+    if not did_commit and not aux_changed:
         print("[i] 泳道分隔线已经是这样了（0 个改动）")
+        return 0
+    print("[i] 泳道分隔线：%d 条（%s）" % (len(seps), "直边" if all(
+        len(sep) == 2 for sep in seps) else "有弯曲边（折线锚点已保留）"))
+    if mapping is not None:
+        print("[i] 目标行映射：K = %d，参考水平线 %s cm（已画在 02 - Lanes）"
+              % (k, "、".join("%.4f" % v for v in rows)))
     return 0
 
 
@@ -1010,6 +1096,11 @@ def cmd_lanes_to_transform(args):
         nm = ab.get("name")
         if nm:
             sizes[nm] = wlayout.board_rect(document, nm)[2:]
+    if rows is not None and "Lanes" in sizes:
+        # 目标行在胶面底下也要画出来：02 - Lanes 的高度跟着 K 个目标行走。
+        sizes["Lanes"] = (sizes["Lanes"][0],
+                          lane_targets.target_board_height_cm(render_model, rows) * PT
+                          + 2 * wb.MARGIN_CM * PT)
     tr_fr0 = figure.trans_frame(w_out, h_out)
     sizes["Transformation"] = tr_fr0["artboard"][2:]
     rects = wlayout.layout_rects(sizes)
@@ -1079,7 +1170,8 @@ def cmd_lanes_to_transform(args):
         # 几何可能已经是最新的（0 个改动），但目标线/标签还没转成 guide。
         # 标签是注释层：转 guide 单独成组，失败不回滚已经写好的 03 几何。
         fresh = vc_file.read(path)[0]["document"]
-        labels = lane_targets.label_ops(fresh, render_model, rows=rows)
+        labels = lane_targets.label_ops(
+            fresh, render_model, rows=rows, prev_rows=lane_targets.target_rows(model))
         if labels:
             commit(ctx, labels, path, "epcraft lane labels")
         lane_targets.install_targets(ctx["client"], path)

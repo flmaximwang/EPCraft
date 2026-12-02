@@ -9,7 +9,7 @@
     epcraft pipeline TARGET [--out] [--mode] [--entry]
     epcraft canvas {init-canvas,img-to-crop,crop-to-lanes,lanes-to-transform,transform-to-figure,transform-to-profile}
     epcraft crop {detect,probe}
-    epcraft lanes {lane-position,lane-label}
+    epcraft lanes {lane-position,targets-watch,lane-label}
     epcraft transform {marker-band-detect,sample-band-detect}
     epcraft profile / epcraft figure      空组，为后续扩展留位置
     epcraft export DOC --canvas {crop,lanes,transform,profile,figure,all} [--format png|json]
@@ -107,7 +107,7 @@ def add_commands(sub, probe=None):
     pn.add_argument("--reset-peaks", nargs="*", type=int, default=None, metavar="N",
                     help="sample-band-detect：清掉这些道的样品带 override（给空 = 全部）")
     pn.add_argument("--anchor-count", type=int, default=None, metavar="K",
-                    help="crop-to-lanes：目标行映射的锚点数（≥2，默认 3）")
+                    help="crop-to-lanes / lane-position：目标行映射的锚点数（≥2，默认 3）")
     pn.add_argument("--rebuild-lane-anchors", action="store_true",
                     help="crop-to-lanes：按 --anchor-count 重建分隔线锚点（改 K 或旧工程启用目标行时必须给）")
     pn.add_argument("--target-heights-cm", default=None, metavar="Y1,…,YK",
@@ -177,6 +177,9 @@ def add_commands(sub, probe=None):
     p.add_argument("--move", action="append", metavar="IDX=DX", help="单条线微调：--move 4=+0.03")
     p.add_argument("--line", action="append", metavar="IDX=X_TOP,X_BOTTOM", help="单条线绝对替换")
     p.add_argument("--gel-size", help="auto 模式重新种子时用的胶体预设（缺省用 ep-meta.preset）")
+    p.add_argument("--anchor-count", type=int, default=None, metavar="K",
+                   help="目标行映射的锚点数（≥2）：改 K 时沿现有分隔线按 y 等距重采样；"
+                        "缺省沿用 ep-meta.lane_mapping")
     _port(p)
     p.set_defaults(func=stages.cmd_lane_position)
     p = lns.add_parser("targets-watch", help="在当前 Lanes 文档高亮同编号源锚点（临时 guide，不保存）")
