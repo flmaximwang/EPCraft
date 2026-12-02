@@ -131,13 +131,12 @@ def build_export(document, model=None):
         "low_confidence": _low_confidence(meta),
     }
     # sample bands：只有文档里真有这个图层时才导出（缺键 = import 不碰刻度）
+    # 复用 _valid_ticks，确保存在 transformed gel 时按 03 - Transformation 坐标归道。
     if vc_file.layer_by_name(document, "sample bands") is not None:
-        ticks = []
-        for x, y, _node in workbench.sample_ticks(document):
-            lane = workbench.lane_at(model, x, y)
-            if lane is not None and lane != model["marker_lane"]:
-                ticks.append({"lane": int(lane), "y_cm": round(float(y), 4)})
-        data["sample_bands"] = sorted(ticks, key=lambda t: (t["lane"], t["y_cm"]))
+        data["sample_bands"] = [
+            {"lane": int(lane), "y_cm": float(y)}
+            for lane, y, _x in _valid_ticks(document, model)
+        ]
     return data
 
 

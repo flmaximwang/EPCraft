@@ -497,6 +497,96 @@ def test_import_keeps_target_rows_mode_and_validates_quads():
         assert len(new["left_points"]) == 3 and len(new["right_points"]) == 3
 
 
+def test_transformed_export_and_roundtrip_does_not_shift_sample_bands():
+    """带 transformed gel + 左侧胶边留白 + 斜边泳道时，export/import 不得把 sample_bands 左移。"""
+    from epcraft.gel import warp
+
+    # 左侧留白 0.65 cm（超过半条泳道宽），右侧泳道带倾斜：漏传 transformed=True 时全道左移 1 道
+    lanes = [
+        _lane([(0.65, TOP_CM), (0.72, BOTTOM_CM)], [(1.35, TOP_CM), (1.42, BOTTOM_CM)]),
+        _lane([(1.35, TOP_CM), (1.42, BOTTOM_CM)], [(2.10, TOP_CM), (2.22, BOTTOM_CM)]),
+        _lane([(2.10, TOP_CM), (2.22, BOTTOM_CM)], [(2.90, TOP_CM), (3.08, BOTTOM_CM)]),
+        _lane([(2.90, TOP_CM), (3.08, BOTTOM_CM)], [(3.75, TOP_CM), (4.00, BOTTOM_CM)]),
+    ]
+    peaks = [(2, 1.4), (2, 2.5), (3, 1.9), (4, 1.6), (4, 2.8)]
+    peak_auto = {"2": [1.4, 2.5], "3": [1.9], "4": [1.6, 2.8]}
+    bands = [{"mw": 250.0, "y_cm": 0.8}, {"mw": 100.0, "y_cm": 1.6}, {"mw": 50.0, "y_cm": 2.6}]
+    names = ["M", "S1", "S2", "S3"]
+    gel = {"width_cm": 5.0, "height_cm": 3.5}
+    meta = {
+        "lane_names": list(names),
+        "prev_centres_cm": [round(_top_centre(ln), 4) for ln in lanes],
+        "bands": [[float(b["mw"]), float(b["y_cm"])] for b in bands],
+        "dpi": 127,
+        "peak_auto": peak_auto,
+    }
+    model = {
+        "gel": dict(gel),
+        "lanes": [copy.deepcopy(ln) for ln in lanes],
+        "bands": [dict(b) for b in bands],
+        "marker_lane": 1,
+        "meta": meta,
+    }
+    assert not workbench.validate(model), workbench.validate(model)
+
+    doc = vc_file.new_doc("selftest-io-transformed")
+    png = _png(60, 42)
+    key, w, h = vc_file.add_image(doc, png)
+    layers = workbench.make_layers(doc)
+    x_ints = warp.lane_x_intervals(lanes)
+    tx, ty = 220.0, 20.0
+    tpng = _png(40, 40)
+    tkey, tw, th = vc_file.add_image(doc, tpng)
+    scale = (x_ints[-1][1] * workbench.PT) / float(tw)
+    vc_file.lay_children(layers["transformed"]).append(
+        vc_file.image(doc, workbench.TRANSFORMED_NAME, tkey, tw, th, tx, ty, scale)
+    )
+    workbench.add_workbench(
+        doc, layers, model, key, w, h, x0=14.0, peaks=peaks,
+        transformed_origin=(tx, ty), x_intervals=x_ints,
+    )
+    for j, text in enumerate(names, 1):
+        vc_file.lay_children(layers["labels"]).append(
+            vc_file.text(doc, "label lane %d" % j, 20.0 + 20.0 * j, 4.0, text, size=6)
+        )
+    document = doc["top"]["document"]
+
+    # 1) 导出：L2 不可掉进 marker 道 L1，L4 不可被左移到 L3 而清零
+    exported = _export(document, model)
+    expected = [{"lane": ln, "y_cm": y} for ln, y in peaks]
+    assert exported["sample_bands"] == expected, (exported["sample_bands"], expected)
+
+    # 2) 不改内容直接导入：0 ops、不生成 peak_overrides
+    clean = workbench_io.validate_export(exported, model)
+    ops, merged_meta, _lines, _warns = workbench_io.plan_import(document, model, clean)
+    assert ops == [], ops
+    assert "peak_overrides" not in merged_meta, merged_meta
+
+    # 3) 只改泳道名再导入：不碰 sample bands、不写入 peak_overrides
+    renamed = copy.deepcopy(exported)
+    renamed["lanes"][3]["name"] = "BSA-final"
+    clean_r = workbench_io.validate_export(renamed, model)
+    ops_r, merged_r, _lines_r, _warns_r = workbench_io.plan_import(document, model, clean_r)
+    assert not any(op.get("layer") == "sample bands" for op in ops_r), ops_r
+    assert "peak_overrides" not in merged_r, merged_r
+    after = _apply(document, ops_r)
+    m2, _ = workbench.from_document(after)
+    assert _export(after, m2)["sample_bands"] == expected
+
+
+def test_lane_at_requires_explicit_transformed():
+    """workbench.lane_at 必须显式传 transformed，省略时立刻抛 TypeError。"""
+    _doc, _document, model = _build()
+    try:
+        workbench.lane_at(model, 1.5, 1.0)
+    except TypeError:
+        pass
+    else:
+        raise AssertionError("workbench.lane_at(model, x, y) 省略 transformed 却没有抛 TypeError")
+    assert workbench.lane_at(model, 1.5, 1.0, transformed=False) == 2
+    assert workbench.lane_at(model, 1.5, 1.0, transformed=True) == 2
+
+
 # ---------------------------------------------------------------- 入口
 
 TESTS = (test_export_shape, test_validate_rules, test_unmodified_roundtrip_is_noop,
@@ -508,7 +598,9 @@ TESTS = (test_export_shape, test_validate_rules, test_unmodified_roundtrip_is_no
          test_import_rejects_version_1,
          test_geometry_and_names_roundtrip, test_lane_count_change_rebases_names,
          test_low_confidence_flag_propagation, test_legacy_without_peak_auto_refuses_sample_edits,
-         test_import_file_is_valid_json_only, test_import_keeps_target_rows_mode_and_validates_quads)
+         test_import_file_is_valid_json_only, test_import_keeps_target_rows_mode_and_validates_quads,
+         test_transformed_export_and_roundtrip_does_not_shift_sample_bands,
+         test_lane_at_requires_explicit_transformed)
 
 
 def run():

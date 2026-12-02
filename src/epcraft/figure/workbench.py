@@ -822,10 +822,11 @@ def _shared_lanes(seps_raw, trims_raw, errs, exact=False):
     return lanes
 
 
-def lane_at(model, x_cm, y_cm=None, transformed=False):
+def lane_at(model, x_cm, y_cm=None, *, transformed):
     """点 (x, y) 落在哪条泳道（1 起）：闭区间、从左往右第一条；道外 → None。y 省略 = 胶顶那一行。
 
-    transformed=True 时按拉直胶面图上的横向区间 [x_0, x_1] 归道；否则按 Lanes 折线在该行的
+    `transformed` 必填（无默认值），防止把拉直图坐标误按 02 - Lanes 归道：
+    transformed=True 时按拉直胶面图上的横向区间 [x_0, x_1] 归道；False 时按 Lanes 折线在该行的
     L(y)..R(y) 判。"""
     if transformed:
         from ..gel import warp
