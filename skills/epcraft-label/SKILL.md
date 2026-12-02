@@ -25,7 +25,7 @@ Turn a phone photo of a gel into a labeled figure at true physical size. Detecti
 
 | File | Content |
 |---|---|
-| `fig.vectorcraft` | The editable document: artboards `Figure` (exported), `Workbench` (edit here), `Profiles` (curves), `Crop` (photo preview + crop frame, left of the Workbench). Structure: `references/photo-labeling-conventions.md` §4. |
+| `fig.vectorcraft` | The editable document: five artboards `Crop` (photo preview + crop frame), `Lanes` (edit lane geometry here), `Transformation` (rectified gel + bands), `Figure` (exported), `Profiles` (curves). Structure: `references/photo-labeling-conventions.md` §4. |
 | `fig.png` | The Figure artboard, **exported by VectorCraft** at `--dpi` (pHYs set). Always matches what the user sees. |
 | `fig.mw.json` | Report v2: calibration points, every lane's raw `gray`/`baseline`/`ink` profile, called bands with MW. MW comes from two-point interpolation between neighbouring marker bands — no global fit. This is the handoff to `epcraft-quantify`. |
 
@@ -35,12 +35,12 @@ Turn a phone photo of a gel into a labeled figure at true physical size. Detecti
 
 | Path | Use |
 |---|---|
-| `epcraft` | The shared installed console command (normal use). Install once with `uv tool install .` (or `-e .` while developing); commands grouped by canvas (`launch`, `pipeline`, `canvas`, `crop`, `workbench`, `export`, `import`, `doctor`, `selftest`), with `profile` and `figure` reserved as empty groups. `epcraft-quantify` uses the same executable; there is no second install. |
+| `epcraft` | The shared installed console command (normal use). Install once with `uv tool install .` (or `-e .` while developing); commands grouped by canvas (`launch`, `pipeline`, `canvas`, `crop`, `lanes`, `transform`, `export`, `import`, `doctor`, `selftest`), with `profile` and `figure` reserved as empty groups. `epcraft-quantify` uses the same executable; there is no second install. |
 | `python3 -m epcraft` | Same CLI without the console script: from the repo root `PYTHONPATH=src python3 -m epcraft …`, or in the installed tool environment. There is no `scripts/` directory. |
 | `src/epcraft/data/markers.json` | Marker preset library: `--markers src/epcraft/data/markers.json --preset <number or keyword>` (an ambiguous choice lists all presets). Installed wheel: ask `epcraft.data_dir()`. |
 | `src/epcraft/data/gel_size.json` | Gel preset (`--gel-size`). `lane_count × lane_pitch_cm ≈ width_cm` (±10 %) is checked on load. |
 | `src/epcraft/templates/mini-gel-15lanes.{lanes,markers}.json` | Example configs; copy and edit. |
-| `references/photo-labeling-conventions.md` | Config fields, document structure and ownership, Workbench reading rules, seeding and band calling, `fig.mw.json` v2, Figure/Profiles layout, the canvas stage semantics, the Workbench JSON exchange, the module map (§12), the label-text recipe. |
+| `references/photo-labeling-conventions.md` | Config fields, document structure and ownership, `02 - Lanes` reading rules, seeding and band calling, `fig.mw.json` v2, Figure/Profiles layout, the canvas stage semantics, the Lanes JSON exchange, the module map (§12), the label-text recipe. |
 | `references/special-cases-and-pitfalls.md` | Close band pairs, cropped photos, damaged gel edge, wells cut off, history. Read when a checkpoint fires. |
 | `references/vectorcraft.md` | VectorCraft format v4 and measured control-port commands. Read only when an edit through the port isn't covered by conventions §9c. |
 
@@ -48,32 +48,37 @@ Turn a phone photo of a gel into a labeled figure at true physical size. Detecti
 
 ## Canvas CLI
 
-`epcraft` is the public executable, shared by both skills. Flags go after their subcommand; `--port` defaults to `7797`, `--dpi` to the value remembered in `ep-meta` (300 on a new document). Bare groups (`epcraft canvas`, `epcraft workbench`) print usage and exit `2`; `profile` and `figure` are reserved empty groups.
+`epcraft` is the public executable, shared by both skills. Flags go after their subcommand; `--port` defaults to `7797`, `--dpi` to the value remembered in `ep-meta` (300 on a new document). Bare groups (`epcraft canvas`, `epcraft lanes`, `epcraft transform`) print usage and exit `2`; `profile` and `figure` are reserved empty groups.
 
 | Command | Use |
 |---|---|
 | `epcraft launch [DOC] [--port 7797]` | Attach to (or launch) VectorCraft with `--control`; open `DOC` if given. |
 | `epcraft pipeline TARGET [--out DOC] [--mode label] [--entry STAGE]` | Run the stages from `--entry` (default `init-canvas`) to the end: `fig.vectorcraft` + `fig.png` + `fig.mw.json`. `TARGET` is the photo at `init-canvas`, the document afterwards; `pipeline` never launches VectorCraft. |
-| `epcraft canvas init-canvas DOC` | Create the four empty canvases offline; refuses an existing document. |
+| `epcraft canvas init-canvas DOC` | Create the five empty canvases (`Crop`, `Lanes`, `Transformation`, `Figure`, `Profiles`) offline; refuses an existing document. |
 | `epcraft canvas img-to-crop IMAGE --doc DOC …` | Place the photo on `Crop` in the open document tab. Give `--gel-size` on the first run. Use `crop detect` to place the editable frame. |
-| `epcraft canvas crop-to-workbench DOC …` | Crop the gel face from the current frame and seed the Workbench lane separators. Follow this with the marker and sample detection commands. An unchanged crop preserves manual Workbench edits. |
-| `epcraft canvas workbench-to-profile DOC` / `epcraft canvas workbench-to-figure DOC` | Derive `Profiles` / `Figure` from the current `Workbench`; both refresh `fig.mw.json`. The Figure keeps only lane interiors. |
+| `epcraft canvas crop-to-lanes DOC [--anchor-count K] [--rebuild-lane-anchors]` | Crop the gel face from the current frame, seed the shared lane separators on `02 - Lanes` and create/refresh the lane target lines and numbers. `--anchor-count K` (≥ 2, default 3) sets the source-anchor count per separator; follow with `lanes-to-transform` and the marker/sample detection commands. An unchanged crop preserves manual `Lanes` edits. |
+| `epcraft canvas lanes-to-transform DOC [--target-heights-cm Y1,…,YK]` | Rectify every lane from `02 - Lanes` onto `03 - Transformation` (piecewise-quad 3×3 homographies) and refresh the top/bottom edge guides; `--target-heights-cm` replaces the heights read from the target lines. |
+| `epcraft canvas transform-to-profile DOC` / `epcraft canvas transform-to-figure DOC` | Derive `05 - Profiles` from `03 - Transformation` (also writes `fig.mw.json`) / derive `04 - Figure` as rectangular clips of the rectified gel. The Figure stage runs no profile analysis and does not write the report; it keeps only lane interiors. |
 | `epcraft crop probe IMAGE …` / `epcraft crop detect DOC` | Probe without writing files or launching the app / detect the gel face and place the `Crop` frame. |
-| `epcraft workbench lane-position DOC [--mode auto\|manual] [--positions …] [--move IDX=DX] [--line IDX=X_TOP,X_BOTTOM]` | Place or recompute lane separators. `auto` re-seeds from the wells; `manual` applies a whole set or per-line nudges. |
-| `epcraft workbench lane-label DOC [--lanes …] [--trim-lanes …] [--label-angle N] [--shift-labels K] [--label N=TEXT …]` | Sync lane numbers, names and `trimmed` marks; never moves a separator. |
-| `epcraft transform marker-band-detect DOC [--markers …] [--preset …] [--lane N] [--top-margin CM] [--bottom-margin CM]` | Detect the ladder and rebuild the `band <MW>` lines. On a Workbench without band lines the candidate lanes (`lanes.json` `marker_lanes`, then the marker preset's `marker_lane`) are tried in order and the first one passing the gate wins; afterwards only `ep-meta.marker_lane` is used unless `--lane N` names another lane. |
+| `epcraft lanes lane-position DOC [--mode auto\|manual] [--positions …] [--move IDX=DX] [--line IDX=X_TOP,X_BOTTOM] [--anchor-count K]` | Place or recompute lane separators. `auto` re-seeds from the wells; `manual` applies a whole set or per-line nudges. `--anchor-count K` resamples the existing separators to K anchors and enables/updates `ep-meta.lane_mapping` without straightening bent ones. |
+| `epcraft lanes snap-anchors DOC --targets SPEC [--target-heights-cm Y1,…,YK]` | Snap only the numbered source anchors onto their target rows along the existing separator (SPEC = `2`, `2,4`, `2-4,6`); all other anchors keep their exact position. |
+| `epcraft lanes add-target DOC [--y Y[,Y2…]]` | Insert new target rows without moving any existing source anchor: heights in cm via `--y`, or read from new horizontal lines drawn on `02 - Lanes` when `--y` is omitted. |
+| `epcraft lanes label-targets DOC [--target-heights-cm Y1,…,YK]` | Standardise the `02 - Lanes` target lines and move their `1…K` labels to the dragged positions; never touches separators or `03 - Transformation`. |
+| `epcraft lanes targets-watch DOC [--interval SEC] [--once]` | While running, highlight the same-number source anchors of the selected target line as a temporary guide; it never saves. |
+| `epcraft lanes lane-label DOC [--lanes …] [--trim-lanes …] [--labels …] [--label-angle N] [--shift-labels K] [--label N=TEXT …]` | Sync lane numbers, names and `trimmed` marks; never moves a separator. |
+| `epcraft transform marker-band-detect DOC [--markers …] [--preset …] [--lane N] [--top-margin CM] [--bottom-margin CM]` | Detect the ladder and rebuild the `band <MW>` lines. On a document without band lines the candidate lanes (`lanes.json` `marker_lanes`, then the marker preset's `marker_lane`) are tried in order and the first one passing the gate wins; afterwards only `ep-meta.marker_lane` is used unless `--lane N` names another lane. |
 | `epcraft transform sample-band-detect DOC [--reset-peaks [N ...]] [--top-margin CM] [--bottom-margin CM]` | Rebuild the sample band ticks. `--reset-peaks` drops the hand edits of the given lanes (no numbers = every lane; flag omitted = keep them). |
-| `epcraft export DOC --canvas {crop,workbench,profile,figure,all} [--format png\|json] [--out PATH] [--dpi N] [--background C]` | Export a canvas as PNG (default `figure` → `<DOC stem>.png`) or, for `crop` / `workbench`, as its JSON form. Checks run before VectorCraft is contacted; refuses to overwrite the document or an aliasing `--out`. |
-| `epcraft import DOC --canvas {crop,workbench} --input PATH` | Validate the JSON all-or-nothing, apply it to the live document as one undo step and save; it never runs a downstream stage. |
+| `epcraft export DOC --canvas {crop,lanes,transform,profile,figure,all} [--format png\|json] [--out PATH] [--dpi N] [--background C]` | Export a canvas as PNG (default `figure` → `<DOC stem>.png`) or, for `crop` / `lanes` / `transform`, as its JSON form. Checks run before VectorCraft is contacted; refuses to overwrite the document or an aliasing `--out`. |
+| `epcraft import DOC --canvas {crop,lanes} --input PATH` | Validate the JSON all-or-nothing, apply it to the live document as one undo step and save; it never runs a downstream stage. |
 | `epcraft doctor` / `epcraft selftest` | Environment check / offline smoke check for the installed package. |
 
-Stage flags: `--port 7797` everywhere and `--dpi` (defaults to `ep-meta.dpi`, 300 on a new document);  photo detection flags (`--gel-size`, `--gel-cm`, `--gel-lanes`, `--trim-top-cm` / `--trim-bottom-cm`, `--angle` / `--no-rotate`, `--longest`, `--cue`, `--ink-thr`, `--rect`) belong to `crop detect`, `canvas img-to-crop`, `crop probe` and `pipeline`; marker and lane configuration to `canvas crop-to-workbench`, `lanes lane-label` and `transform marker-band-detect`. Values given once are remembered in `ep-meta`, so a later stage may omit them and an explicit flag overrides and updates them. 检峰在每条剖面两端留边距（默认顶 **0.15 cm**、底 **0.05 cm**）：`--top-margin CM` / `--bottom-margin CM`（有限且 ≥ 0，`0` = 一路搜到边）属于 `pipeline`、`marker-band-detect` 和 `sample-band-detect`；显式给过的值原样记进 `ep-meta.peak_margins`（不四舍五入），后续 `transform-to-profile` 与 `export` 重算沿用同一组；不给 flag 时先沿用已存的 `ep-meta.peak_margins`，没有才回落到默认常量，且不改写这个键（其它阶段的改动照常）；`pipeline` 在连接 VectorCraft / 写入之前先校验显式值（非法 exit 2，文档不动）。 Exit `0` = success; `2` = expected user/environment error (message on stderr, no traceback).
+Stage flags: `--port 7797` everywhere and `--dpi` (defaults to `ep-meta.dpi`, 300 on a new document);  photo detection flags (`--gel-size`, `--gel-cm`, `--gel-lanes`, `--trim-top-cm` / `--trim-bottom-cm`, `--angle` / `--no-rotate`, `--longest`, `--cue`, `--ink-thr`, `--rect`) belong to `crop detect`, `canvas img-to-crop`, `crop probe` and `pipeline`; marker and lane configuration to `canvas crop-to-lanes`, `lanes {lane-position,lane-label,snap-anchors,add-target,label-targets}` and `transform {marker-band-detect,sample-band-detect}`. Values given once are remembered in `ep-meta`, so a later stage may omit them and an explicit flag overrides and updates them. 检峰在每条剖面两端留边距（默认顶 **0.15 cm**、底 **0.05 cm**）：`--top-margin CM` / `--bottom-margin CM`（有限且 ≥ 0，`0` = 一路搜到边）属于 `pipeline`、`marker-band-detect` 和 `sample-band-detect`；显式给过的值原样记进 `ep-meta.peak_margins`（不四舍五入），后续 `transform-to-profile` 与 `export` 重算沿用同一组；不给 flag 时先沿用已存的 `ep-meta.peak_margins`，没有才回落到默认常量，且不改写这个键（其它阶段的改动照常）；`pipeline` 在连接 VectorCraft / 写入之前先校验显式值（非法 exit 2，文档不动）。 Exit `0` = success; `2` = expected user/environment error (message on stderr, no traceback).
 
-**Workbench JSON exchange** (`export` / `import` with `--canvas workbench`) carries lane data only — not the render config (`lanes.json` / `markers.json`, §1) and not the MW report (`fig.mw.json`, §7). `epcraft export DOC --canvas workbench --format json` writes a versioned JSON snapshot of the Workbench (gel size, lane boundary polylines, trim, lane names, marker lane, marker bands, sample-band ticks; without `--out` it goes to stdout); `epcraft import DOC --canvas workbench --input workbench.json` validates all of it against the target document before changing anything, applies it as one undo step and saves, without running a downstream stage. Schema, validation rules and an example: conventions §13.
+**Lanes JSON exchange** (`export` / `import` with `--canvas lanes`) carries lane data only — not the render config (`lanes.json` / `markers.json`, §1) and not the MW report (`fig.mw.json`, §7). `epcraft export DOC --canvas lanes --format json` writes a versioned JSON snapshot of `02 - Lanes` / `03 - Transformation` (gel size, lane boundary polylines, trim, lane names, marker lane, marker bands, sample-band ticks; without `--out` it goes to stdout); `epcraft import DOC --canvas lanes --input lanes.json` validates all of it against the target document before changing anything, applies it as one undo step and saves, without running a downstream stage. Schema, validation rules and an example: conventions §13.
 
 ## Staged canvas workflow
 
-`epcraft` exposes the pipeline at two levels: `epcraft pipeline` runs the stages from `--entry` to the end, and `epcraft canvas` / `epcraft crop` / `epcraft workbench` run one transition or one in-canvas edit at a time. When the user requests individual canvas transitions, or a resume after a hand fix, use these:
+`epcraft` exposes the pipeline at two levels: `epcraft pipeline` runs the stages from `--entry` to the end, and `epcraft canvas` / `epcraft crop` / `epcraft lanes` / `epcraft transform` run one transition or one in-canvas edit at a time. When the user requests individual canvas transitions, or a resume after a hand fix, use these:
 
 ```bash
 epcraft launch                                                     # once; pipeline never starts the app
@@ -82,7 +87,7 @@ epcraft pipeline <photo> --out fig.vectorcraft \
     --preset <N> --lanes lanes.json --trim-lanes 1,15
 
 # resume after a hand fix, from the stage that owns what changed:
-epcraft pipeline fig.vectorcraft --entry=crop-to-workbench          # Crop frame moved
+epcraft pipeline fig.vectorcraft --entry=crop-to-lanes              # Crop frame moved
 epcraft pipeline fig.vectorcraft --entry=lane-label                 # lane separators dragged
 ```
 
@@ -91,24 +96,27 @@ The equivalent one-stage calls:
 ```bash
 epcraft canvas init-canvas fig.vectorcraft
 epcraft canvas img-to-crop <photo> --doc fig.vectorcraft --gel-size src/epcraft/data/gel_size.json
-epcraft canvas crop-to-workbench fig.vectorcraft
-epcraft workbench lane-position fig.vectorcraft --mode auto
-epcraft workbench lane-label fig.vectorcraft --lanes lanes.json --trim-lanes 1,15
-epcraft canvas workbench-to-profile fig.vectorcraft
-epcraft canvas workbench-to-figure fig.vectorcraft
+epcraft canvas crop-to-lanes fig.vectorcraft --anchor-count 3
+epcraft lanes lane-position fig.vectorcraft --mode auto
+epcraft lanes lane-label fig.vectorcraft --lanes lanes.json --trim-lanes 1,15
+epcraft canvas lanes-to-transform fig.vectorcraft
+epcraft transform marker-band-detect fig.vectorcraft
+epcraft transform sample-band-detect fig.vectorcraft
+epcraft canvas transform-to-profile fig.vectorcraft
+epcraft canvas transform-to-figure fig.vectorcraft
 epcraft export fig.vectorcraft --canvas figure --out fig.png --dpi 300
 ```
 
-`canvas init-canvas` creates four empty canvases offline and refuses an existing path. Open the document with `epcraft launch DOC`, place the photo with `canvas img-to-crop`, and place the editable frame with `crop detect`. Adjust the frame in VectorCraft before running `crop-to-workbench` to seed the lane separators. Marker and sample detection each have a separate stage. `workbench-to-figure` reads the live Workbench and updates only the Figure (no profile analysis, no report), so a changed lane boundary can be checked visually straight away; `workbench-to-profile` then rebuilds the Profiles canvas and refreshes `fig.mw.json`. `export --canvas figure` writes the PNG. A full `pipeline` run chains these stages. In `pipeline`, `--out` applies to the initial entry, and `--entry=img-to-crop` requires `--image <photo>`.
+`canvas init-canvas` creates five empty canvases offline and refuses an existing path. Open the document with `epcraft launch DOC`, place the photo with `canvas img-to-crop`, and place the editable frame with `crop detect`. Adjust the frame in VectorCraft before running `crop-to-lanes` to seed the lane separators. `lanes-to-transform` rectifies them onto `03 - Transformation`; marker and sample detection then each have a separate stage on that rectified gel. `transform-to-figure` reads the rectified gel and target-row map and updates only the Figure (no profile analysis, no report), so a changed lane boundary can be checked visually straight away; `transform-to-profile` then rebuilds the Profiles canvas and writes `fig.mw.json`. `export --canvas figure` writes the PNG. A full `pipeline` run chains these stages. In `pipeline`, `--out` applies to the initial entry, and `--entry=img-to-crop` requires `--image <photo>`.
 
-The stage names are the only `--entry` values: `init-canvas`, `img-to-crop`, `crop`, `crop-to-workbench`, `lane-position`, `lane-label`, `marker-band-detect`, `sample-band-detect`, `workbench-to-profile`, `workbench-to-figure`, `export`. A stage that finds its work already up to date is a no-op with an `[i]` line (0 changes is success).
+The stage names are the only `--entry` values: `init-canvas`, `img-to-crop`, `crop`, `crop-to-lanes`, `lane-position`, `lane-label`, `lanes-to-transform`, `marker-band-detect`, `sample-band-detect`, `transform-to-figure`, `transform-to-profile`, `export`. A stage that finds its work already up to date is a no-op with an `[i]` line (0 changes is success).
 
 ## Hard rules: do the work, don't audit it
 
 Detection is a **first guess the user corrects by hand** in VectorCraft. The agent's job is to get a document open fast, not to make detection perfect. A full job (3 photos, 5 figures) is about 10 `pipeline` runs of 10–20 s each: **minutes, not tens of minutes**.
 
 - **The commands in this file are the whole toolbox.** Never write diagnostic scripts, never import the skill's modules from ad-hoc Python to scan, sweep or shift crops, never read the package's source. Why: in one session the agent wrote 10 diagnostic scripts over 13 minutes before the first `pipeline` run; the user then said "just run everything, I'll fix the lanes myself".
-- **Never look at the gel photo to guess geometry** (lanes, ladder, crop). Lane lines, band lines and the crop frame are the user's to fix on the Workbench / Crop artboards.
+- **Never look at the gel photo to guess geometry** (lanes, ladder, crop). Lane lines, band lines and the crop frame are the user's to fix on the `Lanes` / `Transformation` / `Crop` artboards.
 - **Start from this file and the user's message.** Do not read `references/` up front (open one only when a checkpoint names it), do not dump `src/epcraft/data/*.json` beyond listing preset names, do not run `--help`, do not search the disk or memory for earlier outputs.
 - **Run each command once.** No dry run of a stage before the real one; no re-reading the document through the control port or re-parsing `fig.mw.json` to double-check what the command already printed. The printed summary is the verification.
 - **Act, then report once.** When the user's instruction is clear, do it; don't offer "A or B?" and don't confirm before and again after. Ask only at a checkpoint below that says *ask*. Why: the user's complaint was "my time all went into your useless confirmations".
