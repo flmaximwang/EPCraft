@@ -587,6 +587,66 @@ def test_lane_at_requires_explicit_transformed():
     assert workbench.lane_at(model, 1.5, 1.0, transformed=True) == 2
 
 
+def test_foolproofing_and_error_messages():
+    """呆测试回归：非数组 lanes 不抛 TypeError、y_cm 越界拦截、NaN/bool/目录/dpi/flank_cm 防呆。"""
+    from epcraft.densitometry import measure as dens_measure
+    from epcraft.gel import crop as gel_crop
+    from epcraft.gel import session as gel_session
+    from epcraft.workflow import workbench as wf_wb
+
+    _doc, document, model = _build(peaks=[(2, 1.6)], meta_extra={"peak_auto": {"2": [1.6]}})
+    base = _export(document, model)
+
+    # F1: lanes 非数组（例如 int）→ 聚合 RuntimeError，不是原始 TypeError
+    bad_lanes = copy.deepcopy(base)
+    bad_lanes["lanes"] = 3
+    _expect(lambda: workbench_io.validate_export(bad_lanes, model), "lanes 必须是非空数组")
+
+    # F2: bands / sample_bands y_cm 超出胶面高度 → 拦截
+    bad_band = copy.deepcopy(base)
+    bad_band["bands"][-1]["y_cm"] = 99.0
+    _expect(lambda: workbench_io.validate_export(bad_band, model), "超出胶面")
+    bad_sample = copy.deepcopy(base)
+    bad_sample["sample_bands"] = [{"lane": 2, "y_cm": -1.0}]
+    _expect(lambda: workbench_io.validate_export(bad_sample, model), "超出胶面")
+
+    # M5: _load_json 传入目录 → 清晰中文 RuntimeError
+    with tempfile.TemporaryDirectory() as td:
+        _expect(lambda: workbench_io._load_json(td), "目录")
+
+    # F4 / F5 / F6 / F7: norm_overrides 过滤 NaN/Inf/bool；peak_override_state 强制 transformed 且对坏数据不崩
+    assert gel_session.norm_overrides({"2": {"add": [float("nan"), float("inf"), True, 1.5]}}) == {2: {"add": [1.5]}}
+    try:
+        gel_session.peak_override_state(model, [])
+    except TypeError:
+        pass
+    else:
+        raise AssertionError("peak_override_state 省略 transformed 应抛 TypeError")
+    m_bad_auto = copy.deepcopy(model)
+    m_bad_auto["meta"]["peak_auto"] = {"2": 1.6}
+    m_bad_auto["meta"]["peak_overrides"] = {"2": {"suppress": [1.0]}}
+    ov, warns = gel_session.peak_override_state(m_bad_auto, [(1.8, "bad", None), (1.8, 1.6, None)], transformed=False)
+    assert ov == {"2": {"suppress": [1.0]}}, ov
+    assert any("格式无效" in w for w in warns) and any("坐标无效" in w for w in warns), warns
+
+    # F4: vc_file.dumps 拒绝 NaN
+    nan_doc = vc_file.new_doc("nan-test")
+    nan_doc["top"]["document"]["bad"] = float("nan")
+    _expect(lambda: vc_file.dumps(nan_doc), "NaN/Infinity")
+
+    # F8 / M3: workflow/workbench 位置参数防呆与编号提示
+    _expect(lambda: wf_wb._positions_spec("[true, 1.0]"), "收到 True")
+    _expect(lambda: wf_wb._positions_spec("[[true, 1.0], [2.0, 2.0]]"), "有限数字")
+    _expect(lambda: wf_wb._parse_move("0=1"), "从 1 开始")
+    _expect(lambda: wf_wb._parse_move("1=nan"), "有限数字")
+    _expect(lambda: wf_wb._parse_line("1=inf"), "有限数字")
+
+    # F8: crop_face 拒绝 <=0 / NaN dpi；densitometry.measure 拒绝 NaN flank_cm
+    _expect(lambda: gel_crop.crop_face("unused.png", 0.0, (0, 0, 10, 10), 5.0, 3.5, -300), "dpi 必须是正数")
+    _expect(lambda: gel_crop.crop_face("unused.png", 0.0, (0, 0, 10, 10), 5.0, 3.5, float("nan")), "dpi 必须是正数")
+    _expect(lambda: dens_measure({}, flank_cm=float("nan")), "有限正数")
+
+
 # ---------------------------------------------------------------- 入口
 
 TESTS = (test_export_shape, test_validate_rules, test_unmodified_roundtrip_is_noop,
@@ -600,7 +660,8 @@ TESTS = (test_export_shape, test_validate_rules, test_unmodified_roundtrip_is_no
          test_low_confidence_flag_propagation, test_legacy_without_peak_auto_refuses_sample_edits,
          test_import_file_is_valid_json_only, test_import_keeps_target_rows_mode_and_validates_quads,
          test_transformed_export_and_roundtrip_does_not_shift_sample_bands,
-         test_lane_at_requires_explicit_transformed)
+         test_lane_at_requires_explicit_transformed,
+         test_foolproofing_and_error_messages)
 
 
 def run():

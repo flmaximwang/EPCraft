@@ -447,7 +447,11 @@ def dumps(doc):
     top["images"] = {k: {"mime": v["mime"], "data": base64.b64encode(doc["blobs"][k]).decode("ascii")}
                      for k, v in top["images"].items() if k in used}
     top["document"]["next_id"] = max(ids + [0]) + 1
-    return (json.dumps(top, ensure_ascii=False, indent=1) + "\n").encode("utf-8")
+    try:
+        body = json.dumps(top, ensure_ascii=False, indent=1, allow_nan=False)
+    except ValueError as e:
+        raise RuntimeError("vc_file：文档包含非法数字（NaN/Infinity），拒绝写出损坏的 .vectorcraft（%s）" % e)
+    return (body + "\n").encode("utf-8")
 
 
 def write(doc, path):

@@ -390,9 +390,10 @@ def validate_export(data, target_model):
                 except lane_mapping.LaneMappingError as e:
                     errs.append("目标行映射模式不接受这组源几何：%s" % e)
 
+    n_lanes = len(raw_lanes) if isinstance(raw_lanes, list) else 0
     marker_lane = _int(_require(data, "marker_lane", "导出", errs), "marker_lane", errs)
-    if marker_lane is not None and not 1 <= marker_lane <= len(raw_lanes if isinstance(raw_lanes, list) else []):
-        errs.append("marker_lane %d 超出 1–%d" % (marker_lane, len(raw_lanes or [])))
+    if marker_lane is not None and n_lanes > 0 and not 1 <= marker_lane <= n_lanes:
+        errs.append("marker_lane %d 超出 1–%d" % (marker_lane, n_lanes))
 
     raw_bands = data.get("bands")
     bands = []
@@ -407,6 +408,8 @@ def validate_export(data, target_model):
                 continue
             mw = _num(_require(raw, "mw", "bands[%d]" % i, errs), "bands[%d].mw" % i, errs, positive=True)
             y = _num(_require(raw, "y_cm", "bands[%d]" % i, errs), "bands[%d].y_cm" % i, errs)
+            if y is not None and gh is not None and (y < -CM_TOL or y > gh + CM_TOL):
+                errs.append("bands[%d].y_cm %.4f cm 超出胶面 0–%.4f cm" % (i, y, gh))
             if y is not None and prev_y is not None and y <= prev_y + 1e-9:
                 errs.append("bands 必须按 y 严格升序（band %d 的 y=%.4f 不大于上一条 %.4f）" % (i, y, prev_y))
             if mw is not None and prev_mw is not None and mw >= prev_mw:
@@ -441,8 +444,10 @@ def validate_export(data, target_model):
                     continue
                 lane = _int(_require(raw, "lane", "sample_bands[%d]" % i, errs), "sample_bands[%d].lane" % i, errs)
                 y = _num(_require(raw, "y_cm", "sample_bands[%d]" % i, errs), "sample_bands[%d].y_cm" % i, errs)
-                if lane is not None and not 1 <= lane <= len(raw_lanes or []):
-                    errs.append("sample_bands[%d].lane %d 超出 1–%d" % (i, lane, len(raw_lanes or [])))
+                if y is not None and gh is not None and (y < -CM_TOL or y > gh + CM_TOL):
+                    errs.append("sample_bands[%d].y_cm %.4f cm 超出胶面 0–%.4f cm" % (i, y, gh))
+                if lane is not None and n_lanes > 0 and not 1 <= lane <= n_lanes:
+                    errs.append("sample_bands[%d].lane %d 超出 1–%d" % (i, lane, n_lanes))
                 elif lane is not None and marker_lane is not None and lane == marker_lane:
                     errs.append("sample_bands[%d] 落在 marker 泳道 %d 里（marker 带由 band <MW> 线表示）"
                                 % (i, marker_lane))
@@ -789,6 +794,8 @@ def _spec_pt(sp, X, Y):
 def _load_json(path):
     if not os.path.exists(path):
         raise RuntimeError("找不到导入文件 %s" % path)
+    if os.path.isdir(path):
+        raise RuntimeError("导入路径是目录，不是 JSON 文件：%s" % path)
     try:
         with open(path, "r", encoding="utf-8") as f:
             return json.load(f)

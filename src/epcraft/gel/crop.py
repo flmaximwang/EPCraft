@@ -105,6 +105,12 @@ def crop_face(image, angle, gel_box, width_cm, height_cm, dpi, warn=True):
     magick：-rotate → +repage（去掉转完留下的画布偏移，裁到的就是 gel_box）→ clamp 到旋转画布 → -crop →
     +repage → -resize WxH! → +profile → -depth 8 → -density。框出画布时 warn=True 打一条 `[!] clipped`（gel_area 同一行；render 里 compute 已经打过，
     gel_face 传 False）。"""
+    if isinstance(dpi, bool) or not isinstance(dpi, (int, float)) or not math.isfinite(dpi) or dpi <= 0:
+        raise RuntimeError("dpi 必须是正数（收到 %r）" % (dpi,))
+    if (isinstance(width_cm, bool) or isinstance(height_cm, bool)
+            or not (math.isfinite(width_cm) and math.isfinite(height_cm))
+            or width_cm <= 0 or height_cm <= 0):
+        raise RuntimeError("胶面物理尺寸必须是正数（收到 %r×%r cm）" % (width_cm, height_cm))
     (_W0, _H0), (W1, H1) = load_dims_after(image, angle)
     bb = gel_box
     if warn:
@@ -113,6 +119,8 @@ def crop_face(image, angle, gel_box, width_cm, height_cm, dpi, warn=True):
     x1, y1 = min(W1, int(round(bb[2]))), min(H1, int(round(bb[3])))
     gw = int(round(width_cm / 2.54 * dpi))
     gh = int(round(height_cm / 2.54 * dpi))
+    if gw < 1 or gh < 1:
+        raise RuntimeError("按 dpi=%s 裁切后胶面像素为 %dx%d（太小），请调大 dpi" % (dpi, gw, gh))
     fd, tmp = tempfile.mkstemp(suffix=".png")
     os.close(fd)
     try:

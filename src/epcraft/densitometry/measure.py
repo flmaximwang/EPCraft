@@ -5,6 +5,8 @@ One measured lane carries the smoothed ink, the profile it came from, both basel
 windows, and the flags (§4.3); `measure` only selects the lanes and builds the file around them.
 """
 
+import math
+
 from .contracts import FLANK_CM, KIND, MIN_INK, REPORT_PATH_KEY, SMOOTH_CM, UNITS, VERSION, WINDOW_TEXT
 from .values import _dy, _nearest, _num, _rows_in, _runs
 from .bands import _flank_levels, _peak_in, _ramp_at, _ramp_dict, _walk, area_of, smooth
@@ -215,12 +217,12 @@ def measure(report, lanes=None, flank_cm=FLANK_CM, min_ink=MIN_INK, smooth_cm=SM
     Bad parameters raise ValueError (flank_cm <= 0, min_ink < 0, smooth_cm <= 0).  source.report is
     the path `load_report` recorded (R6); a report dict built in memory carries "".
     """
-    if float(flank_cm) <= 0.0:
-        raise ValueError("flank_cm 必须是正数（收到 %r）" % (flank_cm,))
-    if float(min_ink) < 0.0:
-        raise ValueError("min_ink 不能是负数（收到 %r）" % (min_ink,))
-    if float(smooth_cm) <= 0.0:
-        raise ValueError("smooth_cm 必须是正数（收到 %r）" % (smooth_cm,))
+    if isinstance(flank_cm, bool) or not math.isfinite(float(flank_cm)) or float(flank_cm) <= 0.0:
+        raise ValueError("flank_cm 必须是有限正数（收到 %r）" % (flank_cm,))
+    if isinstance(min_ink, bool) or not math.isfinite(float(min_ink)) or float(min_ink) < 0.0:
+        raise ValueError("min_ink 必须是有限非负数（收到 %r）" % (min_ink,))
+    if isinstance(smooth_cm, bool) or not math.isfinite(float(smooth_cm)) or float(smooth_cm) <= 0.0:
+        raise ValueError("smooth_cm 必须是有限正数（收到 %r）" % (smooth_cm,))
     if not isinstance(report, dict):
         raise RuntimeError("measure：报告不是 dict（收到 %s）" % type(report).__name__)
     lanes_all = report.get("lanes")

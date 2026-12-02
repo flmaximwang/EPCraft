@@ -861,6 +861,15 @@ def cmd_add_target(args):
 
 # ================================================================ lane-position
 
+def _finite_cm(value, what):
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise RuntimeError("%s 必须是有限数字（收到 %r）" % (what, value))
+    v = float(value)
+    if not math.isfinite(v):
+        raise RuntimeError("%s 必须是有限数字（收到 %r）" % (what, value))
+    return v
+
+
 def _positions_spec(value):
     """--positions：JSON 文件路径或内联 JSON → [x | [x_top, x_bottom]]（cm）。"""
     text = value
@@ -878,47 +887,56 @@ def _positions_spec(value):
         raise RuntimeError("--positions 要是 n+1 条分隔线的数组（每项 x，或 [x_top, x_bottom]）")
     out = []
     for item in lanes:
-        if isinstance(item, (int, float)):
-            out.append((float(item), float(item)))
+        if not isinstance(item, bool) and isinstance(item, (int, float)):
+            x = _finite_cm(item, "--positions 坐标")
+            out.append((x, x))
         elif isinstance(item, (list, tuple)) and len(item) == 2:
-            out.append((float(item[0]), float(item[1])))
+            out.append((_finite_cm(item[0], "--positions 顶部 x"),
+                        _finite_cm(item[1], "--positions 底部 x")))
         elif isinstance(item, dict) and "x" in item:
-            x = float(item["x"])
-            xb = float(item.get("x_bottom", x))
+            x = _finite_cm(item["x"], "--positions.x")
+            xb = _finite_cm(item.get("x_bottom", x), "--positions.x_bottom")
             out.append((x, xb))
         else:
             raise RuntimeError("--positions 的每一项要是数字、[x_top, x_bottom] 或 {\"x\": …}（收到 %r）" % (item,))
     return out
 
 
-def _parse_index(value, what, count):
+def _parse_index(value, what, count=None):
     """`IDX=X` / `IDX=X_TOP,X_BOTTOM` → (idx, payload)。idx 是 1 起的分隔线号。"""
     key, sep, rest = str(value).partition("=")
     if not sep or not key.strip().isdigit():
         raise RuntimeError("%s 要写成 %s（收到 %r）" % (what, "IDX=…", value))
     idx = int(key)
-    if not 1 <= idx <= count:
+    if idx < 1:
+        raise RuntimeError("%s 的编号从 1 开始（收到 %d）" % (what, idx))
+    if count is not None and idx > count:
         raise RuntimeError("%s 的第 %d 条越界：本胶只有 1–%d 条分隔线" % (what, idx, count))
     return idx, rest.strip()
 
 
 def _parse_move(value):
     """`--move 4=+0.03` → (4, 0.03)。"""
-    idx, rest = _parse_index(value, "--move", 10 ** 6)
+    idx, rest = _parse_index(value, "--move")
     try:
-        return idx, float(rest)
+        dx = float(rest)
     except ValueError:
         raise RuntimeError("--move 的位移要是数字（收到 %r）" % (rest,))
+    if not math.isfinite(dx):
+        raise RuntimeError("--move 的位移必须是有限数字（收到 %r）" % (rest,))
+    return idx, dx
 
 
 def _parse_line(value):
     """`--line 4=1.20` 或 `--line 4=1.20,1.24` → (4, (x_top, x_bottom))。"""
-    idx, rest = _parse_index(value, "--line", 10 ** 6)
+    idx, rest = _parse_index(value, "--line")
     parts = [p for p in rest.replace(" ", ",").split(",") if p]
     try:
         xs = [float(p) for p in parts]
     except ValueError:
         raise RuntimeError("--line 的 x 要是数字（收到 %r）" % (rest,))
+    if not all(math.isfinite(x) for x in xs):
+        raise RuntimeError("--line 的 x 必须是有限数字（收到 %r）" % (rest,))
     if len(xs) == 1:
         return idx, (xs[0], xs[0])
     if len(xs) == 2:

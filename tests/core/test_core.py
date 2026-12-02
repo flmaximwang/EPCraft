@@ -2109,7 +2109,7 @@ def run():
         # 旧文档还没有 peak_auto：刻度是检测器自己写的，不差分，已有 override 原样保留
         legacy = {"lanes": m0["lanes"], "marker_lane": 1,
                   "meta": {"peak_overrides": {"2": {"suppress": [1.0]}}}}
-        assert gel_session.peak_override_state(legacy, [(1.85, 3.0, None)])[0] == {"2": {"suppress": [1.0]}}
+        assert gel_session.peak_override_state(legacy, [(1.85, 3.0, None)], transformed=False)[0] == {"2": {"suppress": [1.0]}}
         y0, y1 = meta0["peak_auto"]["2"]
         assert abs(y0 - 2.495) < 0.01 and set(meta0["peak_auto"]) == {"2", "3"}, meta0["peak_auto"]
         t = _peak_tick(top, 2, 0)                                # 删掉道 2 的第一条刻度
@@ -2650,7 +2650,7 @@ def _peak_sync(top, png, reset=None, apply=True):
     m, _notes = workbench.from_document(d)
     old = dict(m["meta"])
     reset_lanes, reset_all, warns = gel_session.peak_reset_lanes(m, reset)
-    overrides, more_warns = gel_session.peak_override_state(m, workbench.sample_ticks(d), reset_lanes)
+    overrides, more_warns = gel_session.peak_override_state(m, workbench.sample_ticks(d), reset_lanes, transformed=False)
     warns += more_warns
     if overrides:
         m["meta"]["peak_overrides"] = overrides

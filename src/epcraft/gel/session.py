@@ -15,6 +15,7 @@ gel_photo（CLI 与编排）从这里取，canvas_cli / workflow_start / workflo
 这样 render / sync / 分阶段流程写的 ep-meta 是同一份口径。
 """
 import argparse
+import math
 import os
 
 from . import crop
@@ -265,12 +266,14 @@ TICK_TOL_CM = profiles.MIN_SEP_CM       # 刻度和期望带配对的容差（0.
 def norm_overrides(raw):
     """ep-meta 的 peak_overrides → {泳道号: {"suppress": [y…], "add": [y…]}}。
 
-    泳道号转 int；y 四位小数、升序、去重；空列表和空道丢掉（缺键 = 全自动）。读坏的值忽略 ——
-    ep-meta 是 agent 写的，用户手改坏了也不该让 sync 崩。"""
+    泳道号转 int；y 四位小数、升序、去重；空列表和空道丢掉（缺键 = 全自动）。读坏的值（含 NaN/Inf/bool）忽略 ——
+    ep-meta 是 agent 写的，用户手改坏了也不该让 sync 崩或写出非法 JSON。"""
     out = {}
     if not isinstance(raw, dict):
         return out
     for k, v in raw.items():
+        if isinstance(k, bool):
+            continue
         try:
             lane = int(k)
         except (TypeError, ValueError):
@@ -281,10 +284,14 @@ def norm_overrides(raw):
         for key in ("suppress", "add"):
             vals, src = set(), v.get(key)
             for y in (src if isinstance(src, list) else []):
+                if isinstance(y, bool):
+                    continue
                 try:
-                    vals.add(round(float(y), 4))
+                    yf = float(y)
                 except (TypeError, ValueError):
                     continue
+                if math.isfinite(yf):
+                    vals.add(round(yf, 4))
             if vals:
                 ent[key] = sorted(vals)
         if ent:
@@ -311,10 +318,11 @@ def peak_reset_lanes(model, reset):
     return lanes, False, warns
 
 
-def peak_override_state(model, ticks, reset_lanes=(), transformed=False):
+def peak_override_state(model, ticks, reset_lanes=(), *, transformed):
     """文档里的样品带刻度 + ep-meta 的上一轮 peak_auto → (新的 peak_overrides, 警告行)。
 
     spec §7.5：刻度按中点 x 归道（名字不参与），marker 道 / 道外警告并忽略（原线由 plan_sync 保留）。
+    `transformed` 必填（无默认值），防止把拉直图坐标误按 02 - Lanes 归道。
     每道 expected = peak_auto − 已有 suppress + 已有 add，与刻度按最近距离贪心配对（容差 MIN_SEP_CM）；
     期望有、刻度没有 → 自动带进 suppress / 手加带从 add 去掉；刻度没有期望 → 进 add
     （拖动 = 旧 y 进 suppress + 新 y 进 add）。上一轮的 suppress 全部保留 —— 包括对不上这一轮自动带的
@@ -329,6 +337,11 @@ def peak_override_state(model, ticks, reset_lanes=(), transformed=False):
             if 1 <= lane <= n and lane not in reset_lanes}
     warns, by_lane = [], {}
     for x, y, _n in ticks:
+        if (isinstance(x, bool) or isinstance(y, bool)
+                or not isinstance(x, (int, float)) or not isinstance(y, (int, float))
+                or not (math.isfinite(x) and math.isfinite(y))):
+            warns.append("样品带刻度坐标无效 (%r, %r) —— 忽略" % (x, y))
+            continue
         lane = workbench.lane_at(model, x, y, transformed=transformed)              # 03 - Transformation 或 02 - Lanes 归道
         if lane is None:
             warns.append("样品带刻度 y=%.2f cm 的中点不在任何泳道里 —— 忽略（原样保留）" % y)
@@ -344,9 +357,17 @@ def peak_override_state(model, ticks, reset_lanes=(), transformed=False):
     for lane in range(1, n + 1):
         if lane in reset_lanes:
             continue                                   # --reset-peaks：这一轮直接回到纯自动
-        vals = auto.get(str(lane))
-        autos = [float(y) for y in vals if isinstance(y, (int, float))] if isinstance(vals, list) else []
         old = kept.get(lane, {})
+        key = str(lane)
+        if key in auto and not isinstance(auto[key], list):
+            warns.append("ep-meta.peak_auto[%r] 格式无效（期望数组，收到 %s）—— 保留原有 override"
+                         % (key, type(auto[key]).__name__))
+            if old:
+                out[key] = old
+            continue
+        vals = auto.get(key)
+        autos = [float(y) for y in vals
+                 if not isinstance(y, bool) and isinstance(y, (int, float)) and math.isfinite(y)] if isinstance(vals, list) else []
         sup = list(old.get("suppress") or [])
         expected = [(y, "auto") for y in autos
                     if not any(abs(y - s) <= TICK_TOL_CM + 1e-9 for s in sup)]
@@ -368,5 +389,5 @@ def peak_override_state(model, ticks, reset_lanes=(), transformed=False):
         if new_add:
             ent["add"] = sorted({round(y, 4) for y in new_add})
         if ent:
-            out[str(lane)] = ent                       # 键是泳道号字符串（spec §4.6）
+            out[key] = ent                       # 键是泳道号字符串（spec §4.6）
     return out, warns
