@@ -98,6 +98,8 @@ def test_parser_hierarchy():
         (["lanes", "lane-position", "f.vectorcraft"], "lanes", "lane-position",
          "cmd_lane_position"),
         (["lanes", "lane-label", "f.vectorcraft"], "lanes", "lane-label", "cmd_lane_label"),
+        (["lanes", "label-targets", "f.vectorcraft"], "lanes", "label-targets",
+         "cmd_label_targets"),
         (["transform", "marker-band-detect", "f.vectorcraft"], "transform", "marker-band-detect",
          "cmd_marker_band_detect"),
         (["transform", "sample-band-detect", "f.vectorcraft"], "transform", "sample-band-detect",
@@ -137,6 +139,11 @@ def test_parser_hierarchy():
     assert a.anchor_count == 5
     a = ap.parse_args(["lanes", "lane-label", "f.vectorcraft"])
     assert a.shift_labels == 0 and a.lanes is None
+    a = ap.parse_args(["lanes", "label-targets", "f.vectorcraft"])
+    assert a.target_heights_cm is None and a.port == vc_control.DEFAULT_PORT
+    a = ap.parse_args(["lanes", "label-targets", "f.vectorcraft",
+                       "--target-heights-cm", "1.2,3.0,4.8", "--port", "7800"])
+    assert a.target_heights_cm == "1.2,3.0,4.8" and a.port == 7800 and a.doc == "f.vectorcraft"
     a = ap.parse_args(["transform", "marker-band-detect", "f.vectorcraft"])
     assert a.lane is None and a.markers is None and a.preset is None
     # 检峰边距：缺省 None（= 沿用 ep-meta / 常量，解析成 None 才能区分「显式给 0」）

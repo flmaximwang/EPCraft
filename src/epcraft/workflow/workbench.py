@@ -634,6 +634,60 @@ def cmd_lanes_targets_watch(args):
         return 0
 
 
+# ================================================================ lanes label-targets
+
+def cmd_label_targets(args):
+    """`epcraft lanes label-targets DOC`：只同步 `02 - Lanes` 的参考水平线与序号标签。
+
+    不进入下一步：`03 - Transformation`、`ep-meta.transform` 与 `lanes` 分隔线一个对象都不动；
+    只把用户拖斜 / 拖偏的 `target 1…K` 规整回胶面全宽水平线、刷新编号标签并写回目标高度数组。
+    """
+    path = wdoc.require_path(args.doc, "lanes label-targets")
+    port = int(getattr(args, "port", vc_control.DEFAULT_PORT))
+    ctx = live(path, port)
+    document, model, meta = ctx["document"], ctx["model"], ctx["model"]["meta"]
+    _warning_lines(ctx["notes"])
+    if not lane_mapping.has_mapping(meta):
+        raise RuntimeError(
+            "这个工程还没有目标行映射（ep-meta.lane_mapping）—— 先跑 "
+            "`epcraft canvas crop-to-lanes %s --anchor-count K --rebuild-lane-anchors`，"
+            "或 `epcraft lanes lane-position %s --anchor-count K` 启用目标行"
+            % (path, path))
+    mapping = lane_mapping.mapping_of(meta)
+    k = mapping["anchor_count"]
+    explicit = lane_mapping.parse_target_heights(getattr(args, "target_heights_cm", None))
+    if explicit is not None:
+        draft = lane_targets.read_explicit_rows(document, model, explicit)
+    else:
+        draft = lane_targets.read_rows(document, model)
+    rows = list(draft.rows_cm)
+    try:
+        lane_mapping.check_targets(rows, k, "lane targets")
+        lane_mapping.check_output_grid(rows, _source_ppc(model, ctx["png"]))
+    except lane_mapping.LaneMappingError as e:
+        raise RuntimeError("目标行不成立（什么都没动）：\n- %s" % e) from None
+
+    prev_rows = list(mapping["target_y_cm"])
+    next_mapping = dict(mapping, target_y_cm=rows)
+    next_model = dict(model, meta=dict(meta, lane_mapping=next_mapping))
+    ops = []
+    ops += _lanes_reflow_ops(document, next_model, rows)
+    ops += lane_targets.standardize_ops(document, next_model, draft)
+    if prev_rows != rows:
+        ops += meta_patch(ctx, {"lane_mapping": next_mapping})
+    did_commit = bool(ops)
+    if did_commit:
+        commit(ctx, ops, path, "epcraft label-targets")
+    aux = _sync_target_labels_and_guides(ctx, path, next_model, rows,
+                                         prev_rows=prev_rows, did_commit=did_commit)
+    if not did_commit and not aux:
+        print("[i] 参考水平线与序号标签已经是这样了（0 个改动）")
+    print("[i] 02 - Lanes 参考水平线（K = %d）：%s cm"
+          % (k, "、".join("%.4f" % v for v in rows)))
+    print("下一步：继续调整泳道，或跑 epcraft canvas lanes-to-transform %s" % path)
+    return 0
+
+
 # ================================================================ lane-position
 
 def _positions_spec(value):

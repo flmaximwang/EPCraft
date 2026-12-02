@@ -9,7 +9,7 @@
     epcraft pipeline TARGET [--out] [--mode] [--entry]
     epcraft canvas {init-canvas,img-to-crop,crop-to-lanes,lanes-to-transform,transform-to-figure,transform-to-profile}
     epcraft crop {detect,probe}
-    epcraft lanes {lane-position,targets-watch,lane-label}
+    epcraft lanes {lane-position,targets-watch,label-targets,lane-label}
     epcraft transform {marker-band-detect,sample-band-detect}
     epcraft profile / epcraft figure      空组，为后续扩展留位置
     epcraft export DOC --canvas {crop,lanes,transform,profile,figure,all} [--format png|json]
@@ -188,6 +188,14 @@ def add_commands(sub, probe=None):
     p.add_argument("--once", action="store_true", help="只刷新一次并清理（测试用）")
     _port(p)
     p.set_defaults(func=stages.cmd_lanes_targets_watch)
+    p = lns.add_parser("label-targets",
+                       help="把 02 - Lanes 的参考水平线与序号标签同步到拖动后的位置（不动分隔线 / 03）")
+    p.add_argument("doc", help="fig.vectorcraft（必须已启用 ep-meta.lane_mapping）")
+    p.add_argument("--target-heights-cm", default=None, metavar="Y1,…,YK",
+                   help="本次的目标行高度（cm，K 个，如 1.8840,3.5300,5.1760）；"
+                        "缺省从 02 - Lanes 上拖动的 target 1…K 读取")
+    _port(p)
+    p.set_defaults(func=stages.cmd_label_targets)
     p = lns.add_parser("lane-label", help="同步泳道数字 / 名称 / trimmed 标记（不动分隔线）")
     p.add_argument("doc", help="fig.vectorcraft")
     p.add_argument("--lanes", help="泳道名配置 JSON")

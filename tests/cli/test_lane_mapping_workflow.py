@@ -493,6 +493,149 @@ def test_lanes_to_transform_refreshes_label_and_extends_lanes_board():
 
 
 
+def _layer_snapshot(document_json, name):
+    return json.dumps(_layer_children(document_json, name), sort_keys=True, ensure_ascii=False)
+
+
+def _drag_target(document_json, ordinal, dy_cm, dx_pt=0.0):
+    """在磁盘文档上拖 target ordinal：竖直挪 dy_cm，可带水平漂移（x 不参与目标行校验）。"""
+    node = lane_targets.target_nodes(document_json)[ordinal]
+    for anchor in node["kind"]["path"]["subpaths"][0]["anchors"]:
+        anchor["p"][0] = float(anchor["p"][0]) + dx_pt
+        anchor["p"][1] = float(anchor["p"][1]) + dy_cm * fwb.PT
+
+
+def test_label_targets_snaps_dragged_line_and_label_without_touching_downstream():
+    """spec lanes-label-targets §3.1：拖 target 2（含水平漂移）→ 只规整 02 - Lanes。"""
+    with tempfile.TemporaryDirectory() as directory:
+        root = Path(directory)
+        doc, _photo, _preset, _tabs = _scene(root)
+
+        top, blobs = vc_file.read(doc)
+        document_json = top["document"]
+        meta_before = document.load_meta(document_json)
+        rows_before = list(lane_mapping.mapping_of(meta_before)["target_y_cm"])
+        seps_before = _seps(document_json)
+        transform_before = json.dumps(meta_before["transform"], sort_keys=True)
+        snapshots = {name: _layer_snapshot(document_json, name)
+                     for name in ("lanes", "transformed", "marker bands", "sample bands",
+                                  "gel", "analysis", "trimmed")}
+        label_tops = {j: min(p[1] for p in vc_file.path_points(node))
+                      for j, node in _label_nodes(document_json).items()}
+
+        _drag_target(document_json, 2, 0.3, dx_pt=-2.5)
+        vc_file.write({"top": top, "blobs": blobs}, str(doc))
+
+        out = _run_cli("lanes", "label-targets", doc)
+        assert "K = 3" in out and "参考水平线" in out, out
+        assert "lanes-to-transform" in out, out
+
+        top, _blobs = vc_file.read(doc)
+        document_json = top["document"]
+        meta = document.load_meta(document_json)
+        rows = lane_mapping.mapping_of(meta)["target_y_cm"]
+        assert abs(rows[1] - (rows_before[1] + 0.3)) < 1e-9, (rows_before, rows)
+        assert rows[0] == rows_before[0] and rows[2] == rows_before[2], (rows_before, rows)
+
+        # target 2 回到胶面全宽水平线，落在拖动后的新 y
+        geometry = fwb.exact_geometry(document_json)
+        gx, gy = (float(v) for v in geometry["origin"])
+        full_width = float(geometry["width_cm"]) * fwb.PT
+        node = lane_targets.target_nodes(document_json)[2]
+        assert (node.get("kind") or {}).get("guide"), "target 2 不是 guide"
+        points = vc_file.path_points(node)
+        assert len(points) == 2, points
+        assert abs(points[0][0] - gx) < 1e-6, points
+        assert abs(points[1][0] - (gx + full_width)) < 1e-6, points
+        assert abs(points[0][1] - points[1][1]) < 1e-6, points
+        assert abs(points[0][1] - (gy + rows[1] * fwb.PT)) < 1e-6, points
+
+        # 标签 2 跟着新 y 走并保持 guide；其余标签不动
+        labels = _label_nodes(document_json)
+        assert (labels[2].get("kind") or {}).get("guide"), "label 2 不是 guide"
+        new_top_2 = min(p[1] for p in vc_file.path_points(labels[2]))
+        assert abs((new_top_2 - label_tops[2]) - 0.3 * fwb.PT) < 1e-4, (label_tops, new_top_2)
+        for j in (1, 3):
+            assert (labels[j].get("kind") or {}).get("guide"), "label %d 不是 guide" % j
+            assert abs(min(p[1] for p in vc_file.path_points(labels[j])) - label_tops[j]) < 1e-6
+
+        # lanes 分隔线 / 03 - Transformation（含 ep-meta.transform）完全未动
+        assert _seps(document_json) == seps_before, "label-targets 改了 lanes 分隔线"
+        for name, before in snapshots.items():
+            assert _layer_snapshot(document_json, name) == before, "%s 图层被改动了" % name
+        assert meta["transform"] == json.loads(transform_before), "ep-meta.transform 被改动了"
+        _assert_lane_targets(document_json, meta)
+
+
+def test_label_targets_rerun_is_zero_change_and_byte_identical():
+    """spec §3.2：同步一次后再原样重跑 → 「0 个改动」，文档逐字节不变。"""
+    with tempfile.TemporaryDirectory() as directory:
+        root = Path(directory)
+        doc, _photo, _preset, _tabs = _scene(root)
+
+        top, blobs = vc_file.read(doc)
+        _drag_target(top["document"], 2, 0.25, dx_pt=1.7)
+        vc_file.write({"top": top, "blobs": blobs}, str(doc))
+
+        first = _run_cli("lanes", "label-targets", doc)
+        assert "0 个改动" not in first, first
+        before = doc.read_bytes()
+
+        again = _run_cli("lanes", "label-targets", doc)
+        assert "0 个改动" in again, again
+        assert "K = 3" in again, again
+        assert doc.read_bytes() == before, "无改动重跑必须逐字节不变"
+
+
+def test_label_targets_explicit_heights_updates_rows_and_labels():
+    """spec §3.3：--target-heights-cm 数值调整目标行，标签跟着走。"""
+    with tempfile.TemporaryDirectory() as directory:
+        root = Path(directory)
+        doc, _photo, _preset, _tabs = _scene(root)
+
+        top, _blobs = vc_file.read(doc)
+        label_tops = {j: min(p[1] for p in vc_file.path_points(node))
+                      for j, node in _label_nodes(top["document"]).items()}
+
+        out = _run_cli("lanes", "label-targets", doc, "--target-heights-cm", "0.2,1.7,2.9")
+        assert "0.2000、1.7000、2.9000 cm" in out, out
+
+        top, _blobs = vc_file.read(doc)
+        document_json = top["document"]
+        meta = document.load_meta(document_json)
+        assert lane_mapping.mapping_of(meta)["target_y_cm"] == [0.2, 1.7, 2.9]
+        labels = _label_nodes(document_json)
+        geometry = fwb.exact_geometry(document_json)
+        gy = float(geometry["origin"][1])
+        for j, row in enumerate((0.2, 1.7, 2.9), 1):
+            assert (labels[j].get("kind") or {}).get("guide"), "label %d 不是 guide" % j
+            top_y = min(p[1] for p in vc_file.path_points(labels[j]))
+            # 标签在新行上方（与 standardize 的 -2 pt 偏移一致），且相对旧位置确实移动了
+            assert abs((gy + row * fwb.PT) - top_y) < 12.0, (j, row, top_y)
+            assert abs(top_y - label_tops[j]) > 1e-6, (j, label_tops[j], top_y)
+        _assert_lane_targets(document_json, meta)
+
+
+def test_label_targets_legacy_without_mapping_is_rejected_with_zero_changes():
+    """spec §3.4：未启用 lane_mapping 的旧工程报错拒绝（exit 2），文档逐字节不变。"""
+    with tempfile.TemporaryDirectory() as directory:
+        root = Path(directory)
+        doc, _photo, _preset, _tabs = _scene(root)
+        legacy = root / "legacy.vectorcraft"
+        _make_legacy(doc, legacy)
+        assert "lane_mapping" not in document.load_meta(vc_file.read(legacy)[0]["document"])
+        before = legacy.read_bytes()
+
+        tabs = _Tabs()
+        with patch.object(control, "listening", return_value=True), \
+                patch.object(control, "Client", return_value=tabs):
+            status, stdout, stderr = _cli("lanes", "label-targets", legacy)
+        assert status == 2, (status, stdout, stderr)
+        assert "--rebuild-lane-anchors" in stderr and "lane-position" in stderr, stderr
+        assert "0 个改动" not in stdout, stdout
+        assert legacy.read_bytes() == before, "拒绝时什么都不写"
+
+
 def run():
     """旧聚合入口（tests/__main__.py）：返回通过的用例数。"""
     tests = [v for k, v in sorted(globals().items()) if k.startswith("test_") and callable(v)]
