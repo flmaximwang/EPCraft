@@ -191,7 +191,7 @@ def _cells(xs, width_cm, trim, half_first, half_last, top_cm, bottom_cm):
 
 # ---------------------------------------------------------------- 折线泳道的几何
 
-QUAD_TOL_CM = 1e-4          # 顶边 / 底边左右端点的高差超过它 = 斜边（触发 2D 拉直）
+QUAD_TOL_CM = profiles.QUAD_TOL_CM  # 顶边 / 底边左右端点的高差超过它 = 斜边（触发 2D 拉直）
 
 
 def side_points(ln, side):
@@ -203,28 +203,8 @@ def side_points(ln, side):
     return [(float(p[0]), float(p[1])) for p in pts]
 
 
-def _seg_x(a, b, y):
-    """线段 a→b 在 y 处的 x（y 可以在线段两端之外 = 直线外推）。"""
-    (xa, ya), (xb, yb) = a, b
-    if abs(yb - ya) <= 1e-12:
-        return xa
-    return xa + (xb - xa) * (float(y) - ya) / (yb - ya)
-
-
-def _interp_x(points, y_cm):
-    """折线在 y 处的 x：分段线性；y 在首锚点之上 / 末锚点之下时沿首 / 末段直线外推。
-
-    只取 2 点时退化成一条直线（矩形 / 梯形边），位置口径与旧版 `_edge_x` 相同。
-    """
-    y = float(y_cm)
-    if y <= points[0][1]:
-        return _seg_x(points[0], points[1], y)
-    if y >= points[-1][1]:
-        return _seg_x(points[-2], points[-1], y)
-    for a, b in zip(points, points[1:]):
-        if a[1] <= y <= b[1]:
-            return _seg_x(a, b, y)
-    return points[-1][0]                                   # 锚点 y 未严格递增时的兜底
+_seg_x = profiles._seg_x
+_interp_x = profiles._interp_x
 
 
 def lane_bounds(ln, y_cm=0.0, height_cm=None):
