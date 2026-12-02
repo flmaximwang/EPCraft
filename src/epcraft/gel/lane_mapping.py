@@ -248,6 +248,22 @@ def _clamp_boundary(value, upper, tol=BOUNDARY_TOL_CM):
     return value
 
 
+def _x_at_clamped(points, y, width_cm=None):
+    """折线在 y 处的 x；给 `width_cm` 时把首 / 末段外推结果钳位到 `[0, W]`。
+
+    `_x_at` 本身在 `[y_0, y_{K-1}]` 内分段线性插值，区间外沿首 / 末段直线外推；
+    外推可能把 x 推到胶面外，所以插入 / 贴合新锚点时要钳位（只钳 x，y 由调用方钳）。
+    """
+    x = _x_at(points, y)
+    if _is_num(width_cm):
+        w = float(width_cm)
+        if x < 0.0:
+            x = 0.0
+        elif x > w:
+            x = w
+    return x
+
+
 def resample_separators(seps, anchor_count, *, width_cm=None, height_cm=None):
     """n+1 条分隔线一起重采样到 K 个源锚点（逐条保留自己的首末点）。
 
@@ -264,6 +280,124 @@ def resample_separators(seps, anchor_count, *, width_cm=None, height_cm=None):
     if w is None and h is None:
         return out
     return [[(_clamp_boundary(x, w), _clamp_boundary(y, h)) for x, y in sep] for sep in out]
+
+
+# ---------------------------------------------------------------- 局部贴合 / 插入锚点
+
+def _check_target_ordinals(targets, anchor_count):
+    """1 起的目标行序号集合：去重、保持首次出现顺序；越界整组拒绝。"""
+    k = check_anchor_count(anchor_count)
+    if isinstance(targets, (str, bytes)):
+        raise LaneMappingError("目标行序号要是整数序列（收到 %r）" % (targets,))
+    try:
+        raw = list(targets)
+    except TypeError:
+        raise LaneMappingError("目标行序号要是整数序列（收到 %r）" % (targets,)) from None
+    if not raw:
+        raise LaneMappingError("至少要选一个目标行（有效 1..%d）" % k)
+    out = []
+    for value in raw:
+        if isinstance(value, bool) or not isinstance(value, (int, float)) \
+                or not math.isfinite(float(value)) or float(value) != int(value):
+            raise LaneMappingError("目标行序号 %r 不是 1..%d 的整数" % (value, k))
+        j = int(value)
+        if not 1 <= j <= k:
+            raise LaneMappingError("目标行序号 %d 不在 1..%d" % (j, k))
+        if j not in out:
+            out.append(j)
+    return tuple(out)
+
+
+def _check_separator_count(seps, anchor_count):
+    """每条分隔线都必须有 K 个锚点，且自身 y 严格递增；返回规范化的点列。"""
+    k = check_anchor_count(anchor_count)
+    if not isinstance(seps, (list, tuple)) or not seps:
+        raise LaneMappingError("至少要有一条分隔线（收到 %r）" % (seps,))
+    out = []
+    for i, sep in enumerate(seps, 1):
+        pts = _check_points(sep, "第 %d 条分隔线" % i)
+        if len(pts) != k:
+            raise LaneMappingError("第 %d 条分隔线有 %d 个锚点，目标行有 %d 个（要一一对应）"
+                                   % (i, len(pts), k))
+        out.append(pts)
+    return out
+
+
+def snap_separators_to_targets(seps, target_y_cm, targets, *,
+                               width_cm=None, height_cm=None):
+    """只把 `targets` 里列出的第 j 个源锚点贴到目标行 y_j，其余锚点原样不动。
+
+    对每条分隔线**始终沿修改前的原折线**插值（同一调用里多处贴合互不影响）：
+    目标高度先按 `BOUNDARY_TOL_CM` 对胶底 `H` 贴边，再沿原折线求 x（区间外沿
+    首 / 末段外推并钳位到 `[0, W]`）。返回的折线可能因贴边而 y 不再严格递增，
+    由调用方 `check_source` / `_validate_seps` 一次性点名报告。
+    """
+    if not isinstance(target_y_cm, (list, tuple)):
+        raise LaneMappingError("目标行要是按编号排列的绝对高度数组（收到 %r）" % (target_y_cm,))
+    k = len(target_y_cm)
+    k = check_anchor_count(k)
+    rows = check_targets(target_y_cm, k, "目标行")
+    ordinals = _check_target_ordinals(targets, k)
+    pts_list = _check_separator_count(seps, k)
+    w = float(width_cm) if _is_num(width_cm) else None
+    h = float(height_cm) if _is_num(height_cm) else None
+    out = []
+    for pts in pts_list:
+        line = list(pts)
+        for j in ordinals:                                   # 始终对原 pts 插值
+            y = _clamp_boundary(float(rows[j - 1]), h) if h is not None else float(rows[j - 1])
+            line[j - 1] = (_x_at_clamped(pts, y, w), y)
+        out.append(line)
+    return out
+
+
+def insert_targets_into_separators(seps, base_rows_cm, new_ys_cm, *,
+                                   width_cm=None, height_cm=None):
+    """在不改动任何已有源锚点的前提下，按新增目标高度插入新锚点。
+
+    返回 `(new_seps, next_rows)`：`next_rows` 是 `base_rows_cm` 与 `new_ys_cm` 合并
+    升序后的长度 `K + M` 目标行元组；每条新折线里，原 `K` 个锚点按原序号逐位照抄
+    （坐标一个 bit 都不动），新增高度沿原折线插值 / 外推（x 钳位 `[0, W]`）。
+    新增 y 与现有目标行重复、或合并后不严格递增 → `check_targets` 整组拒绝。
+    """
+    if not isinstance(base_rows_cm, (list, tuple)):
+        raise LaneMappingError("当前目标行要是按编号排列的绝对高度数组（收到 %r）" % (base_rows_cm,))
+    k = check_anchor_count(len(base_rows_cm))
+    base_rows = check_targets(base_rows_cm, k, "当前目标行")
+    if isinstance(new_ys_cm, (str, bytes)):
+        raise LaneMappingError("新增目标高度要是数字序列（收到 %r）" % (new_ys_cm,))
+    try:
+        raw_new = list(new_ys_cm)
+    except TypeError:
+        raise LaneMappingError("新增目标高度要是数字序列（收到 %r）" % (new_ys_cm,)) from None
+    if not raw_new:
+        raise LaneMappingError("至少要给一个新增目标高度（--y）")
+    w = float(width_cm) if _is_num(width_cm) else None
+    h = float(height_cm) if _is_num(height_cm) else None
+    new_ys = []
+    for i, value in enumerate(raw_new, 1):
+        if not _is_num(value):
+            raise LaneMappingError("第 %d 个新增目标高度不是有限数字（%r）" % (i, value))
+        y = float(value)
+        if h is not None:
+            y = _clamp_boundary(y, h)
+        new_ys.append(y)
+    pts_list = _check_separator_count(seps, k)
+    merged = ([(y, False, idx) for idx, y in enumerate(base_rows)]
+              + [(y, True, None) for y in new_ys])
+    merged.sort(key=lambda item: item[0])
+    next_rows = [item[0] for item in merged]
+    check_targets(next_rows, k + len(new_ys), "新增后的目标行")
+    out = []
+    for pts in pts_list:
+        line = []
+        for y, is_new, idx in merged:
+            if is_new:
+                line.append((_x_at_clamped(pts, y, w), y))
+            else:
+                line.append(pts[idx])                        # 原锚点逐位照抄，绝不算 x
+        out.append(line)
+    return out, tuple(next_rows)
 
 
 # ---------------------------------------------------------------- 校验：源 / 片 / 目标网格
@@ -593,3 +727,96 @@ def parse_target_heights(text):
             raise LaneMappingError("--target-heights-cm 的第 %d 个高度不是有限数字：%r" % (j, part))
         rows.append(v)
     return rows
+
+
+def parse_target_ordinals(spec, anchor_count):
+    """`--targets 2-4,6` → `(2, 3, 4, 6)`：1 起序号 / 闭区间，去重升序。
+
+    空串、非整数、`a > b`、`< 1`、`> K` 一律整组拒绝，消息点名有效范围 `1..K`。
+    """
+    k = check_anchor_count(anchor_count)
+    if spec is None:
+        raise LaneMappingError("--targets 必填：1 起的目标行序号，可写 2、2,4 或 2-4,6（有效 1..%d）"
+                               % k)
+    raw = str(spec)
+    for sep_ in ("，", "、"):
+        raw = raw.replace(sep_, ",")
+    if not raw.strip():
+        raise LaneMappingError("--targets 不能为空：要写 1 起的目标行序号，"
+                               "如 2、2,4 或 2-4,6（有效 1..%d）" % k)
+    parts = [part.strip() for part in raw.split(",")]
+    out = set()
+    for idx, part in enumerate(parts, 1):
+        if not part:
+            raise LaneMappingError("--targets 的第 %d 段是空的（收到 %r）：要写逗号分隔的序号或 "
+                                   "a-b 闭区间（有效 1..%d）" % (idx, raw, k))
+        bits = part.split("-")
+        if len(bits) > 2:
+            raise LaneMappingError("--targets 的第 %d 段 %r 不是整数或 a-b 闭区间"
+                                   "（有效 1..%d）" % (idx, part, k))
+        try:
+            lo = int(bits[0])
+            hi = int(bits[1]) if len(bits) == 2 else lo
+        except ValueError:
+            raise LaneMappingError("--targets 的第 %d 段 %r 不是整数或 a-b 闭区间"
+                                   "（有效 1..%d）" % (idx, part, k)) from None
+        for value in (lo, hi):
+            if value < 1 or value > k:
+                raise LaneMappingError("--targets 的 %r 里的 %d 不在 1..%d"
+                                       % (part, value, k))
+        if lo > hi:
+            raise LaneMappingError("--targets 的第 %d 段 %r 起点 %d 大于终点 %d（有效 1..%d）"
+                                   % (idx, part, lo, hi, k))
+        out.update(range(lo, hi + 1))
+    return tuple(sorted(out))
+
+
+def parse_new_target_heights(values):
+    """`--y`（可重复 / 逗号分隔）→ 去重前的有限非负高度元组。
+
+    `values` 可以是字符串，也可以是字符串序列（`["1.85", "2.4,3.1"]`）。空串、
+    空 token、非数字、NaN / Inf、负值一律 `LaneMappingError`。
+    """
+    if values is None:
+        raise LaneMappingError("--y 至少要给一个非负高度（如 1.85 或 1.85,3.40）")
+    if isinstance(values, str):
+        items = [values]
+    elif isinstance(values, (list, tuple)):
+        items = list(values)
+    else:
+        raise LaneMappingError("--y 要写成字符串或字符串序列（收到 %r）" % (values,))
+    if not items:
+        raise LaneMappingError("--y 至少要给一个非负高度（如 1.85 或 1.85,3.40）")
+    out = []
+    for i, item in enumerate(items, 1):
+        if isinstance(item, str):
+            raw = item
+            for sep_ in ("，", "、"):
+                raw = raw.replace(sep_, ",")
+            tokens = raw.split(",")
+            for token in tokens:
+                part = token.strip()
+                if not part:
+                    raise LaneMappingError("--y 的第 %d 个参数里有空值（收到 %r）" % (i, item))
+                try:
+                    v = float(part)
+                except ValueError:
+                    raise LaneMappingError("--y 的第 %d 个参数里的 %r 不是数字"
+                                           % (i, part)) from None
+                if not math.isfinite(v):
+                    raise LaneMappingError("--y 的第 %d 个参数里的 %r 不是有限数字"
+                                           % (i, part))
+                if v < 0.0:
+                    raise LaneMappingError("--y 的第 %d 个参数里的 %r 不能为负"
+                                           % (i, part))
+                out.append(v)
+        elif _is_num(item):
+            v = float(item)
+            if v < 0.0:
+                raise LaneMappingError("--y 的第 %d 个高度 %r 不能为负" % (i, item))
+            out.append(v)
+        else:
+            raise LaneMappingError("--y 的第 %d 个高度不是有限数字（%r）" % (i, item))
+    if not out:
+        raise LaneMappingError("--y 至少要给一个非负高度（如 1.85 或 1.85,3.40）")
+    return tuple(out)

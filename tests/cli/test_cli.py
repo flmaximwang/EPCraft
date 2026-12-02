@@ -100,6 +100,10 @@ def test_parser_hierarchy():
         (["lanes", "lane-label", "f.vectorcraft"], "lanes", "lane-label", "cmd_lane_label"),
         (["lanes", "label-targets", "f.vectorcraft"], "lanes", "label-targets",
          "cmd_label_targets"),
+        (["lanes", "snap-anchors", "f.vectorcraft", "--targets", "2"], "lanes",
+         "snap-anchors", "cmd_snap_anchors"),
+        (["lanes", "add-target", "f.vectorcraft", "--y", "1.85"], "lanes",
+         "add-target", "cmd_add_target"),
         (["transform", "marker-band-detect", "f.vectorcraft"], "transform", "marker-band-detect",
          "cmd_marker_band_detect"),
         (["transform", "sample-band-detect", "f.vectorcraft"], "transform", "sample-band-detect",
@@ -144,6 +148,31 @@ def test_parser_hierarchy():
     a = ap.parse_args(["lanes", "label-targets", "f.vectorcraft",
                        "--target-heights-cm", "1.2,3.0,4.8", "--port", "7800"])
     assert a.target_heights_cm == "1.2,3.0,4.8" and a.port == 7800 and a.doc == "f.vectorcraft"
+
+    # lanes snap-anchors：--targets 必填（argparse 用法错误）；--target-heights-cm 可选，
+    # 缺省 None 表示「读 lane targets 画布上的目标行」。
+    a = ap.parse_args(["lanes", "snap-anchors", "f.vectorcraft", "--targets", "1-2"])
+    assert a.targets == "1-2" and a.target_heights_cm is None and a.doc == "f.vectorcraft"
+    assert a.port == vc_control.DEFAULT_PORT
+    a = ap.parse_args(["lanes", "snap-anchors", "f.vectorcraft", "--targets", "2",
+                       "--target-heights-cm", "1.2,3.0,4.8", "--port", "7802"])
+    assert a.target_heights_cm == "1.2,3.0,4.8" and a.port == 7802
+    err = io.StringIO()
+    with contextlib.redirect_stderr(err):
+        try:
+            ap.parse_args(["lanes", "snap-anchors", "f.vectorcraft"])
+        except SystemExit as e:
+            assert e.code == 2, e.code
+        else:
+            raise AssertionError("snap-anchors 缺 --targets 却通过了")
+    assert "--targets" in err.getvalue(), err.getvalue()
+
+    # lanes add-target：--y 可缺省（读画布新增线）、可重复（追加成列表）。
+    a = ap.parse_args(["lanes", "add-target", "f.vectorcraft"])
+    assert a.y is None and a.doc == "f.vectorcraft" and a.port == vc_control.DEFAULT_PORT
+    a = ap.parse_args(["lanes", "add-target", "f.vectorcraft", "--y", "1.85",
+                       "--y", "3.40", "--port", "7803"])
+    assert a.y == ["1.85", "3.40"] and a.port == 7803
     a = ap.parse_args(["transform", "marker-band-detect", "f.vectorcraft"])
     assert a.lane is None and a.markers is None and a.preset is None
     # 检峰边距：缺省 None（= 沿用 ep-meta / 常量，解析成 None 才能区分「显式给 0」）
@@ -268,6 +297,31 @@ def test_export_import_dispatch():
             else:
                 raise AssertionError("%r 缺参数却通过了" % (argv,))
         assert flag in err.getvalue(), (argv, err.getvalue())
+
+
+def test_lane_target_dispatch():
+    """lanes snap-anchors / add-target 把参数原样转交给 stage 处理函数（不连 app、不做校验）。"""
+    from epcraft.cli import stages as stage_cli
+    seen = {}
+    orig = stage_cli.cmd_snap_anchors, stage_cli.cmd_add_target
+    stage_cli.cmd_snap_anchors = lambda a: (seen.update(snap=vars(a)) or 0)
+    stage_cli.cmd_add_target = lambda a: (seen.update(add=vars(a)) or 0)
+    try:
+        rc, _o, err = _run(["lanes", "snap-anchors", "f.vectorcraft", "--targets", "2",
+                            "--target-heights-cm", "1.2,3.0,4.8", "--port", "7802"])
+        assert rc == 0, err
+        assert seen["snap"]["doc"] == "f.vectorcraft"
+        assert seen["snap"]["targets"] == "2"
+        assert seen["snap"]["target_heights_cm"] == "1.2,3.0,4.8"
+        assert seen["snap"]["port"] == 7802
+
+        rc, _o, err = _run(["lanes", "add-target", "f.vectorcraft",
+                            "--y", "1.85", "--y", "3.40", "--port", "7803"])
+        assert rc == 0, err
+        assert seen["add"]["doc"] == "f.vectorcraft"
+        assert seen["add"]["y"] == ["1.85", "3.40"] and seen["add"]["port"] == 7803
+    finally:
+        stage_cli.cmd_snap_anchors, stage_cli.cmd_add_target = orig
 
 
 def test_error_boundary():

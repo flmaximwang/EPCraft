@@ -688,6 +688,177 @@ def cmd_label_targets(args):
     return 0
 
 
+# ================================================================ lanes snap-anchors / add-target
+
+def _target_draft(document, model, explicit):
+    """`--target-heights-cm` 给了走显式行，否则从 `02 - Lanes` 的 target 1…K 读取。"""
+    if explicit is not None:
+        return lane_targets.read_explicit_rows(document, model, explicit)
+    return lane_targets.read_rows(document, model)
+
+
+def cmd_snap_anchors(args):
+    """`epcraft lanes snap-anchors DOC --targets SPEC [--target-heights-cm …]`。
+
+    只把 `--targets` 点名的**第 j 个源锚点**沿修改前的原折线贴到目标行 `y_j`：其它锚点、
+    `trimmed` / `analysis`、`03 - Transformation` 与 `ep-meta.transform` 一个都不动。
+    校验全部先于落盘（源 y 严格递增、胶面边界、切片宽度、相交、四边形非退化）。
+    """
+    path = wdoc.require_path(args.doc, "lanes snap-anchors")
+    port = int(getattr(args, "port", vc_control.DEFAULT_PORT))
+    ctx = live(path, port)
+    document, model, meta = ctx["document"], ctx["model"], ctx["model"]["meta"]
+    _warning_lines(ctx["notes"])
+    if not lane_mapping.has_mapping(meta):
+        raise RuntimeError(
+            "这个工程还没有目标行映射（ep-meta.lane_mapping）—— 先跑 "
+            "`epcraft canvas crop-to-lanes %s --anchor-count K --rebuild-lane-anchors`，"
+            "或 `epcraft lanes lane-position %s --anchor-count K` 启用目标行"
+            % (path, path))
+    mapping = lane_mapping.mapping_of(meta)
+    k = mapping["anchor_count"]
+    try:
+        targets = lane_mapping.parse_target_ordinals(getattr(args, "targets", None), k)
+    except lane_mapping.LaneMappingError as e:
+        raise RuntimeError("目标行参数有误（什么都没动）：\n- %s" % e) from None
+    explicit = lane_mapping.parse_target_heights(getattr(args, "target_heights_cm", None))
+    try:
+        draft = _target_draft(document, model, explicit)
+    except lane_targets.LaneTargetError as e:
+        raise RuntimeError("读取 02 - Lanes 的目标行失败（什么都没动）：\n- %s" % e) from None
+    rows = list(draft.rows_cm)
+    ppc = _source_ppc(model, ctx["png"])
+    try:
+        lane_mapping.check_targets(rows, k, "lane targets")
+        lane_mapping.check_output_grid(rows, ppc)
+    except lane_mapping.LaneMappingError as e:
+        raise RuntimeError("目标行不成立（什么都没动）：\n- %s" % e) from None
+
+    W, H = float(model["gel"]["width_cm"]), float(model["gel"]["height_cm"])
+    try:
+        new_seps = lane_mapping.snap_separators_to_targets(
+            wb.exact_geometry(document)["separators"], rows, targets,
+            width_cm=W, height_cm=H)
+    except lane_mapping.LaneMappingError as e:
+        raise RuntimeError("锚点对齐目标行失败（什么都没动）：\n- %s" % e) from None
+    new_seps = _validate_seps(new_seps, model, anchor_count=k)
+
+    lanes = _lanes_from_seps(new_seps)
+    for lane, old in zip(lanes, model["lanes"]):
+        lane["trimmed"] = bool(old.get("trimmed"))
+    prev_rows = list(mapping["target_y_cm"])
+    next_mapping = dict(mapping, target_y_cm=rows)
+    next_model = dict(model, lanes=lanes, meta=dict(meta, lane_mapping=next_mapping))
+
+    gx, gy = vc_file.doc_origin(document)
+    ops = _lanes_reflow_ops(document, next_model, rows)
+    ops += lane_targets.standardize_ops(document, next_model, draft)
+    ops += _separator_ops(document, new_seps, gx, gy)
+    patch = {"prev_centres_cm": [round((ln["left_cm"] + ln["right_cm"]) / 2.0, 4) for ln in lanes],
+             "lane_geometry": {"edges": [[round(sep[0][0], 4), round(sep[-1][0], 4)]
+                                         for sep in new_seps]}}
+    if prev_rows != rows:
+        patch["lane_mapping"] = next_mapping
+    ops += meta_patch(ctx, patch)
+    did_commit = bool(ops)
+    if did_commit:
+        commit(ctx, ops, path, "epcraft snap-anchors")
+    aux = _sync_target_labels_and_guides(ctx, path, next_model, rows,
+                                         prev_rows=prev_rows, did_commit=did_commit)
+    if not ops and not aux:
+        print("[i] 源锚点已经贴在这几条目标行上了（0 个改动）")
+        return 0
+    print("[i] 源锚点已贴合目标行：%s（目标高度 %s cm）"
+          % ("、".join("第 %d 行" % j for j in targets),
+             "、".join("%.4f" % rows[j - 1] for j in targets)))
+    print("[i] 其余源锚点 / lanes 分隔线形状保持不变；03 - Transformation 未动")
+    return 0
+
+
+def cmd_add_target(args):
+    """`epcraft lanes add-target DOC [--y Y[,Y2…]]`：插入新目标行而不重采样已有源锚点。"""
+    path = wdoc.require_path(args.doc, "lanes add-target")
+    port = int(getattr(args, "port", vc_control.DEFAULT_PORT))
+    ctx = live(path, port)
+    document, model, meta = ctx["document"], ctx["model"], ctx["model"]["meta"]
+    _warning_lines(ctx["notes"])
+    if not lane_mapping.has_mapping(meta):
+        raise RuntimeError(
+            "这个工程还没有目标行映射（ep-meta.lane_mapping）—— 先跑 "
+            "`epcraft canvas crop-to-lanes %s --anchor-count K --rebuild-lane-anchors`，"
+            "或 `epcraft lanes lane-position %s --anchor-count K` 启用目标行"
+            % (path, path))
+    mapping = lane_mapping.mapping_of(meta)
+    k = mapping["anchor_count"]
+    explicit = getattr(args, "y", None)
+    try:
+        if explicit is not None:
+            new_ys = lane_mapping.parse_new_target_heights(explicit)
+            extras = lane_targets.extra_target_lines(document, k)
+            if extras:
+                raise RuntimeError(
+                    "lane targets 图层已经有 %d 条未编号 / 重复水平线，不能和 --y 混用"
+                    "（什么都没动）—— 删掉画布多余线条后再传 --y，或直接不传 --y "
+                    "让命令读取画布新增线" % len(extras))
+            draft = lane_targets.read_rows(document, model)
+            base_rows = list(draft.rows_cm)
+        else:
+            draft, new_ys = lane_targets.read_rows_with_additions(document, model)
+            base_rows = list(draft.rows_cm)
+    except lane_mapping.LaneMappingError as e:
+        raise RuntimeError("新增目标高度有误（什么都没动）：\n- %s" % e) from None
+    except lane_targets.LaneTargetError as e:
+        raise RuntimeError("读取 02 - Lanes 的目标行失败（什么都没动）：\n- %s" % e) from None
+
+    W, H = float(model["gel"]["width_cm"]), float(model["gel"]["height_cm"])
+    ppc = _source_ppc(model, ctx["png"])
+    try:
+        new_seps, next_rows = lane_mapping.insert_targets_into_separators(
+            wb.exact_geometry(document)["separators"], base_rows, new_ys,
+            width_cm=W, height_cm=H)
+    except lane_mapping.LaneMappingError as e:
+        raise RuntimeError("新增目标行不成立（什么都没动）：\n- %s" % e) from None
+    next_k = k + len(new_ys)
+    try:
+        lane_mapping.check_output_grid(next_rows, ppc)
+    except lane_mapping.LaneMappingError as e:
+        raise RuntimeError("新增后的目标行装不进输出网格（什么都没动）：\n- %s" % e) from None
+    new_seps = _validate_seps(new_seps, model, anchor_count=next_k)
+
+    lanes = _lanes_from_seps(new_seps)
+    for lane, old in zip(lanes, model["lanes"]):
+        lane["trimmed"] = bool(old.get("trimmed"))
+    rows = list(next_rows)
+    prev_rows = list(mapping["target_y_cm"])
+    next_mapping = dict(mapping, anchor_count=next_k, target_y_cm=rows)
+    next_model = dict(model, lanes=lanes, meta=dict(meta, lane_mapping=next_mapping))
+
+    gx, gy = vc_file.doc_origin(document)
+    ops = _lanes_reflow_ops(document, next_model, rows)
+    ops += lane_targets.sync_target_ops(document, next_model, rows, gx=gx, gy=gy,
+                                        prune_extra=True)
+    ops += _separator_ops(document, new_seps, gx, gy)
+    patch = {"prev_centres_cm": [round((ln["left_cm"] + ln["right_cm"]) / 2.0, 4) for ln in lanes],
+             "lane_geometry": {"edges": [[round(sep[0][0], 4), round(sep[-1][0], 4)]
+                                         for sep in new_seps]},
+             "lane_mapping": next_mapping}
+    ops += meta_patch(ctx, patch)
+    did_commit = bool(ops)
+    if did_commit:
+        commit(ctx, ops, path, "epcraft add-target")
+    aux = _sync_target_labels_and_guides(ctx, path, next_model, rows, prev_rows=prev_rows,
+                                         did_commit=did_commit)
+    if not ops and not aux:
+        print("[i] 目标行已经是这样了（0 个改动）")
+        return 0
+    print("[i] 目标行：K = %d → %d（新增 %s cm）；已有源锚点一个都没动"
+          % (k, next_k, "、".join("%.4f" % y for y in new_ys)))
+    print("[i] 目标高度 %s cm；target / label 已按新顺序重编号并转 guide"
+          % "、".join("%.4f" % v for v in rows))
+    print("下一步：epcraft canvas lanes-to-transform %s" % path)
+    return 0
+
+
 # ================================================================ lane-position
 
 def _positions_spec(value):

@@ -13,6 +13,8 @@
     lanes lane-position           workflow.workbench.cmd_lane_position
     lanes lane-label              workflow.workbench.cmd_lane_label
     lanes label-targets           workflow.workbench.cmd_label_targets
+    lanes snap-anchors            workflow.workbench.cmd_snap_anchors    （只把指定序号的源锚点贴到目标行）
+    lanes add-target              workflow.workbench.cmd_add_target     （保留已有源锚点插入新目标行）
     canvas lanes-to-transform     workflow.workbench.cmd_lanes_to_transform （分段单应拉直 → 03 - Transformation）
     transform marker-band-detect  workflow.workbench.cmd_marker_band_detect
     transform sample-band-detect  workflow.workbench.cmd_sample_band_detect
@@ -28,16 +30,17 @@ from ..workflow.detect import cmd_crop_detect
 from ..workflow.export import cmd_export, cmd_import
 from ..workflow.pipeline import cmd_pipeline
 from ..workflow.transitions import cmd_transform_to_figure, cmd_transform_to_profile
-from ..workflow.workbench import (cmd_crop_to_lanes, cmd_label_targets, cmd_lane_label,
-                                  cmd_lane_position, cmd_lanes_targets_watch,
-                                  cmd_lanes_to_transform,
-                                  cmd_marker_band_detect, cmd_sample_band_detect)
+from ..workflow.workbench import (cmd_add_target, cmd_crop_to_lanes, cmd_label_targets,
+                                  cmd_lane_label, cmd_lane_position, cmd_lanes_targets_watch,
+                                  cmd_lanes_to_transform, cmd_marker_band_detect,
+                                  cmd_sample_band_detect, cmd_snap_anchors)
 
 
 __all__ = (
     "cmd_init_canvas", "cmd_img_to_crop", "cmd_crop_to_lanes", "cmd_lanes_to_transform",
     "cmd_transform_to_profile", "cmd_transform_to_figure", "cmd_crop_detect",
     "cmd_lane_position", "cmd_lane_label", "cmd_lanes_targets_watch", "cmd_label_targets",
+    "cmd_snap_anchors", "cmd_add_target",
     "cmd_marker_band_detect", "cmd_sample_band_detect",
     "cmd_export", "cmd_import", "cmd_pipeline",
 )

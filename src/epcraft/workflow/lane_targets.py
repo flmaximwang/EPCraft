@@ -69,10 +69,10 @@ class TargetDraft:
     anchor_count: int
     rows_cm: Tuple[float, ...]
     paths: Tuple[Optional[Dict[str, Any]], ...]
-    canonical: Tuple[bool, ...]
-    origin_pt: Tuple[float, float]
-    layer_id: Optional[str]
-    missing: Tuple[int, ...]
+    canonical: Tuple[bool, ...] = ()
+    origin_pt: Tuple[float, float] = (0.0, 0.0)
+    layer_id: Optional[str] = None
+    missing: Tuple[int, ...] = ()
 
     def row_by_ordinal(self, ordinal: int) -> float:
         return self.rows_cm[ordinal - 1]
@@ -264,6 +264,107 @@ def read_for_commit(document: Dict[str, Any], model: Dict[str, Any], *,
     return read_rows(document, model, anchor_count=anchor_count)
 
 
+def extra_target_lines(document: Dict[str, Any],
+                       anchor_count: int) -> List[Dict[str, Any]]:
+    """``lane targets`` 里不算原 ``1..K`` 的线（未编号 / 越界 / 同编号重复）。
+
+    重复编号会返回**该编号的全部节点**（不只多出来的那条），调用方据此知道这一行
+    有歧义、需要用户确认或按 `target_y_cm` 就近挑选，而不是悄悄丢掉一条。
+    """
+    k = lane_mapping.check_anchor_count(anchor_count)
+    items = [(node, _ordinal(node.get("name"), TARGET_PREFIX))
+             for node in _children(document, TARGET_LAYER)]
+    counts: Dict[int, int] = {}
+    for _node, ordinal in items:
+        if ordinal is not None:
+            counts[ordinal] = counts.get(ordinal, 0) + 1
+    out: List[Dict[str, Any]] = []
+    for node, ordinal in items:
+        if (ordinal is None or ordinal < 1 or ordinal > k
+                or counts.get(ordinal, 0) > 1):
+            out.append(node)
+    return out
+
+
+def read_rows_with_additions(document: Dict[str, Any],
+                             model: Dict[str, Any]) -> Tuple[TargetDraft, Tuple[float, ...]]:
+    """``add-target`` 的无 ``--y`` 路径：读原 ``1..K`` 行，其余水平线当新增行。
+
+    扫描 ``lane targets`` 全部子对象：每条都必须是 2 锚点水平开放路径。编号
+    ``1..K`` 各至少一条；同编号多条时选最接近 ``lane_mapping.target_y_cm[j-1]``
+    的一条（保持编号契约），其余副本、未编号路径、``> K`` 路径的 y（cm）作为
+    ``extras`` 返回。没有任何新增线 → 拒绝并提示画线或传 ``--y``。
+    """
+    m = _mapping(model)
+    if m is None:
+        raise LaneTargetError("文档没有 target-rows 映射；先跑 canvas crop-to-lanes --anchor-count")
+    k = int(m["anchor_count"])
+    prev_rows = [float(v) for v in m["target_y_cm"]]
+    gx, gy = _origin(document, model)
+    nodes = _children(document, TARGET_LAYER)
+    if not nodes:
+        _check_ordinals({}, k, TARGET_LAYER)                # 与 read_rows 同样点名缺线
+    errs: List[str] = []
+    numbered: Dict[int, List[Tuple[float, Dict[str, Any]]]] = {}
+    extras: List[float] = []
+    for node in nodes:
+        try:
+            y0, y1 = _line_y(node)
+        except LaneTargetError as e:
+            errs.append(str(e))
+            continue
+        if abs(y0 - y1) > SLANT_TOL_PT:
+            errs.append("%r 倾斜（y %.6f → %.6f，差 %.6f pt > %.0e）；"
+                        "新增线请拖成水平线" % (node.get("name"), y0, y1,
+                                                 abs(y0 - y1), SLANT_TOL_PT))
+            continue
+        y_cm = (y0 - gy) / vc_file.PT_PER_CM
+        ordinal = _ordinal(node.get("name"), TARGET_PREFIX)
+        if ordinal is None or ordinal < 1 or ordinal > k:
+            extras.append(y_cm)
+        else:
+            numbered.setdefault(ordinal, []).append((y_cm, node))
+    if errs:
+        raise LaneTargetError("%s 图层里有 %d 条线不能用作目标线（什么都没动）：\n- %s"
+                              % (TARGET_LAYER, len(errs), "\n- ".join(errs)))
+    base_rows: List[float] = []
+    base_paths: List[Optional[Dict[str, Any]]] = []
+    for j in range(1, k + 1):
+        found = numbered.get(j)
+        if not found:
+            errs.append("02 - Lanes 的 %s 图层缺第 %d 行（共 %d 行）；"
+                        "新增线请保留原有 target 1…%d" % (TARGET_LAYER, j, k, k))
+            base_rows.append(0.0)
+            base_paths.append(None)
+            continue
+        if len(found) == 1:
+            y_cm, node = found[0]
+        else:
+            want = prev_rows[j - 1]
+            pick = min(found, key=lambda item: abs(item[0] - want))
+            y_cm, node = pick
+            for item in found:
+                if item is not pick:
+                    extras.append(item[0])
+        base_rows.append(y_cm)
+        base_paths.append(node)
+    if errs:
+        raise LaneTargetError("%s 图层里有 %d 行不满足要求（什么都没动）：\n- %s"
+                              % (TARGET_LAYER, len(errs), "\n- ".join(errs)))
+    try:
+        base_rows = lane_mapping.check_targets(base_rows, k, TARGET_LAYER)
+    except lane_mapping.LaneMappingError as e:
+        raise LaneTargetError(str(e)) from None
+    if not extras:
+        raise LaneTargetError("%s 图层里没有看到新增的水平线（当前共 %d 条）；"
+                              "请在画布新增一条水平线，或传 --y Y" % (TARGET_LAYER, k))
+    return (TargetDraft(anchor_count=k, rows_cm=tuple(base_rows),
+                        paths=tuple(base_paths), canonical=tuple(False for _ in range(k)),
+                        origin_pt=(gx, gy), layer_id=_layer_id(document, TARGET_LAYER),
+                        missing=()),
+            tuple(sorted(extras)))
+
+
 # ---------------------------------------------------------------- 生成 / 标准化
 
 def label_text(ordinal: int, row_cm: float = 0.0) -> str:
@@ -405,11 +506,13 @@ def standardize_ops(document: Dict[str, Any], model: Dict[str, Any], draft: Targ
 
 
 def sync_target_ops(document: Dict[str, Any], model: Dict[str, Any], rows: Sequence[float], *,
-                    gx: Optional[float] = None, gy: Optional[float] = None) -> List[Dict[str, Any]]:
+                    gx: Optional[float] = None, gy: Optional[float] = None,
+                    prune_extra: bool = False) -> List[Dict[str, Any]]:
     """把 ``02 - Lanes`` 的 ``lane targets`` 同步到 ``rows``（全宽水平线，0-op 幂等）。
 
     编号是唯一契约：删除编号 ``< 1`` / ``> K`` 的残留线；同编号重复、形状不是
-    2 锚点开放线时删旧重建；几何未变时什么都不发。
+    2 锚点开放线时删旧重建；几何未变时什么都不发。``prune_extra=True`` 时连
+    未编号的用户画线也删掉（``add-target`` 已把它们提升成 ``target 1..K+M``）。
     """
     rows = tuple(float(v) for v in rows)
     if gx is None or gy is None:
@@ -420,6 +523,8 @@ def sync_target_ops(document: Dict[str, Any], model: Dict[str, Any], rows: Seque
     for node in _children(document, TARGET_LAYER):
         ordinal = _ordinal(node.get("name"), TARGET_PREFIX)
         if ordinal is None:
+            if prune_extra:
+                ops.append({"op": "delete", "id": node["id"]})
             continue
         if ordinal < 1 or ordinal > k:
             ops.append({"op": "delete", "id": node["id"]})
@@ -761,6 +866,7 @@ def install_labels(client: vc_control.Client, path: str, *, save: bool = True) -
 __all__ = [
     "TARGET_LAYER", "LABEL_LAYER", "HIGHLIGHT_LAYER", "TARGET_PREFIX", "LABEL_PREFIX",
     "LaneTargetError", "TargetDraft", "read_rows", "read_explicit_rows", "read_for_commit",
+    "extra_target_lines", "read_rows_with_additions",
     "target_rows", "target_nodes", "target_line_points", "target_specs", "label_specs",
     "write_targets", "standardize_ops", "sync_target_ops", "label_ops", "ensure_layers",
     "source_anchor_points",

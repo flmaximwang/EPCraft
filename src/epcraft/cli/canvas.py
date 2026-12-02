@@ -9,7 +9,7 @@
     epcraft pipeline TARGET [--out] [--mode] [--entry]
     epcraft canvas {init-canvas,img-to-crop,crop-to-lanes,lanes-to-transform,transform-to-figure,transform-to-profile}
     epcraft crop {detect,probe}
-    epcraft lanes {lane-position,targets-watch,label-targets,lane-label}
+    epcraft lanes {lane-position,targets-watch,label-targets,snap-anchors,add-target,lane-label}
     epcraft transform {marker-band-detect,sample-band-detect}
     epcraft profile / epcraft figure      空组，为后续扩展留位置
     epcraft export DOC --canvas {crop,lanes,transform,profile,figure,all} [--format png|json]
@@ -196,6 +196,24 @@ def add_commands(sub, probe=None):
                         "缺省从 02 - Lanes 上拖动的 target 1…K 读取")
     _port(p)
     p.set_defaults(func=stages.cmd_label_targets)
+    p = lns.add_parser("snap-anchors",
+                       help="只把指定序号的源锚点沿原折线贴到目标行，其余锚点一动不动")
+    p.add_argument("doc", help="fig.vectorcraft（必须已启用 ep-meta.lane_mapping）")
+    p.add_argument("--targets", required=True, metavar="SPEC",
+                   help="1 起的目标行序号：2、2,4 或 2-4,6（必填；越界整组拒绝）")
+    p.add_argument("--target-heights-cm", default=None, metavar="Y1,…,YK",
+                   help="本次的目标行高度（cm，K 个，如 1.8840,3.5300,5.1760）；"
+                        "缺省从 02 - Lanes 的 target 1…K 读取")
+    _port(p)
+    p.set_defaults(func=stages.cmd_snap_anchors)
+    p = lns.add_parser("add-target",
+                       help="在不动任何已有源锚点的前提下插入新目标行（--y 或读取画布新增线）")
+    p.add_argument("doc", help="fig.vectorcraft（必须已启用 ep-meta.lane_mapping）")
+    p.add_argument("--y", action="append", default=None, metavar="Y[,Y2…]",
+                   help="新增目标高度（cm），可重复或逗号分隔；省略则读取 02 - Lanes 上"
+                        "新画的水平线（与未编号 / 重复线互斥）")
+    _port(p)
+    p.set_defaults(func=stages.cmd_add_target)
     p = lns.add_parser("lane-label", help="同步泳道数字 / 名称 / trimmed 标记（不动分隔线）")
     p.add_argument("doc", help="fig.vectorcraft")
     p.add_argument("--lanes", help="泳道名配置 JSON")

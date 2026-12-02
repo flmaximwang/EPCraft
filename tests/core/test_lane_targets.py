@@ -332,6 +332,158 @@ def test_label_ops_idempotent_and_moves_text_y():
            "重建到新 y：%r" % made2)
 
 
+# ---------------------------------------------------------------- 新增：读新增线 / 清理
+
+def _target_layer(b):
+    return vc_file.layer_by_name(b["top"]["document"], lt.TARGET_LAYER)
+
+
+def _add_line(b, model, name, row):
+    """往 ``lane targets`` 追加一条水平线（模拟用户在画布上新画 / 复制）。"""
+    node = vc_file.polyline(b, name, lt.target_line_points(model, GX, GY, row),
+                            lt.TARGET_RGB, lt.TARGET_WIDTH)
+    vc_file.lay_children(_target_layer(b)).append(node)
+    return node
+
+
+def _expect_target_error(fn, *needles):
+    try:
+        fn()
+    except lt.LaneTargetError as e:
+        text = str(e)
+        for needle in needles:
+            _check(needle in text, "错误消息缺 %r：%s" % (needle, text))
+        return e
+    raise AssertionError("应当抛 LaneTargetError")
+
+
+def _approx(a, b, tol=1e-9):
+    _check(abs(a - b) <= tol, "%r != %r" % (a, b))
+
+
+def test_extra_target_lines_unnumbered_out_of_range_and_duplicates():
+    b, model = _builder()
+    doc = b["top"]["document"]
+    normal = lt.target_nodes(doc)
+    unnamed = _add_line(b, model, "Path 1", 4.5)
+    zero = _add_line(b, model, "target 0", 0.1)
+    six = _add_line(b, model, "target 6", 5.5)
+    dup2 = _add_line(b, model, "target 2", ROWS[1] + 0.5)
+    got = {n["id"] for n in lt.extra_target_lines(doc, 5)}
+    _check(got == {unnamed["id"], zero["id"], six["id"],
+                   normal[2]["id"], dup2["id"]},
+           "未编号 / 越界 / 重复编号（两条都算）都要列出：%r" % got)
+    _check(lt.extra_target_lines(doc, 5) ==
+           [n for n in vc_file.lay_children(_target_layer(b)) if n["id"] in got],
+           "返回顺序按图层子对象顺序")
+    clean_b, _clean_model = _builder()
+    _check(lt.extra_target_lines(clean_b["top"]["document"], 5) == [], "干净文档没有多余线")
+
+
+def test_read_rows_with_additions_unnamed_and_k_plus_one():
+    b, model = _builder()
+    doc = b["top"]["document"]
+    _add_line(b, model, "Path 1", 4.5)
+    _add_line(b, model, "target 6", 5.5)
+    d, extras = lt.read_rows_with_additions(doc, model)
+    _check(d.anchor_count == 5 and d.complete, "应完整读到 K=5")
+    for got, want in zip(d.rows_cm, ROWS):
+        _approx(got, want)
+    _check(tuple(p["id"] for p in d.paths) ==
+           tuple(lt.target_nodes(doc)[j]["id"] for j in range(1, 6)),
+           "原 1..K 的 path 按编号返回")
+    _check(len(extras) == 2, "两条新增线：%r" % (extras,))
+    _approx(extras[0], 4.5)
+    _approx(extras[1], 5.5)
+    _check(d.origin_pt == (GX, GY), "origin 取自 model.frame")
+
+
+def test_read_rows_with_additions_duplicate_picks_closest_to_committed():
+    b, model = _builder()
+    doc = b["top"]["document"]
+    original = lt.target_nodes(doc)[2]
+    dup = _add_line(b, model, "target 2", ROWS[1] + 0.5)
+    d, extras = lt.read_rows_with_additions(doc, model)
+    _check(d.paths[1]["id"] == original["id"], "离 committed 最近的应保留为原 target 2")
+    _check(len(extras) == 1, "剩余副本算新增：%r" % (extras,))
+    _approx(extras[0], ROWS[1] + 0.5)
+
+    # 原 target 2 被拖走，副本正好落在 committed 上 → 副本胜出
+    b, model = _builder()
+    doc = b["top"]["document"]
+    moved = lt.target_nodes(doc)[2]
+    for a in moved["kind"]["path"]["subpaths"][0]["anchors"]:
+        a["p"][1] += 0.5 * PT
+    dup = _add_line(b, model, "target 2", ROWS[1])
+    d, extras = lt.read_rows_with_additions(doc, model)
+    _check(d.paths[1]["id"] == dup["id"], "committed 高度上的副本应保留为原 target 2")
+    _approx(d.rows_cm[1], ROWS[1])
+    _check(len(extras) == 1 and abs(extras[0] - (ROWS[1] + 0.5)) < 1e-9,
+           "被拖走的旧线算新增：%r" % (extras,))
+
+
+def test_read_rows_with_additions_rejects_slant_and_bad_shape():
+    b, model = _builder(slant={2: 0.01})
+    _expect_target_error(lambda: lt.read_rows_with_additions(b["top"]["document"], model),
+                         "倾斜", "target 2")
+
+    b, model = _builder(slant={2: 0.01})
+    _add_line(b, model, "Path 1", ROWS[2])
+    bad = vc_file.polyline(b, "Path 2", [[GX, GY + 1.0], [GX + 10.0, GY + 2.0],
+                                         [GX + 20.0, GY + 3.0]],
+                           lt.TARGET_RGB, lt.TARGET_WIDTH)
+    vc_file.lay_children(_target_layer(b)).append(bad)
+    e = _expect_target_error(lambda: lt.read_rows_with_additions(b["top"]["document"], model),
+                             "倾斜", "target 2", "2 锚点开放线", "2 条线")
+    _check("Path 2" in str(e), "形状错误要点名节点：%s" % e)
+
+
+def test_read_rows_with_additions_missing_empty_and_no_extras():
+    b, model = _builder(missing={3})
+    _expect_target_error(lambda: lt.read_rows_with_additions(b["top"]["document"], model),
+                         "缺第 3 行", "共 5 行")
+
+    b, model = _builder()
+    vc_file.lay_children(_target_layer(b)).clear()
+    _expect_target_error(lambda: lt.read_rows_with_additions(b["top"]["document"], model),
+                         "缺第 1、2、3、4、5 行", "K=5")
+
+    b, model = _builder()
+    _expect_target_error(lambda: lt.read_rows_with_additions(b["top"]["document"], model),
+                         "没有看到新增的水平线", "传 --y")
+
+    b, model = _builder()
+    model = {"gel": model["gel"], "frame": model["frame"]}
+    _expect_target_error(lambda: lt.read_rows_with_additions(b["top"]["document"], model),
+                         "没有 target-rows 映射")
+
+
+def test_read_rows_with_additions_rejects_non_increasing_base_rows():
+    b, model = _builder()
+    doc = b["top"]["document"]
+    nodes = lt.target_nodes(doc)
+    for j, row in ((1, ROWS[1]), (2, ROWS[0])):
+        for a in nodes[j]["kind"]["path"]["subpaths"][0]["anchors"]:
+            a["p"][1] = GY + PT * row
+    _expect_target_error(lambda: lt.read_rows_with_additions(doc, model),
+                         "lane targets 必须严格递增", "第 1→2")
+
+
+def test_sync_target_ops_prune_extra_only_when_asked():
+    b, model = _builder()
+    doc = b["top"]["document"]
+    unnamed = _add_line(b, model, "Path 1", 4.5)
+    zero = _add_line(b, model, "target 0", 0.1)
+    ops = lt.sync_target_ops(doc, model, ROWS)
+    _check([o["id"] for o in ops] == [zero["id"]], "默认只删越界编号：%r" % ops)
+    _check(unnamed["id"] not in {o["id"] for o in ops}, "默认可保留未编号线")
+
+    ops = lt.sync_target_ops(doc, model, ROWS, prune_extra=True)
+    _check({o["id"] for o in ops} == {unnamed["id"], zero["id"]},
+           "prune_extra=True 连未编号线一起删：%r" % ops)
+    _check(all(o["op"] == "delete" for o in ops), "只发 delete")
+
+
 def run():
     n = 0
     for name, fn in sorted(globals().items()):

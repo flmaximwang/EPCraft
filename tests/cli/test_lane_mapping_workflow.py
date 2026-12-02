@@ -1,5 +1,6 @@
 """ep-7mo.5：新文档默认 K=3、普通重跑 0 改动、旧工程显式迁移（就地重采样 + 目标行）。"""
 import argparse
+import copy
 import json
 import tempfile
 from pathlib import Path
@@ -505,6 +506,48 @@ def _drag_target(document_json, ordinal, dy_cm, dx_pt=0.0):
         anchor["p"][1] = float(anchor["p"][1]) + dy_cm * fwb.PT
 
 
+def _add_canvas_line(document_json, name, y_cm, dx_pt=0.0):
+    """在 lane targets 图层手画一条全宽水平线（普通路径，不是 guide），返回该节点。"""
+    layer = vc_file.layer_by_name(document_json, "lane targets")
+    kids = vc_file.lay_children(layer)
+    node = copy.deepcopy(kids[0])
+    node["id"] = max(int(n["id"]) for _layer, n in vc_file.walk(document_json)) + 1
+    node["name"] = name
+    node["kind"].pop("guide", None)
+    gx, gy = vc_file.doc_origin(document_json)
+    width = float(fwb.exact_geometry(document_json)["width_cm"]) * fwb.PT
+    node["kind"]["path"]["subpaths"] = [{"anchors": [
+        {"p": [gx + dx_pt, gy + y_cm * fwb.PT]},
+        {"p": [gx + width + dx_pt, gy + y_cm * fwb.PT]}], "closed": False}]
+    kids.append(node)
+    return node
+
+
+def _move_separator_anchor(document_json, index, ordinal, dx_cm=0.0, y_cm=None):
+    """把第 index 条分隔线（0 起）的第 ordinal 个锚点水平挪 dx_cm / 竖直放到 y_cm。"""
+    sep = vc_file.lay_children(vc_file.layer_by_name(document_json, "lanes"))[index]
+    anchor = sep["kind"]["path"]["subpaths"][0]["anchors"][ordinal - 1]
+    gx, gy = vc_file.doc_origin(document_json)
+    anchor["p"][0] = float(anchor["p"][0]) + dx_cm * fwb.PT
+    if y_cm is not None:
+        anchor["p"][1] = gy + y_cm * fwb.PT
+
+
+def _refuse(*argv):
+    """在模拟客户端上跑一条命令，返回 (status, stdout, stderr)（不做成功断言）。"""
+    tabs = _Tabs()
+    with patch.object(control, "listening", return_value=True), \
+            patch.object(control, "Client", return_value=tabs):
+        return _cli(*argv)
+
+
+def _transform_state(document_json):
+    """03 - Transformation 的图层内容 + ep-meta.transform（snap-anchors / add-target 都不许动）。"""
+    meta = document.load_meta(document_json)
+    return (_layer_snapshot(document_json, "transformed"),
+            json.dumps(meta.get("transform"), sort_keys=True))
+
+
 def test_label_targets_snaps_dragged_line_and_label_without_touching_downstream():
     """spec lanes-label-targets §3.1：拖 target 2（含水平漂移）→ 只规整 02 - Lanes。"""
     with tempfile.TemporaryDirectory() as directory:
@@ -634,6 +677,274 @@ def test_label_targets_legacy_without_mapping_is_rejected_with_zero_changes():
         assert "--rebuild-lane-anchors" in stderr and "lane-position" in stderr, stderr
         assert "0 个改动" not in stdout, stdout
         assert legacy.read_bytes() == before, "拒绝时什么都不写"
+
+
+# ---------------------------------------------------------------- snap-anchors
+
+def test_snap_anchors_moves_only_the_named_target_row():
+    with tempfile.TemporaryDirectory() as directory:
+        root = Path(directory)
+        doc, _photo, _preset, _tabs = _scene(root)
+
+        # 先把两条中间分隔线掰弯（竖直 y 不变，只有中间的 x 偏一点）
+        top, blobs = vc_file.read(doc)
+        document_json = top["document"]
+        _move_separator_anchor(document_json, 1, 2, dx_cm=0.45)
+        _move_separator_anchor(document_json, 2, 2, dx_cm=-0.35)
+        vc_file.write({"top": top, "blobs": blobs}, str(doc))
+
+        top, blobs = vc_file.read(doc)
+        document_json = top["document"]
+        meta_before = document.load_meta(document_json)
+        rows_before = list(lane_mapping.mapping_of(meta_before)["target_y_cm"])
+        seps_before = _seps(document_json)
+        seps_cm = fwb.exact_geometry(document_json)["separators"]
+        transform_before = _transform_state(document_json)
+
+        # 拖 target 2 往 +0.3 cm（故意带一点水平漂移：x 不参与目标行校验）
+        _drag_target(document_json, 2, 0.3, dx_pt=-2.5)
+        vc_file.write({"top": top, "blobs": blobs}, str(doc))
+
+        out = _run_cli("lanes", "snap-anchors", doc, "--targets", "2")
+        assert "第 2 行" in out, out
+        assert "%.4f" % (rows_before[1] + 0.3) in out, out
+
+        top, _blobs = vc_file.read(doc)
+        document_json = top["document"]
+        meta = document.load_meta(document_json)
+        mapping = lane_mapping.mapping_of(meta)
+        rows = mapping["target_y_cm"]
+        assert mapping["anchor_count"] == 3
+        assert rows[0] == rows_before[0] and rows[2] == rows_before[2]
+        assert abs(rows[1] - (rows_before[1] + 0.3)) < 1e-9, (rows, rows_before)
+
+        gx, gy = vc_file.doc_origin(document_json)
+        seps_after = _seps(document_json)
+        assert len(seps_after) == len(seps_before)
+        moved = 0
+        for i, (before, after) in enumerate(zip(seps_before, seps_after)):
+            assert len(after) == 3, i
+            # 非指定序号的锚点逐位相同；两端的锚点也一个都没动
+            assert after[0] == before[0], (i, after[0], before[0])
+            assert after[2] == before[2], (i, after[2], before[2])
+            assert abs(after[1][1] - (gy + rows[1] * fwb.PT)) < 1e-9, (i, after[1])
+            want_x = lane_mapping._x_at_clamped(seps_cm[i], rows[1], width_cm=W_CM)
+            assert abs(after[1][0] - (gx + want_x * fwb.PT)) < 1e-9, (i, after[1])
+            if after[1] != before[1]:
+                moved += 1
+        assert moved == len(seps_after), "每条分隔线都只挪了第 2 个锚点"
+
+        # 弯曲的那两条：x 是沿折线插值，而不是拉直的线性插值
+        curved = [i for i in (1, 2)
+                  if abs(seps_cm[i][1][0] - (seps_cm[i][0][0] + seps_cm[i][2][0]) / 2.0) > 0.01]
+        assert curved, seps_cm
+        for i in curved:
+            straight = (seps_before[i][0][0] + seps_before[i][2][0]) / 2.0
+            assert abs(seps_after[i][1][0] - straight) > 0.05 * fwb.PT, i
+
+        _assert_lane_targets(document_json, meta)
+        assert abs(mapping["target_y_cm"][1] - rows[1]) < 1e-9
+        assert _transform_state(document_json) == transform_before
+
+        # 幂等：重跑 0 个改动，文件一个字节都不变
+        once = doc.read_bytes()
+        out = _run_cli("lanes", "snap-anchors", doc, "--targets", "2")
+        assert "0 个改动" in out, out
+        assert doc.read_bytes() == once, "幂等重跑不应写文件"
+
+
+def test_snap_anchors_refuses_crossing_or_out_of_height_and_leaves_file_untouched():
+    with tempfile.TemporaryDirectory() as directory:
+        root = Path(directory)
+        doc, _photo, _preset, _tabs = _scene(root)
+        top, blobs = vc_file.read(doc)
+        document_json = top["document"]
+        _drag_target(document_json, 2, 1.9)          # 0.175 → 2.075 > 第 3 行（≈3.325）? 不，是压过第 3 行
+        vc_file.write({"top": top, "blobs": blobs}, str(doc))
+
+        before = doc.read_bytes()
+        status, stdout, stderr = _refuse("lanes", "snap-anchors", doc, "--targets", "2")
+        assert status == 2, (status, stdout, stderr)
+        assert "什么都没动" in stderr and "严格递增" in stderr, stderr
+        assert "0 个改动" not in stdout, stdout
+        assert doc.read_bytes() == before, "拒绝时什么都不写"
+
+    with tempfile.TemporaryDirectory() as directory:
+        root = Path(directory)
+        doc, _photo, _preset, _tabs = _scene(root)
+        before = doc.read_bytes()
+        # 第 2、3 行都顶到胶底 3.5 cm：行参本身递增，但锚点折线 y 会不严格递增
+        status, stdout, stderr = _refuse("lanes", "snap-anchors", doc,
+                                         "--targets", "2,3",
+                                         "--target-heights-cm", "0.2,3.55,3.6")
+        assert status == 2, (status, stdout, stderr)
+        assert "什么都没动" in stderr, stderr
+        assert doc.read_bytes() == before, "拒绝时什么都不写"
+
+
+# ---------------------------------------------------------------- add-target
+
+def test_add_target_with_explicit_y_keeps_existing_anchors_byte_exact():
+    with tempfile.TemporaryDirectory() as directory:
+        root = Path(directory)
+        doc, _photo, _preset, _tabs = _scene(root)
+        top, _blobs = vc_file.read(doc)
+        document_json = top["document"]
+        meta_before = document.load_meta(document_json)
+        rows_before = list(lane_mapping.mapping_of(meta_before)["target_y_cm"])
+        seps_before = _seps(document_json)
+        seps_cm = fwb.exact_geometry(document_json)["separators"]
+        transform_before = _transform_state(document_json)
+
+        out = _run_cli("lanes", "add-target", doc, "--y", "2.5")
+        assert "K = 3 → 4" in out, out
+        assert "2.5000" in out and "lanes-to-transform" in out, out
+
+        top, _blobs = vc_file.read(doc)
+        document_json = top["document"]
+        meta = document.load_meta(document_json)
+        mapping = lane_mapping.mapping_of(meta)
+        assert mapping["anchor_count"] == 4, mapping
+        rows = mapping["target_y_cm"]
+        assert rows == [rows_before[0], rows_before[1], 2.5, rows_before[2]], rows
+        assert len(rows) == 4
+
+        gx, gy = vc_file.doc_origin(document_json)
+        seps_after = _seps(document_json)
+        for i, (before, after) in enumerate(zip(seps_before, seps_after)):
+            assert len(after) == 4, (i, after)
+            # 老锚点原样保留：前两个位置不变，原第 3 个锚点顺位到第 4
+            assert after[0] == before[0], i
+            assert after[1] == before[1], i
+            assert after[3] == before[2], i
+            assert abs(after[2][1] - (gy + 2.5 * fwb.PT)) < 1e-9, (i, after[2])
+            want_x = lane_mapping._x_at_clamped(seps_cm[i], 2.5, width_cm=W_CM)
+            assert abs(after[2][0] - (gx + want_x * fwb.PT)) < 1e-9, (i, after[2])
+
+        # target / label 按新顺序 1..4 重编号，且都转成 guide；没有未编号线残留
+        assert len(_layer_children(document_json, "lane targets")) == 4
+        _assert_lane_targets(document_json, meta)
+        assert _transform_state(document_json) == transform_before
+
+
+def test_add_target_reads_and_prunes_an_unnamed_canvas_line():
+    with tempfile.TemporaryDirectory() as directory:
+        root = Path(directory)
+        doc, _photo, _preset, _tabs = _scene(root)
+        top, blobs = vc_file.read(doc)
+        document_json = top["document"]
+        rows_before = list(lane_mapping.mapping_of(document.load_meta(document_json))["target_y_cm"])
+        seps_before = _seps(document_json)
+        extra = _add_canvas_line(document_json, "line 1", 2.6)
+        extra_id = int(extra["id"])
+        vc_file.write({"top": top, "blobs": blobs}, str(doc))
+
+        out = _run_cli("lanes", "add-target", doc)
+        assert "K = 3 → 4" in out and "2.6000" in out, out
+
+        top, _blobs = vc_file.read(doc)
+        document_json = top["document"]
+        meta = document.load_meta(document_json)
+        rows = lane_mapping.mapping_of(meta)["target_y_cm"]
+        assert abs(rows[2] - 2.6) < 1e-9, rows
+        assert abs(rows[0] - rows_before[0]) < 1e-9, rows
+        assert abs(rows[1] - rows_before[1]) < 1e-9, rows
+        assert abs(rows[3] - rows_before[2]) < 1e-9, rows
+        seps_after = _seps(document_json)
+        for i, (before, after) in enumerate(zip(seps_before, seps_after)):
+            assert after[0] == before[0] and after[1] == before[1] and after[3] == before[2], i
+        ids = [int(node["id"]) for node in _layer_children(document_json, "lane targets")]
+        assert extra_id not in ids, "画布上那条未编号线应该被删掉"
+        assert len(ids) == 4, ids
+        _assert_lane_targets(document_json, meta)
+
+
+def test_add_target_treats_an_extra_duplicate_target_as_a_new_row():
+    with tempfile.TemporaryDirectory() as directory:
+        root = Path(directory)
+        doc, _photo, _preset, _tabs = _scene(root)
+        top, blobs = vc_file.read(doc)
+        document_json = top["document"]
+        rows_before = list(lane_mapping.mapping_of(document.load_meta(document_json))["target_y_cm"])
+        seps_before = _seps(document_json)
+        dupe = _add_canvas_line(document_json, "target 2", 2.4)
+        dupe_id = int(dupe["id"])
+        vc_file.write({"top": top, "blobs": blobs}, str(doc))
+
+        out = _run_cli("lanes", "add-target", doc)
+        assert "K = 3 → 4" in out and "2.4000" in out, out
+
+        top, _blobs = vc_file.read(doc)
+        document_json = top["document"]
+        meta = document.load_meta(document_json)
+        rows = lane_mapping.mapping_of(meta)["target_y_cm"]
+        assert abs(rows[2] - 2.4) < 1e-9, rows
+        assert abs(rows[0] - rows_before[0]) < 1e-9, rows
+        assert abs(rows[1] - rows_before[1]) < 1e-9, rows
+        assert abs(rows[3] - rows_before[2]) < 1e-9, rows
+        seps_after = _seps(document_json)
+        for i, (before, after) in enumerate(zip(seps_before, seps_after)):
+            assert after[0] == before[0] and after[1] == before[1] and after[3] == before[2], i
+        ids = [int(node["id"]) for node in _layer_children(document_json, "lane targets")]
+        assert dupe_id not in ids, "重复的 target 2 应该被吸收 / 删掉"
+        assert len(ids) == 4, ids
+        _assert_lane_targets(document_json, meta)
+
+
+def test_add_target_refusals_leave_file_untouched():
+    # --y 和画布上多余的水平线混用
+    with tempfile.TemporaryDirectory() as directory:
+        root = Path(directory)
+        doc, _photo, _preset, _tabs = _scene(root)
+        top, blobs = vc_file.read(doc)
+        _add_canvas_line(top["document"], "line 1", 2.5)
+        vc_file.write({"top": top, "blobs": blobs}, str(doc))
+        before = doc.read_bytes()
+        status, stdout, stderr = _refuse("lanes", "add-target", doc, "--y", "2.5")
+        assert status == 2, (status, stdout, stderr)
+        assert "不能和 --y 混用" in stderr and "什么都没动" in stderr, stderr
+        assert doc.read_bytes() == before
+
+    # 画布上没有任何新增线，也没传 --y
+    with tempfile.TemporaryDirectory() as directory:
+        root = Path(directory)
+        doc, _photo, _preset, _tabs = _scene(root)
+        before = doc.read_bytes()
+        status, stdout, stderr = _refuse("lanes", "add-target", doc)
+        assert status == 2, (status, stdout, stderr)
+        assert "没有看到新增的水平线" in stderr and "什么都没动" in stderr, stderr
+        assert doc.read_bytes() == before
+
+    # --y 与已有目标行重复 → 排序后不严格递增
+    with tempfile.TemporaryDirectory() as directory:
+        root = Path(directory)
+        doc, _photo, _preset, _tabs = _scene(root)
+        top, _blobs = vc_file.read(doc)
+        rows = lane_mapping.mapping_of(document.load_meta(top["document"]))["target_y_cm"]
+        before = doc.read_bytes()
+        status, stdout, stderr = _refuse("lanes", "add-target", doc, "--y", "%.6f" % rows[1])
+        assert status == 2, (status, stdout, stderr)
+        assert "什么都没动" in stderr and "严格递增" in stderr, stderr
+        assert doc.read_bytes() == before
+
+
+def test_add_target_refuses_a_drifted_separator_that_would_reorder_anchors():
+    with tempfile.TemporaryDirectory() as directory:
+        root = Path(directory)
+        doc, _photo, _preset, _tabs = _scene(root)
+        top, blobs = vc_file.read(doc)
+        document_json = top["document"]
+        rows = lane_mapping.mapping_of(document.load_meta(document_json))["target_y_cm"]
+        # 第 2 个源锚点漂到 2.9 cm（高于新行 2.5）：新锚点会插到它之前 → 顺序冲突
+        _move_separator_anchor(document_json, 1, 2, y_cm=2.9)
+        _add_canvas_line(document_json, "line 1", 2.5)
+        vc_file.write({"top": top, "blobs": blobs}, str(doc))
+
+        before = doc.read_bytes()
+        status, stdout, stderr = _refuse("lanes", "add-target", doc)
+        assert status == 2, (status, stdout, stderr)
+        assert "什么都没动" in stderr and "严格递增" in stderr, stderr
+        assert doc.read_bytes() == before
 
 
 def run():
