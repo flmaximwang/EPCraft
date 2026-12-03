@@ -564,7 +564,15 @@ def test_densitometry_curve_cli():
         assert stdout.splitlines()[0].endswith("·area^1，r² 1.0000，3 点"), stdout   # 2 dp 方程
         power = test_densitometry.densitometry.load_json(os.path.join(td, "p.json"),
                                                              "ep-craft-densitometry-curve")
-        assert power["fit_params"]["space"] == "log10" and power["unit"] == "ng", power
+        assert power["fit_params"]["space"] == "nls" and power["unit"] == "ng", power
+
+        rc, stdout, stderr = _run(["dens", "curve", "--dens", dens, "--std", "2=24,3=48,4=96",
+                                   "--fit", "log-log", "--unit", "ng", "--out", os.path.join(td, "ll.json")])
+        assert rc == 0 and stderr == "", stderr
+        assert stdout.splitlines()[0].startswith("[标曲] 基线 flank，拟合 log-log（ng）：mass = "), stdout
+        loglog = test_densitometry.densitometry.load_json(os.path.join(td, "ll.json"),
+                                                          "ep-craft-densitometry-curve")
+        assert loglog["fit"] == "log-log" and loglog["fit_params"]["space"] == "log10", loglog
 
         # --drop：点保留但弃用，表里写（已弃用），没有残差；2 点时会给出成点数提示
         rc, stdout, stderr = _run(["dens", "curve", "--dens", dens, "--std", "2=24,3=48,4=96",

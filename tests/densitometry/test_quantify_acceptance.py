@@ -427,6 +427,110 @@ def check_accept_extrapolation():
     return 1
 
 
+def check_power_nls_and_legacy_log10():
+    """ep-sy4: quantify propagates Gauss-Newton covariance for `space: "nls"` power curves,
+    accepts samples between blank (0) and lowest positive standard as in-range without
+    `--accept-extrapolation`, and remains backward-compatible with legacy `space: "log10"` curves."""
+    def _mk_lane(no, label, area):
+        b = _band(1, 3.0, 55.0, area, area)
+        b["window_flank"] = [2.0, 4.0]
+        b["window_global"] = [2.0, 4.0]
+        return {
+            "lane": no, "label": label, "marker": False, "trimmed": False,
+            "area_flank": area, "area_global": area, "bands": [b],
+        }
+
+    # Blank standard (lane 1, slightly negative noise area clamped to 0 in fit),
+    # 3 positive standards (lanes 2,3,4), and a low sample (lane 5) between 0 and lowest positive std.
+    dens = {
+        "version": 1,
+        "kind": "ep-craft-densitometry-measure",
+        "lanes": [
+            {
+                "lane": 1, "label": "Blank", "marker": False, "trimmed": False,
+                "area_flank": 0.0, "area_global": 0.0, "bands": [],
+                "profile": {
+                    "y_cm": [0.0, 1.0, 2.0, 3.0, 4.0, 5.0],
+                    "gray": [200.0, 200.0, 200.0, 200.5, 200.0, 200.0],
+                    "baseline_global": [200.0, 200.0, 200.0, 200.0, 200.0, 200.0],
+                },
+            },
+            _mk_lane(2, "Std 0.25", 2.0),
+            _mk_lane(3, "Std 0.55", 4.0),
+            _mk_lane(4, "Std 1.25", 8.0),
+            _mk_lane(5, "Low", 0.8),
+        ],
+    }
+
+    curve = densitometry.build_curve(
+        dens, [(1, None, 0.0), (2, None, 0.25), (3, None, 0.55), (4, None, 1.25)],
+        unit="mg/mL", fit="power", baseline="flank",
+    )
+    fp = curve["fit_params"]
+    assert fp["space"] == "nls" and fp["n"] == 4, fp
+    assert curve["points"][0]["mass"] == 0.0 and curve["points"][0]["volume"] < 0.0
+    assert curve["range"]["volume_min"] < 0.0
+
+    # Lane 5 (area 0.8) lies between blank (<0) and lowest positive std (2.0): in-range!
+    q = densitometry.quantify(dens, curve, [densitometry.parse_sample("LowSample=5")])
+    m = q["samples"][0]["members"][0]
+    assert m["out_of_range"] is False, m
+    assert m["equiv"] is not None and 0.0 < m["equiv"] < 0.25, m
+    assert m["equiv_sd"] is not None and m["equiv_sd"] > 0.0, m
+    assert q["samples"][0]["est"]["extrapolated"] is False
+    assert q["samples"][0]["est"]["common_pct"] is not None and q["samples"][0]["est"]["common_pct"] > 0.0
+
+    # Check exact delta-method formula match
+    x = 0.8
+    k, b = fp["scale"], fp["exponent"]
+    xb = x ** b
+    gk, gb = xb, k * xb * math.log(x)
+    var_line = max(0.0, gk * gk * fp["scale_sd"] ** 2
+                   + 2.0 * gk * gb * fp["cov_scale_exponent"]
+                   + gb * gb * fp["exponent_sd"] ** 2)
+    expected_sd = math.sqrt(fp["residual_sd"] ** 2 + var_line)
+    assert abs(m["equiv_sd"] - round(expected_sd, 3)) <= 1e-3, (m["equiv_sd"], expected_sd)
+
+    # Legacy `space: "log10"` curve.json backward compatibility
+    legacy_curve = {
+        "version": 1,
+        "kind": "ep-craft-densitometry-curve",
+        "unit": "mg/mL",
+        "baseline": "flank",
+        "fit": "power",
+        "points": [
+            {"mass": 0.25, "volume": 2.0, "n": 1, "sd": None, "cv_pct": None,
+             "lanes": [2], "entries": [[2, None]], "used": True},
+            {"mass": 0.55, "volume": 4.0, "n": 1, "sd": None, "cv_pct": None,
+             "lanes": [3], "entries": [[3, None]], "used": True},
+            {"mass": 1.25, "volume": 8.0, "n": 1, "sd": None, "cv_pct": None,
+             "lanes": [4], "entries": [[4, None]], "used": True},
+        ],
+        "fit_params": {
+            "exponent": 1.161, "scale": 0.1112, "r2": 0.9995, "n": 3, "space": "log10",
+            "exponent_sd": 0.02, "scale_sd": 0.005, "residual_sd": 0.015,
+            "sxx": 0.1812, "mean_x": 0.6021,
+        },
+        "range": {"volume_min": 2.0, "volume_max": 8.0, "mass_min": 0.25, "mass_max": 1.25},
+        "residuals": [],
+        "notes": [],
+    }
+    dens_mid = {
+        "version": 1,
+        "kind": "ep-craft-densitometry-measure",
+        "lanes": [
+            _mk_lane(2, "Std 0.25", 2.0),
+            _mk_lane(3, "Std 0.55", 4.0),
+            _mk_lane(4, "Std 1.25", 8.0),
+            _mk_lane(5, "Mid", 3.0),
+        ],
+    }
+    q_leg = densitometry.quantify(dens_mid, legacy_curve, [densitometry.parse_sample("Mid=5")])
+    m_leg = q_leg["samples"][0]["members"][0]
+    assert m_leg["equiv"] is not None and m_leg["equiv_sd"] is not None and m_leg["equiv_sd"] > 0.0
+    return 1
+
+
 def run():
     checks = [
         check_parsers,
@@ -435,6 +539,7 @@ def run():
         check_sample_band_and_drop_sample,
         check_no_scatter_and_reports_and_cli,
         check_accept_extrapolation,
+        check_power_nls_and_legacy_log10,
     ]
     passed = 0
     for fn in checks:

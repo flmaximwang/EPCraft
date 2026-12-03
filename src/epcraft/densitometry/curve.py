@@ -1,8 +1,11 @@
 """
 curve — §2.6, §2.7, §2.9, §4.5: dens.json + the `--std` standard lanes → curve.json.
 
-Two fits, both cheap (§2.6): linear `mass = intercept + slope·volume` and power
-`mass = scale · volume^exponent` (least squares in log10 for both axes, r2 in log space).  Nothing
+Three fits, all cheap (§2.6, ep-sy4): linear `mass = intercept + slope·volume`, power
+`mass = scale · volume^exponent` (2-parameter nonlinear least squares in linear mass space,
+supporting blank standard lanes with mass 0), and log-log `mass = scale · volume^exponent`
+(ordinary least squares in log10-log10 space, equal relative-error weighting for wide dynamic
+ranges; requires mass > 0 and area > 0).  Nothing
 is extrapolated: the fit is fitted, printed with its residuals and refused when it is not
 monotonic — the plot is the judge (§2.6, and the `plot-bands` hint in the §4.5 error messages).
 
@@ -245,6 +248,136 @@ def _linfit(xs, ys):
             "s": s, "se_b": se_b, "se_a": se_a, "cov_ab": cov_ab}
 
 
+def _sig_or_none(value, digits=6):
+    """Round a finite float to `digits` significant figures (preserving 0.0 without -0.0)."""
+    if value is None:
+        return None
+    v = float(value)
+    if v == 0.0:
+        return 0.0
+    return float(("%." + str(digits) + "g") % v)
+
+
+def _power_eval(x, u, b):
+    """Evaluate exp(u) * x^b safely; return None on invalid/overflow trial steps."""
+    if x == 0.0:
+        return 0.0 if b > 0.0 else None
+    lx = math.log(x)
+    exponent_arg = u + b * lx
+    if exponent_arg > 700.0:
+        return None
+    if exponent_arg < -700.0:
+        return 0.0
+    return math.exp(exponent_arg)
+
+
+def _power_nls_fit(xs, ys):
+    """2-parameter nonlinear least squares y = k * x^b in linear mass space (ep-sy4).
+
+    `xs` are non-negative fitted areas (blank points clamped to >= 0); `ys` are masses (>= 0)
+    with at least 2 positive points having at least 2 distinct positive areas.
+    Uses 2D Levenberg-Marquardt in (u = ln k, b) for k > 0, then computes linear-space r² and
+    Gauss-Newton covariance s² (J^T J)^-1 in physical (k, b) coordinates.
+    """
+    n = len(xs)
+    pos = [(x, y) for x, y in zip(xs, ys) if y > 0.0]
+    init = _linfit([math.log10(x) for x, _ in pos], [math.log10(y) for _, y in pos])
+    b = init["b"]
+    u = init["a"] * math.log(10.0)
+    has_zero_x = any(x == 0.0 for x in xs)
+    if b <= 0.0 and has_zero_x:
+        return {"scale": math.exp(u), "exponent": b, "r2": 0.0, "n": n,
+                "s": None, "scale_sd": None, "exponent_sd": None, "cov_kb": None}
+
+    def _sse(u_val, b_val):
+        total = 0.0
+        for x, y in zip(xs, ys):
+            pred = _power_eval(x, u_val, b_val)
+            if pred is None or not math.isfinite(pred):
+                return None
+            r = y - pred
+            total += r * r
+        return total
+
+    sse = _sse(u, b)
+    if sse is None:
+        b = 1.0
+        max_pos = max(pos, key=lambda pair: pair[0])
+        u = math.log(max_pos[1] / max_pos[0])
+        sse = _sse(u, b)
+
+    lam = 1e-3
+    for _ in range(200):
+        a00 = a01 = a11 = g0 = g1 = 0.0
+        for x, y in zip(xs, ys):
+            if x == 0.0:
+                continue
+            pred = _power_eval(x, u, b)
+            if pred is None:
+                break
+            r = y - pred
+            j0 = pred
+            j1 = pred * math.log(x)
+            a00 += j0 * j0
+            a01 += j0 * j1
+            a11 += j1 * j1
+            g0 += j0 * r
+            g1 += j1 * r
+        d0 = max(a00, 1e-12)
+        d1 = max(a11, 1e-12)
+        h00 = a00 + lam * d0
+        h11 = a11 + lam * d1
+        det = h00 * h11 - a01 * a01
+        if det <= 0.0 or not math.isfinite(det):
+            lam *= 10.0
+            if lam > 1e12:
+                break
+            continue
+        du = (h11 * g0 - a01 * g1) / det
+        db = (-a01 * g0 + h00 * g1) / det
+        cand_sse = _sse(u + du, b + db)
+        if cand_sse is not None and cand_sse < sse:
+            rel_drop = (sse - cand_sse) / max(sse, 1e-30)
+            u += du
+            b += db
+            sse = cand_sse
+            lam = max(lam * 0.2, 1e-12)
+            if max(abs(du), abs(db)) < 1e-12 or rel_drop < 1e-15:
+                break
+        else:
+            lam *= 10.0
+            if lam > 1e12:
+                break
+
+    scale = math.exp(u)
+    my = sum(ys) / n
+    sst = sum((y - my) ** 2 for y in ys)
+    r2 = 1.0 - (sse / sst) if sst > 0.0 else 1.0
+
+    # Gauss-Newton covariance in physical (k, b) coordinates: Σ = s² (J^T J)^-1
+    s = scale_sd = exponent_sd = cov_kb = None
+    if n > 2 and b > 0.0:
+        j00 = j01 = j11 = 0.0
+        for x in xs:
+            if x <= 0.0:
+                continue
+            xb = x ** b
+            jk = xb
+            jb = scale * xb * math.log(x)
+            j00 += jk * jk
+            j01 += jk * jb
+            j11 += jb * jb
+        det = j00 * j11 - j01 * j01
+        if det > 0.0 and math.isfinite(det):
+            s2 = max(0.0, sse) / (n - 2)
+            s = math.sqrt(s2)
+            scale_sd = math.sqrt(max(0.0, s2 * j11 / det))
+            exponent_sd = math.sqrt(max(0.0, s2 * j00 / det))
+            cov_kb = s2 * (-j01 / det)
+    return {"scale": scale, "exponent": b, "r2": r2, "n": n,
+            "s": s, "scale_sd": scale_sd, "exponent_sd": exponent_sd, "cov_kb": cov_kb}
+
+
 def _distinct_count(values):
     """How many values differ by more than FUZZ (the fit needs ≥ 2, else its slope is 0/0)."""
     ordered = sorted(values)
@@ -287,7 +420,7 @@ def build_curve(dens, std, unit="ug", fit="linear", baseline="flank", drop=(),
     if baseline not in BASELINES:
         raise ValueError("--baseline 只能是 flank 或 global（收到 %r）" % (baseline,))
     if fit not in FITS:
-        raise ValueError("--fit 只能是 linear 或 power（收到 %r）" % (fit,))
+        raise ValueError("--fit 只能是 linear、power 或 log-log（收到 %r）" % (fit,))
     if not isinstance(unit, str) or not unit.strip():
         raise ValueError("--unit 不能是空的（默认 ug）")
 
@@ -428,15 +561,36 @@ def build_curve(dens, std, unit="ug", fit="linear", baseline="flank", drop=(),
                       "residual_sd": _num_or_none(line["s"], 4),
                       "sxx": _num_or_none(line["sxx"], 4) if stats_ok else None,
                       "mean_x": _num_or_none(line["mx"], 4) if stats_ok else None}
+    elif fit == "power":
+        pos_used = [p for p in used if p["mass"] > 0.0]
+        if len(pos_used) < 2 or _distinct_count(p["volume"] for p in pos_used) < 2:
+            raise RuntimeError("curve：power 拟合至少需要 2 个面积不同的正质量标准点"
+                               "（现在 %d 个正质量点）" % len(pos_used))
+        for point in pos_used:
+            if point["volume"] <= 0.0:
+                raise RuntimeError("curve：power 拟合要求面积 > 0（正质量标准道 %s 的面积是 %.3f）"
+                                   % ("/".join(str(v) for v in point["lanes"]), point["volume"]))
+        xs_fit = [max(p["volume"], 0.0) if p["mass"] == 0.0 else p["volume"] for p in used]
+        ys_fit = [p["mass"] for p in used]
+        nls = _power_nls_fit(xs_fit, ys_fit)
+        scale, exponent, r2 = nls["scale"], nls["exponent"], nls["r2"]
+        if not (math.isfinite(exponent) and math.isfinite(scale)) or exponent <= 0.0 or scale <= 0.0:
+            raise _not_monotonic(fit, "指数", exponent)
+        fit_params = {"exponent": _num(exponent, 4), "scale": _num(scale, 4),
+                      "r2": _num(r2, 4), "n": len(used), "space": "nls",
+                      "exponent_sd": _sig_or_none(nls["exponent_sd"], 6),
+                      "scale_sd": _sig_or_none(nls["scale_sd"], 6),
+                      "cov_scale_exponent": _sig_or_none(nls["cov_kb"], 6),
+                      "residual_sd": _sig_or_none(nls["s"], 6)}
     else:
         for point in used:
             if point["mass"] <= 0.0:
-                raise RuntimeError("curve：power 拟合要求标准点质量 > 0（泳道 %s 的质量是 %g）；"
-                                   "质量 0 的空白标准道只能用 --fit linear"
+                raise RuntimeError("curve：log-log 拟合要求标准点质量 > 0（泳道 %s 的质量是 %g）；"
+                                   "含 0 空白标准道请用 --fit linear 或 --fit power"
                                    % ("/".join(str(v) for v in point["lanes"]), point["mass"]))
         for point in used:
             if point["volume"] <= 0.0:
-                raise RuntimeError("curve：power 拟合要求面积 > 0（泳道 %s 的面积是 %.3f）"
+                raise RuntimeError("curve：log-log 拟合要求面积 > 0（泳道 %s 的面积是 %.3f）"
                                    % ("/".join(str(v) for v in point["lanes"]), point["volume"]))
         line = _linfit([math.log10(p["volume"]) for p in used],
                        [math.log10(p["mass"]) for p in used])
@@ -444,9 +598,6 @@ def build_curve(dens, std, unit="ug", fit="linear", baseline="flank", drop=(),
         if exponent <= 0.0:
             raise _not_monotonic(fit, "指数", exponent)
         scale = 10.0 ** log_c
-        # Same statistics in log10 space (like `r2`): `sxx` / `mean_x` are log-space sums and
-        # `residual_sd` is a log-space SD.  `scale = 10^log_c`, so its SD follows from log_c's by
-        # the delta method, d(10^c)/dc = 10^c · ln(10) (ep-c1i §3).
         stats_ok = line["s"] is not None
         fit_params = {"exponent": _num(exponent, 4), "scale": _num(scale, 4),
                       "r2": _num(r2, 4), "n": len(used), "space": "log10",
@@ -469,6 +620,9 @@ def build_curve(dens, std, unit="ug", fit="linear", baseline="flank", drop=(),
             continue
         if fit == "linear":
             predicted = intercept + slope * point["volume"]
+        elif fit == "power":
+            x_fit = max(point["volume"], 0.0) if point["mass"] == 0.0 else point["volume"]
+            predicted = scale * (x_fit ** exponent) if x_fit > 0.0 else 0.0
         else:
             predicted = (10.0 ** log_c) * point["volume"] ** exponent
         if point["mass"] == 0.0:
@@ -525,7 +679,7 @@ def format_curve(curve):
     fit = curve.get("fit") or "linear"
     baseline = curve.get("baseline") or "flank"
     params = curve.get("fit_params") or {}
-    if fit == "power":
+    if fit in ("power", "log-log"):
         equation = "mass = %s·area^%s" % (_fmt_eq(params.get("scale")),
                                           _fmt_eq(params.get("exponent")))
     else:

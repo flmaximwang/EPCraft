@@ -529,13 +529,33 @@ def check_blank_std_linear_flank():
     return _check_blank_standard("flank")
 
 
-def check_blank_std_power_refused():
-    """`mass == 0.0` + `fit="power"` 必须抛 RuntimeError（log10(0) 不是数）。"""
+def check_blank_std_power_nls():
+    """ep-sy4: `mass == 0.0` + `fit="power"` 通过 2 参数 NLS 成功拟合，空白点 `rel_pct` 为 None，
+    `range.volume_min` 包含空白点，且仅 1 正点 + 1 空白点（不可辨识）被拒绝。"""
     dens = _dens()
     std = [(2, None, 0.0), (3, None, 0.5), (4, None, 1.0), (5, None, 2.0)]
+    curve = densitometry.build_curve(dens, std, fit="power", baseline="flank")
+    fp = curve["fit_params"]
+    assert fp["space"] == "nls" and fp["n"] == 4, fp
+    assert fp["scale"] > 0.0 and fp["exponent"] > 0.0 and fp["r2"] > 0.9, fp
+    for key in ("scale_sd", "exponent_sd", "cov_scale_exponent", "residual_sd"):
+        assert isinstance(fp[key], float) and math.isfinite(fp[key]), (key, fp)
+    blank_pt = [p for p in curve["points"] if p["mass"] == 0.0][0]
+    assert blank_pt["lanes"] == [2]
+    assert curve["residuals"][0]["mass"] == 0.0 and curve["residuals"][0]["rel_pct"] is None
+    assert curve["range"]["volume_min"] == min(p["volume"] for p in curve["points"])
+    assert curve["range"]["mass_min"] == 0.0
+
+    # 仅 1 个正标准点 + 1 个空白点：2 参数 (k, b) 不可辨识，必须抛 RuntimeError
     _must_raise((RuntimeError,),
-                lambda: densitometry.build_curve(dens, std, fit="power", baseline="flank"),
-                'build_curve(std 含 0 质量, fit="power")')
+                lambda: densitometry.build_curve(dens, [(2, None, 0.0), (3, None, 0.5)],
+                                                 fit="power", baseline="flank"),
+                'build_curve(1 blank + 1 positive, fit="power")')
+
+    # `--fit log-log` 仍拒绝 mass == 0.0（log10(0) 无定义）
+    _must_raise((RuntimeError,),
+                lambda: densitometry.build_curve(dens, std, fit="log-log", baseline="flank"),
+                'build_curve(std 含 0 质量, fit="log-log")')
     return True
 
 
@@ -875,7 +895,7 @@ CHECKS_BASE = [
     check_parse_std_blank,
     check_blank_std_linear_global,
     check_blank_std_linear_flank,
-    check_blank_std_power_refused,
+    check_blank_std_power_nls,
     check_blank_std_band_index_refused,
     check_blank_std_all_blank_refused,
     check_plot_parser_registration,

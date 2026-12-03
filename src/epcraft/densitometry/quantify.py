@@ -222,23 +222,58 @@ def _equiv_from_area(area, curve, fit_params):
 
 
 def _quant_stats(fit_params):
-    """Stored OLS statistics `{s, n, mx, sxx}` or `None` when residual scatter is unavailable."""
+    """Stored fit statistics for uncertainty propagation, or `None` when unavailable.
+
+    Supports both OLS (`space: "linear"` or legacy power `space: "log10"` with `sxx`/`mean_x`)
+    and 2-parameter power NLS (`space: "nls"` with Gauss-Newton covariance in `(scale, exponent)`).
+    """
     n = fit_params.get("n")
     if isinstance(n, bool) or not isinstance(n, int) or n <= 2:
         return None
+    if fit_params.get("space") == "nls":
+        values = (fit_params.get("residual_sd"), fit_params.get("scale_sd"),
+                  fit_params.get("exponent_sd"), fit_params.get("cov_scale_exponent"),
+                  fit_params.get("scale"), fit_params.get("exponent"))
+        if not all(_finite_number(v) for v in values):
+            return None
+        s, sk, sb, cov_kb, scale, exponent = (float(v) for v in values)
+        if s < 0.0 or sk < 0.0 or sb < 0.0:
+            return None
+        return {"mode": "nls", "s": s, "n": n, "scale_sd": sk, "exponent_sd": sb,
+                "cov_kb": cov_kb, "scale": scale, "exponent": exponent}
     values = (fit_params.get("residual_sd"), fit_params.get("mean_x"), fit_params.get("sxx"))
     if not all(_finite_number(v) for v in values):
         return None
     s, mx, sxx = (float(v) for v in values)
     if s < 0.0 or sxx <= 0.0:
         return None
-    return {"s": s, "n": n, "mx": mx, "sxx": sxx}
+    return {"mode": "ols", "s": s, "n": n, "mx": mx, "sxx": sxx}
+
+
+def _nls_line_var(x, stats):
+    """Delta-method calibration-line variance g(x)^T Σ g(x) for power NLS at `x >= 0`."""
+    if x < 0.0:
+        return None
+    if x == 0.0:
+        return 0.0
+    k, b = stats["scale"], stats["exponent"]
+    xb = x ** b
+    gk = xb
+    gb = k * xb * math.log(x)
+    sk, sb, cov = stats["scale_sd"], stats["exponent_sd"], stats["cov_kb"]
+    var = gk * gk * sk * sk + 2.0 * gk * gb * cov + gb * gb * sb * sb
+    return max(0.0, var) if math.isfinite(var) else None
 
 
 def _prediction_sd(area, equiv, fit, stats):
-    """1-sigma OLS prediction SD of a single sample measurement at `area`."""
+    """1-sigma prediction SD of a single sample measurement at `area`."""
     x = float(area)
-    if fit == "power":
+    if stats.get("mode") == "nls":
+        var_line = _nls_line_var(x, stats)
+        if var_line is None:
+            return None
+        sd = math.sqrt(stats["s"] ** 2 + var_line)
+    elif fit in ("power", "log-log"):
         if x <= 0.0:
             return None
         u = math.log10(x)
@@ -252,7 +287,12 @@ def _prediction_sd(area, equiv, fit, stats):
 def _line_sd(area, equiv, fit, stats):
     """1-sigma shared calibration-line SD at `area` (no leading `1`, does NOT shrink with sample n)."""
     x = float(area)
-    if fit == "power":
+    if stats.get("mode") == "nls":
+        var_line = _nls_line_var(x, stats)
+        if var_line is None:
+            return None
+        sd = math.sqrt(var_line)
+    elif fit in ("power", "log-log"):
         if x <= 0.0:
             return None
         u = math.log10(x)

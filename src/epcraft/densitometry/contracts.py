@@ -28,7 +28,7 @@ WINDOW_TEXT = ("walk outward on smoothed ink while > min_ink, clamped to the mid
                "neighbouring bands")
 
 CURVE_SUFFIX = ".curve.json"      # default: <document stem>.curve.json, i.e. fig.dens.json → fig.curve.json
-FITS = ("linear", "power")
+FITS = ("linear", "power", "log-log")
 BASELINES = ("flank", "global")
 
 QUANT_KIND = "ep-craft-densitometry-quant"

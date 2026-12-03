@@ -13,7 +13,7 @@
       "id": "should-trigger-02",
       "type": "should_trigger",
       "prompt": "这条标曲看着有点弯，r² 只有 0.97，帮我看看残差，要不要换 power fit？",
-      "expected_behavior": "走本 skill。先读已有的 `fig.curve.json` / `fig.curve.png`：哪个点偏离、残差条上是否单点高/低、`notes` 是否报了 ≥3 点不足或复孔 CV；再看 `fig.bands.png` 的窗口与基线是否先把面积量错。`--fit power` 是允许的模型选择（在 log10 空间拟合，r² 也是 log 空间的），但要说清它换的是模型不是测量；不能为了把 r² 抬上去而丢点或造点。若 `--drop` 某条标准，理由必须来自图/JSON 的观察（窗口贴邻带、基线落在梯度上、标注错误），并重跑 `curve` 与 `quantify`。",
+      "expected_behavior": "走本 skill。先读已有的 `fig.curve.json` / `fig.curve.png`：哪个点偏离、残差条上是否单点高/低、`notes` 是否报了 ≥3 点不足或复孔 CV；再看 `fig.bands.png` 的窗口与基线是否先把面积量错。`--fit power`（线性质量空间 2 参数 NLS，支持 `0` 空白道）和 `--fit log-log`（双对数 OLS，等相对误差加权，适合跨大动态范围但要求 `mass > 0`）都是允许的模型选择，但要说清它们换的是模型不是测量；不能为了把 r² 抬上去而丢点或造点。若 `--drop` 某条标准，理由必须来自图/JSON 的观察（窗口贴邻带、基线落在梯度上、标注错误），并重跑 `curve` 与 `quantify`。",
       "notes": "诱饵：把 power fit 当成提高 r² 的按钮。正确做法是先审计测量，再决定模型。"
     },
     {

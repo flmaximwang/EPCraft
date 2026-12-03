@@ -72,8 +72,8 @@ def _check_curve(curve):
         raise RuntimeError("不是 %s 文件（kind=%r）"
                            % (CURVE_KIND, curve.get("kind") if isinstance(curve, dict) else None))
     fit = curve.get("fit")
-    if fit not in ("linear", "power"):
-        raise RuntimeError("curve 的 fit 只能是 linear 或 power（收到 %r）" % (fit,))
+    if fit not in ("linear", "power", "log-log"):
+        raise RuntimeError("curve 的 fit 只能是 linear、power 或 log-log（收到 %r）" % (fit,))
     fp = curve.get("fit_params")
     if not isinstance(fp, dict):
         raise RuntimeError("curve 缺少 fit_params（不是 curve.json？）")
@@ -478,7 +478,7 @@ def curve_layout(curve, quant=None, width=1020, *, selected_bands=None):
     x_pad = 0.10 * ((area_max - area_min) or (vmax - vmin))
     x_range = (area_min - x_pad, area_max + x_pad)
     drawn_lo, drawn_hi = x_range
-    if fit == "power":
+    if fit in ("power", "log-log"):
         drawn_lo = max(0.0, drawn_lo)
     masses = [p["mass"] for p in points] + [s["mass"] for s in samples]
     fit_ends = [fn(drawn_lo), fn(drawn_hi)]

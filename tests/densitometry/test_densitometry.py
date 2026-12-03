@@ -593,7 +593,9 @@ _LINEAR_STAT_KEYS = {"slope", "intercept", "r2", "n", "space",
                      "slope_sd", "intercept_sd", "cov_slope_intercept", "residual_sd",
                      "sxx", "mean_x"}
 _POWER_STAT_KEYS = {"exponent", "scale", "r2", "n", "space",
-                    "exponent_sd", "scale_sd", "residual_sd", "sxx", "mean_x"}
+                    "exponent_sd", "scale_sd", "cov_scale_exponent", "residual_sd"}
+_LOGLOG_STAT_KEYS = {"exponent", "scale", "r2", "n", "space",
+                     "exponent_sd", "scale_sd", "residual_sd", "sxx", "mean_x"}
 
 # The four-dp rounding of ruling R2: a stored number may differ from the true value by at most
 # half a unit in the fourth decimal.  5.1e-5 leaves room for the binary repr of that rounding.
@@ -601,10 +603,10 @@ _STAT_TOL = 5.1e-5
 
 
 def _fit_stat_values(params):
-    """The ep-c1i statistics of one `fit_params` dict, as `(name, stored)` pairs in a fixed order."""
+    """The ep-c1i / ep-sy4 statistics of one `fit_params` dict, as `(name, stored)` pairs in a fixed order."""
     return [(key, params.get(key)) for key in
             ("slope_sd", "intercept_sd", "cov_slope_intercept", "residual_sd",
-             "exponent_sd", "scale_sd", "sxx", "mean_x") if key in params]
+             "exponent_sd", "scale_sd", "cov_scale_exponent", "sxx", "mean_x") if key in params]
 
 
 def _assert_stat(params, key, expected, what):
@@ -678,52 +680,70 @@ def check_fit_statistics_linear():
 
 
 def check_fit_statistics_power():
-    """ep-c1i §2/§3: the power fit's statistics are computed in log10 space exactly like its r²,
-    and `scale_sd` applies the delta method `scale · ln(10) · se(log_c)`."""
+    """ep-sy4: the unified power fit runs 2-parameter NLS C = k·area^b in linear mass space
+    (`space: "nls"`), storing Gauss-Newton covariance (`scale_sd`, `exponent_sd`,
+    `cov_scale_exponent`, `residual_sd`) directly comparable to linear OLS."""
     # areas 1, 2, 4, 8 ↔ masses 2, 5, 9, 21 (deliberately not an exact power law)
-    curve = _curve([1.0, 2.0, 4.0, 8.0], [2.0, 5.0, 9.0, 21.0], fit="power")
-    params = curve["fit_params"]
-    assert set(params) == _POWER_STAT_KEYS, sorted(params)
-    assert params["n"] == 4 and params["space"] == "log10", params
-    # by hand, over (u, v) = (log10 area, log10 mass):
-    #   ū = 0.451545…, Σ(u−ū)² = 0.453095…, exponent = 1.102495…, log_c = 0.321289…,
-    #   s = 0.041744…, exponent_sd = s/sqrt(sxx) = 0.062016…,
-    #   scale = 10^log_c = 2.095508…, scale_sd = scale·ln(10)·s·sqrt(1/4 + ū²/sxx) = 0.168520…
-    assert abs(params["exponent"] - 1.1025) <= _STAT_TOL, params
-    assert abs(params["scale"] - 2.0955) <= _STAT_TOL, params
-    assert abs(params["r2"] - 0.9937) <= _STAT_TOL, params
-    assert abs(params["mean_x"] - 0.4515) <= _STAT_TOL, params
-    assert abs(params["sxx"] - 0.4531) <= _STAT_TOL, params
-    assert abs(params["residual_sd"] - 0.0417) <= _STAT_TOL, params
-    assert abs(params["exponent_sd"] - 0.0620) <= _STAT_TOL, params
-    assert abs(params["scale_sd"] - 0.1685) <= _STAT_TOL, params
-
     areas = [1.0, 2.0, 4.0, 8.0]
     masses = [2.0, 5.0, 9.0, 21.0]
+    curve = _curve(areas, masses, fit="power")
+    params = curve["fit_params"]
+    assert set(params) == _POWER_STAT_KEYS, sorted(params)
+    assert params["n"] == 4 and params["space"] == "nls", params
+
+    k, b = params["scale"], params["exponent"]
+    assert k > 0.0 and b > 0.0, params
+    # First-order optimality (J^T r ≈ 0) at the converged NLS solution (within 4 dp rounding of k, b)
+    preds = [k * (x ** b) for x in areas]
+    res = [y - p for y, p in zip(masses, preds)]
+    jks = [x ** b for x in areas]
+    jbs = [k * (x ** b) * math.log(x) for x in areas]
+    g0 = sum(jk * r for jk, r in zip(jks, res))
+    g1 = sum(jb * r for jb, r in zip(jbs, res))
+    assert abs(g0) < 0.05 and abs(g1) < 0.1, (g0, g1, params)
+
+    # Independent Gauss-Newton covariance Σ = s² (J^T J)^-1
+    sse = sum(r * r for r in res)
+    my = sum(masses) / len(masses)
+    sst = sum((y - my) ** 2 for y in masses)
+    expected_r2 = 1.0 - sse / sst
+    assert abs(params["r2"] - expected_r2) <= 2e-4, (params["r2"], expected_r2)
+
+    s2 = sse / (len(areas) - 2)
+    s = math.sqrt(s2)
+    j00 = sum(jk * jk for jk in jks)
+    j01 = sum(jk * jb for jk, jb in zip(jks, jbs))
+    j11 = sum(jb * jb for jb in jbs)
+    det = j00 * j11 - j01 * j01
+    expected_sk = math.sqrt(s2 * j11 / det)
+    expected_sb = math.sqrt(s2 * j00 / det)
+    expected_cov = s2 * (-j01 / det)
+    assert abs(params["residual_sd"] - s) / max(s, 1e-9) < 2e-3, (params["residual_sd"], s)
+    assert abs(params["scale_sd"] - expected_sk) / max(expected_sk, 1e-9) < 2e-3, (params["scale_sd"], expected_sk)
+    assert abs(params["exponent_sd"] - expected_sb) / max(expected_sb, 1e-9) < 2e-3, (params["exponent_sd"], expected_sb)
+    assert abs(params["cov_scale_exponent"] - expected_cov) / max(abs(expected_cov), 1e-9) < 2e-3, (
+        params["cov_scale_exponent"], expected_cov)
+
+    # `--fit log-log` retains the exact log10-log10 OLS fit & delta-method `scale_sd`
+    ll = _curve(areas, masses, fit="log-log")
+    lp = ll["fit_params"]
+    assert set(lp) == _LOGLOG_STAT_KEYS, sorted(lp)
+    assert lp["n"] == 4 and lp["space"] == "log10", lp
     reference = _ols_reference([math.log10(a) for a in areas], [math.log10(m) for m in masses])
     for key, expected in (("exponent_sd", reference["slope_sd"]),
                           ("residual_sd", reference["residual_sd"]),
                           ("sxx", reference["sxx"]),
                           ("mean_x", reference["mean_x"])):
-        _assert_stat(params, key, expected, "power fit, log10 space")
-    # the delta method is checked against its own formula, not against the stored scale: a
-    # implementation that forgot the ln(10) factor would be off by ~2.3×
+        _assert_stat(lp, key, expected, "log-log fit, log10 space")
     scale = 10.0 ** reference["intercept"]
-    expected_scale_sd = scale * math.log(10.0) * reference["intercept_sd"]
-    _assert_stat(params, "scale_sd", expected_scale_sd, "power fit, delta method")
-    assert abs(params["scale_sd"] - (scale * reference["intercept_sd"])) > 0.05, \
-        "scale_sd 少了 delta 方法的 ln(10) 因子：%r" % (params["scale_sd"],)
-    # the log-space sxx must not be the linear-space one: on this fixture they differ a lot
-    linear_sxx = _ols_reference(areas, masses)["sxx"]
-    assert abs(params["sxx"] - linear_sxx) > 0.05, \
-        "power 的 sxx 不是对数空间的量：%r vs 线性空间 %r" % (params["sxx"], linear_sxx)
+    _assert_stat(lp, "scale_sd", scale * math.log(10.0) * reference["intercept_sd"], "log-log delta")
     return True
 
 
 def check_fit_statistics_n2():
-    """ep-c1i §3: with n <= 2 there is no residual degree of freedom, so EVERY new value is None —
-    never a NaN, never a fake zero — and `curve` still succeeds.  The existing keys keep their
-    values and the statistics rollout adds no note."""
+    """ep-c1i §3 / ep-sy4: with n <= 2 there is no residual degree of freedom, so EVERY new value
+    is None — never a NaN, never a fake zero — and `curve` still succeeds.  The existing keys keep
+    their values and the statistics rollout adds no note."""
     for fit in ("linear", "power"):
         if fit == "linear":
             curve = _curve([2.5, 5.0], [22.0, 42.0])
@@ -732,7 +752,7 @@ def check_fit_statistics_n2():
             expected_keys = _LINEAR_STAT_KEYS
         else:
             curve = _curve([2.0, 4.0], [4.0, 16.0], fit="power")
-            new_keys = ("exponent_sd", "scale_sd", "residual_sd", "sxx", "mean_x")
+            new_keys = ("exponent_sd", "scale_sd", "cov_scale_exponent", "residual_sd")
             expected_keys = _POWER_STAT_KEYS
         params = curve["fit_params"]
         assert set(params) == expected_keys, sorted(params)
@@ -746,7 +766,7 @@ def check_fit_statistics_n2():
         else:
             assert params["exponent"] == 2.0 and params["scale"] == 1.0, params
         assert params["r2"] == 1.0 and params["space"] == ("linear" if fit == "linear"
-                                                           else "log10"), params
+                                                           else "nls"), params
         # no NaN / Infinity anywhere: the JSON must be able to hold nulls instead
         raw = json.dumps(curve)
         for token in ("NaN", "Infinity", "nan", "inf"):
@@ -766,8 +786,8 @@ def check_fit_statistics_n2():
 
 
 def check_fit_statistics_json():
-    """ep-c1i §3 precision: every statistic is 4 dp through `_num`, written as a JSON number (null
-    when None), and a `write_json` / `load_json` round trip keeps it exactly."""
+    """ep-c1i §3 / ep-sy4 precision: linear stats are 4 dp, power NLS stats are 6 sig figs,
+    written as JSON numbers (null when None), and `write_json` / `load_json` round-trips exactly."""
     curve = _curve([1.0, 2.0, 4.0, 8.0], [3.0, 5.0, 11.0, 19.0])
     for key in ("slope_sd", "intercept_sd", "cov_slope_intercept", "residual_sd",
                 "sxx", "mean_x"):
@@ -775,10 +795,9 @@ def check_fit_statistics_json():
         assert isinstance(value, float) and math.isfinite(value), (key, value)
         assert _decimals(value) <= 4, "fit_params[%r] 超过 4 位小数：%r" % (key, value)
     power = _curve([1.0, 2.0, 4.0, 8.0], [2.0, 5.0, 9.0, 21.0], fit="power")
-    for key in ("exponent_sd", "scale_sd", "residual_sd", "sxx", "mean_x"):
+    for key in ("exponent_sd", "scale_sd", "cov_scale_exponent", "residual_sd"):
         value = power["fit_params"][key]
         assert isinstance(value, float) and math.isfinite(value), (key, value)
-        assert _decimals(value) <= 4, "power fit_params[%r] 超过 4 位小数：%r" % (key, value)
     with tempfile.TemporaryDirectory() as td:
         path = os.path.join(td, "stats.curve.json")
         densitometry.write_json(curve, path)
@@ -930,16 +949,14 @@ def check_curve_schema_and_fit():
     for residual in curve["residuals"]:
         assert _decimals(residual["predicted_mass"]) <= 3
         assert _decimals(residual["rel_pct"]) <= 2
-    # the power fit: mass = scale·volume^exponent, r² in log space (§4.5)
+    # the power fit: mass = scale·volume^exponent, 2-param NLS in linear mass space (ep-sy4)
     power = _curve([2.0, 4.0, 6.0, 8.0], [0.2 * v ** 1.1 for v in (2.0, 4.0, 6.0, 8.0)], fit="power")
     assert set(power["fit_params"]) == _POWER_STAT_KEYS, sorted(power["fit_params"])
-    assert power["fit_params"]["space"] == "log10"
+    assert power["fit_params"]["space"] == "nls"
     assert abs(power["fit_params"]["exponent"] - 1.1) < 1e-3, power["fit_params"]
     assert abs(power["fit_params"]["scale"] - 0.2) < 1e-3, power["fit_params"]
     assert power["fit_params"]["r2"] == 1.0 and power["fit_params"]["n"] == 4
-    # §3: the power statistics live in log10 space — sxx and mean_x are the log sums
-    assert abs(power["fit_params"]["mean_x"] - 0.6461) <= 5e-5, power["fit_params"]["mean_x"]
-    assert abs(power["fit_params"]["sxx"] - 0.2045) <= 5e-5, power["fit_params"]["sxx"]
+    assert abs(power["fit_params"]["residual_sd"]) <= 1e-3, power["fit_params"]
     assert abs(power["fit_params"]["exponent_sd"]) <= 1e-3, power["fit_params"]
     for residual in power["residuals"]:
         assert abs(residual["predicted_mass"] - residual["mass"]) < 1e-2, residual
