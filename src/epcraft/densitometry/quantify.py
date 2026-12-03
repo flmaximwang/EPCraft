@@ -154,7 +154,7 @@ def _quant_range(curve):
 def _quant_fit(curve):
     fit = curve.get("fit")
     if fit not in FITS:
-        raise RuntimeError("quantify：curve 的 fit 不是 linear 或 power（收到 %r）" % (fit,))
+        raise RuntimeError("quantify：curve 的 fit 不是 linear、power 或 log-log（收到 %r）" % (fit,))
     params = curve.get("fit_params")
     if not isinstance(params, dict):
         raise RuntimeError("quantify：curve 缺少 fit_params（重跑 curve）")
@@ -238,6 +238,8 @@ def _quant_stats(fit_params):
             return None
         s, sk, sb, cov_kb, scale, exponent = (float(v) for v in values)
         if s < 0.0 or sk < 0.0 or sb < 0.0:
+            return None
+        if abs(cov_kb) > sk * sb * (1.0 + 1e-4) + 1e-15:
             return None
         return {"mode": "nls", "s": s, "n": n, "scale_sd": sk, "exponent_sd": sb,
                 "cov_kb": cov_kb, "scale": scale, "exponent": exponent}

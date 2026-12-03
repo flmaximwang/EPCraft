@@ -284,10 +284,6 @@ def _power_nls_fit(xs, ys):
     init = _linfit([math.log10(x) for x, _ in pos], [math.log10(y) for _, y in pos])
     b = init["b"]
     u = init["a"] * math.log(10.0)
-    has_zero_x = any(x == 0.0 for x in xs)
-    if b <= 0.0 and has_zero_x:
-        return {"scale": math.exp(u), "exponent": b, "r2": 0.0, "n": n,
-                "s": None, "scale_sd": None, "exponent_sd": None, "cov_kb": None}
 
     def _sse(u_val, b_val):
         total = 0.0
@@ -355,8 +351,11 @@ def _power_nls_fit(xs, ys):
     r2 = 1.0 - (sse / sst) if sst > 0.0 else 1.0
 
     # Gauss-Newton covariance in physical (k, b) coordinates: Σ = s² (J^T J)^-1
+    # Points with fitted x == 0 (flat/clamped blank) satisfy f(0) ≡ 0 with Jacobian [0, 0]
+    # and carry no residual degrees of freedom, so dof uses informative points (x > 0).
+    n_eff = sum(1 for x in xs if x > 0.0)
     s = scale_sd = exponent_sd = cov_kb = None
-    if n > 2 and b > 0.0:
+    if n_eff > 2 and b > 0.0:
         j00 = j01 = j11 = 0.0
         for x in xs:
             if x <= 0.0:
@@ -369,7 +368,7 @@ def _power_nls_fit(xs, ys):
             j11 += jb * jb
         det = j00 * j11 - j01 * j01
         if det > 0.0 and math.isfinite(det):
-            s2 = max(0.0, sse) / (n - 2)
+            s2 = max(0.0, sse) / (n_eff - 2)
             s = math.sqrt(s2)
             scale_sd = math.sqrt(max(0.0, s2 * j11 / det))
             exponent_sd = math.sqrt(max(0.0, s2 * j00 / det))

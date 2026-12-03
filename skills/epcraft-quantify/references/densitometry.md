@@ -106,11 +106,11 @@ Use `lane[:band][@concentration]` for each entry, with band indices counted from
 
 **Replicate bars.** A standard point that was measured more than once (`n > 1`) carries a bar drawn **along the area axis**, through the point, with small caps at both ends. Its half-length is the point's `sd` — the spread of the replicate **areas** in `gray·cm` (§5), the same number `curve.json` stores — so the bar is read on the x axis (gray*cm) and never on the mass axis: it says how far apart the replicate measurements landed, not ±mass. A point with a single measurement (`n = 1`, `sd` `null`) gets no bar. The plot is the quick check that replicates exist and roughly how tight they are; for the exact numbers read `sd` / `cv_pct` in `curve.json` (§5).
 
-## 5. Two fits, standard-lane grammar, replicates and drops
+## 5. Three fits, standard-lane grammar, replicates and drops
 
 Standard lanes are given on the command line only (`--std`), never in a config file: `2=20,3=10,4=5` is `lane=mass`. Without an index the lane's **strongest band** (`strongest`) is used, `3:2=10` is the second band from the top (1-based), and `4:*=5` is the whole lane's total area. The mass unit is `--unit` (default `ug`); it is written to `curve.json`'s `unit` and does not change any number. The lanes named in `--std` must exist in the dens and must not be marker lanes; a lane given twice, a band index out of range and a negative or non-finite mass each produce a one-line error and exit 2.
 
-The two fits (`--fit`):
+The three fits (`--fit`):
 
 | `--fit` | Model | Parameters | Notes |
 |---|---|---|---|

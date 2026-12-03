@@ -528,6 +528,78 @@ def check_power_nls_and_legacy_log10():
     q_leg = densitometry.quantify(dens_mid, legacy_curve, [densitometry.parse_sample("Mid=5")])
     m_leg = q_leg["samples"][0]["members"][0]
     assert m_leg["equiv"] is not None and m_leg["equiv_sd"] is not None and m_leg["equiv_sd"] > 0.0
+
+    # 1) 2 positive standards + 1 flat zero-area blank -> n_eff == 2 -> no fake ±0 uncertainty
+    dens_2pos_blank = {
+        "version": 1,
+        "kind": "ep-craft-densitometry",
+        "source": {"report": "test.mw.json", "flank_cm": 0.15, "min_ink": 0.5},
+        "lanes": [
+            {"lane": 1, "name": "Blank", "marker": False, "trimmed": False,
+             "profile": {"y_cm": [1.0, 2.0, 3.0], "gray": [250.0, 250.0, 250.0],
+                         "baseline_global": [250.0, 250.0, 250.0]},
+             "bands": []},
+            {"lane": 2, "name": "Std 0.5", "marker": False, "trimmed": False,
+             "bands": [{"index": 1, "mw_kda": 66.0, "strongest": True,
+                        "area_flank": 2.0, "area_global": 2.0,
+                        "window_flank": [1.2, 1.8], "window_global": [1.2, 1.8]}]},
+            {"lane": 3, "name": "Std 1.5", "marker": False, "trimmed": False,
+             "bands": [{"index": 1, "mw_kda": 66.0, "strongest": True,
+                        "area_flank": 5.0, "area_global": 5.0,
+                        "window_flank": [1.2, 1.8], "window_global": [1.2, 1.8]}]},
+            _mk_lane(4, "Sample", 3.0),
+        ],
+    }
+    c_2pos = densitometry.build_curve(
+        dens_2pos_blank, [(1, None, 0.0), (2, None, 0.5), (3, None, 1.5)],
+        fit="power", unit="mg/mL",
+    )
+    fp_2pos = c_2pos["fit_params"]
+    assert fp_2pos["n"] == 3
+    for k in ("residual_sd", "scale_sd", "exponent_sd", "cov_scale_exponent"):
+        assert fp_2pos[k] is None, (k, fp_2pos)
+    q_2pos = densitometry.quantify(dens_2pos_blank, c_2pos, [densitometry.parse_sample("S=4")])
+    assert q_2pos["samples"][0]["members"][0]["equiv"] is not None
+    assert q_2pos["samples"][0]["members"][0]["equiv_sd"] is None
+
+    # 2) Blank point + negative log-log initial slope still falls back to positive init
+    dens_fb = {
+        "version": 1,
+        "kind": "ep-craft-densitometry",
+        "source": {"report": "test.mw.json", "flank_cm": 0.15, "min_ink": 0.5},
+        "lanes": [
+            {"lane": 1, "name": "Blank", "marker": False, "trimmed": False,
+             "profile": {"y_cm": [1.0, 2.0, 3.0], "gray": [250.0, 250.0, 250.0],
+                         "baseline_global": [250.0, 250.0, 250.0]},
+             "bands": []},
+            {"lane": 2, "name": "S1", "marker": False, "trimmed": False,
+             "bands": [{"index": 1, "mw_kda": 66.0, "strongest": True,
+                        "area_flank": 39.685, "area_global": 39.685,
+                        "window_flank": [1.2, 1.8], "window_global": [1.2, 1.8]}]},
+            {"lane": 3, "name": "S2", "marker": False, "trimmed": False,
+             "bands": [{"index": 1, "mw_kda": 66.0, "strongest": True,
+                        "area_flank": 62.648, "area_global": 62.648,
+                        "window_flank": [1.2, 1.8], "window_global": [1.2, 1.8]}]},
+            {"lane": 4, "name": "S3", "marker": False, "trimmed": False,
+             "bands": [{"index": 1, "mw_kda": 66.0, "strongest": True,
+                        "area_flank": 71.992, "area_global": 71.992,
+                        "window_flank": [1.2, 1.8], "window_global": [1.2, 1.8]}]},
+        ],
+    }
+    c_fb = densitometry.build_curve(
+        dens_fb, [(1, None, 0.0), (2, None, 5.185), (3, None, 1.909), (4, None, 6.974)],
+        fit="power", unit="mg/mL",
+    )
+    assert c_fb["fit_params"]["exponent"] > 0.0, c_fb["fit_params"]
+
+    # 3) Non-PSD hand-edited NLS covariance triple is rejected cleanly
+    bad_cov_curve = dict(c_2pos)
+    bad_cov_curve["fit_params"] = dict(
+        c_2pos["fit_params"],
+        residual_sd=0.01, scale_sd=1e-6, exponent_sd=1.0, cov_scale_exponent=5.0,
+    )
+    q_bad_cov = densitometry.quantify(dens_2pos_blank, bad_cov_curve, [densitometry.parse_sample("S=4")])
+    assert q_bad_cov["samples"][0]["members"][0]["equiv_sd"] is None
     return 1
 
 

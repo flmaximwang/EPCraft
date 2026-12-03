@@ -191,7 +191,7 @@ def _add_curve(actions):
     p.add_argument("--std", required=True,
                    help="standard lanes, e.g. 2=20,3:2=10,4:*=5 (lane[:band]=mass; default the "
                         "lane's strongest band, :* the whole-lane total, mass 0 a blank standard "
-                        "lane — linear fit only)")
+                        "lane — linear or power fit)")
     p.add_argument("--out", help="curve.json path (default: fig.dens.json → fig.curve.json)")
     p.add_argument("--baseline", choices=list(densitometry.BASELINES), default="flank",
                    help="baseline column that drives the curve (default %(default)s)")

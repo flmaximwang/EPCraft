@@ -49,13 +49,15 @@ J_i = \begin{cases}
 \end{cases}
 $$
 
-- 当 $n > 2$ 且 $\det(J^T J) > 0$：
-  - $s = \sqrt{\text{SS}_{\text{res}} / (n - 2)}$（`residual_sd`，单位与 `curve["unit"]` 相同）
+记有效观测点数 $n_{\text{eff}} = \#\{i : x_i > 0\}$（拟合面积为 0 的空白点恒满足 $f(0) \equiv 0$ 且 $J_i = [0, 0]$，不提供残差自由度）：
+
+- 当 $n_{\text{eff}} > 2$ 且 $\det(J^T J) > 0$：
+  - $s = \sqrt{\text{SS}_{\text{res}} / (n_{\text{eff}} - 2)}$（`residual_sd`，单位与 `curve["unit"]` 相同）
   - $\Sigma = s^2 (J^T J)^{-1}$：
     - `scale_sd` $= \sqrt{\Sigma_{00}}$
     - `exponent_sd` $= \sqrt{\Sigma_{11}}$
     - `cov_scale_exponent` $= \Sigma_{01}$
-- 当 $n \le 2$ 或 $J^T J$ 奇异：上述 4 个统计字段均为 `null`。
+- 当 $n_{\text{eff}} \le 2$ 或 $J^T J$ 奇异：上述 4 个统计字段均为 `null`（避免 2 个正标样 + 1 个零面积空白道产生虚假的 `±0`）。
 - `fit_params` 字段集合（`space: "nls"`）：
   - `scale`（4 位小数）、`exponent`（4 位小数）、`r2`（4 位小数）、`n`（整数）、`space: "nls"`
   - `scale_sd`、`exponent_sd`、`cov_scale_exponent`、`residual_sd`（6 位有效数字，避免极小/极大尺度下协方差舍入破坏半正定性；不可得时为 `null`）
