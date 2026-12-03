@@ -1468,6 +1468,59 @@ def check_chain_synthetic():
     return True
 
 
+def check_extrapolated_sample_fit_bar():
+    """Explicitly extrapolated samples (equiv + equiv_sd) draw ±1 SD bars while staying hollow red."""
+    curve = _linear_curve()
+    fp = curve["fit_params"]
+    ex_area = 13.0  # > volume_max (11.0)
+    ex_equiv = fp["intercept"] + fp["slope"] * ex_area
+    # Series-format quant with one in-range lane and one explicitly extrapolated high lane
+    quant = {
+        "kind": QUANT_KIND,
+        "version": 1,
+        "baseline": "flank",
+        "fit": "linear",
+        "unit": "ug",
+        "accept_extrapolation": True,
+        "samples": [
+            {
+                "name": "ExSeries",
+                "members": [
+                    {
+                        "lane": 9, "band": 1, "ratio": 1.0, "area": 4.2,
+                        "equiv": fp["intercept"] + fp["slope"] * 4.2, "equiv_sd": 1.5,
+                        "conc": fp["intercept"] + fp["slope"] * 4.2, "conc_sd": 1.5,
+                        "out_of_range": False, "used": True,
+                    },
+                    {
+                        "lane": 12, "band": 1, "ratio": 1.0, "area": ex_area,
+                        "equiv": ex_equiv, "equiv_sd": 3.0,
+                        "conc": ex_equiv, "conc_sd": 3.0,
+                        "out_of_range": True, "used": True,
+                    },
+                ],
+                "est": {
+                    "method": "mean", "conc": 36.75, "conc_sd": 15.75, "sem": 15.75,
+                    "common_pct": 5.0, "n": 2, "n_used": 2, "extrapolated": True,
+                    "mean": {"conc": 36.75, "sd": 22.27, "sem": 15.75},
+                    "ratio": None, "notes": [],
+                },
+            }
+        ],
+    }
+    with tempfile.TemporaryDirectory() as td:
+        (_w, _h), fig, _caught, _out = _render_file(td, "extrap_sd.png", curve, quant=quant)
+        main, _resid = _pair(fig)
+        bar = _yerr_at(main, ex_area, ex_equiv, 0.3, 1e9)
+        assert bar is not None, "显式外推样品带（带 equiv_sd）没有画出竖直 ±1 SD 棒"
+        lo, hi = bar
+        assert abs((hi - lo) / 2.0 - 3.0) <= 0.3, "外推样品 SD 棒半高 %.3f ≠ 3.0" % ((hi - lo) / 2.0)
+        labels = [label.strip() for _h, label in _legend_entries(fig)]
+        assert "extrapolated sample" in labels, "缺少 extrapolated sample 图例：%r" % labels
+        assert "±1 SD fit" in labels, "缺少 ±1 SD fit 图例：%r" % labels
+    return True
+
+
 CHECKS = (
     check_cli_parser,
     check_default_path_and_alias,
@@ -1485,6 +1538,7 @@ CHECKS = (
     check_quant_markers,
     check_sample_fit_bars,
     check_sample_fit_bars_absent,
+    check_extrapolated_sample_fit_bar,
     check_dashed_extrapolated_samples,
     check_curve_fixed_geometry,
     check_quant_absent_identical,

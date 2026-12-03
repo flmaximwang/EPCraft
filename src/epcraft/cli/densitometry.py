@@ -598,6 +598,7 @@ def cmd_quantify(args):
         drop_sample=drop_sample,
         sample_band=sample_band,
         load_cv=args.load_cv,
+        accept_extrapolation=args.accept_extrapolation,
         dens_path=args.dens,
         curve_path=args.curve,
     )
@@ -632,6 +633,8 @@ def _add_quantify(actions):
                    help="sample lane(s) to exclude from series merge (repeatable or comma-separated)")
     p.add_argument("--load-cv", type=float, metavar="PCT",
                    help="optional loading volume CV (%%) folded into common_pct")
+    p.add_argument("--accept-extrapolation", action="store_true",
+                   help="allow extrapolating sample bands outside the standard curve range (default: refuse)")
     p.add_argument("--report", nargs="?", const=True, default=None, metavar="PATH",
                    help="write standalone Markdown report (default: <out stem>.report.md)")
     p.set_defaults(func=cmd_quantify)

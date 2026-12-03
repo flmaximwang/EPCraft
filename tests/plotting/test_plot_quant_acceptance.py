@@ -239,12 +239,111 @@ def _check_cli_and_errors():
             raise AssertionError("expected ValueError for non-.png out")
 
 
+def _check_extrapolated_styling_and_footer():
+    from epcraft import plotting as dens_plot
+    from epcraft.plotting.render import DROP_RGB, OOR_RGB, _mcolor
+    q = {
+        "kind": densitometry.QUANT_KIND,
+        "version": 1,
+        "baseline": "flank",
+        "fit": "linear",
+        "unit": "mg/mL",
+        "load_cv_pct": 3.0,
+        "accept_extrapolation": True,
+        "samples": [
+            {
+                "name": "ExRatio",
+                "band_mw": None,
+                "members": [
+                    {
+                        "lane": 12, "band": 1, "ratio": 1.0, "area": 0.4,
+                        "equiv": 0.08, "equiv_sd": 0.02,
+                        "conc": 0.08, "conc_sd": 0.02,
+                        "out_of_range": True, "used": True,
+                    },
+                    {
+                        "lane": 13, "band": 1, "ratio": 2.0, "area": 1.2,
+                        "equiv": 0.16, "equiv_sd": 0.02,
+                        "conc": 0.08, "conc_sd": 0.01,
+                        "out_of_range": False, "used": True,
+                    },
+                    {
+                        "lane": 14, "band": 1, "ratio": 3.0, "area": 0.2,
+                        "equiv": 0.04, "equiv_sd": 0.02,
+                        "conc": 0.013, "conc_sd": 0.007,
+                        "out_of_range": True, "used": False,
+                    },
+                ],
+                "est": {
+                    "method": "ratio", "conc": 0.08, "conc_sd": 0.002, "sem": 0.002,
+                    "common_pct": 5.0, "n": 3, "n_used": 2, "extrapolated": True,
+                    "mean": {"conc": 0.08, "sd": 0.0, "sem": 0.0},
+                    "ratio": {"conc": 0.08, "slope_sd": 0.002, "r2": 1.0,
+                              "intercept": None, "intercept_sd": None, "nonlinear": False},
+                    "notes": [],
+                },
+            },
+            {
+                "name": "ExMean",
+                "band_mw": None,
+                "members": [
+                    {
+                        "lane": 15, "band": 1, "ratio": 1.0, "area": 0.4,
+                        "equiv": 0.08, "equiv_sd": 0.02,
+                        "conc": 0.08, "conc_sd": 0.02,
+                        "out_of_range": True, "used": True,
+                    },
+                    {
+                        "lane": 16, "band": 1, "ratio": 1.0, "area": 1.2,
+                        "equiv": 0.16, "equiv_sd": 0.02,
+                        "conc": 0.16, "conc_sd": 0.02,
+                        "out_of_range": False, "used": True,
+                    },
+                ],
+                "est": {
+                    "method": "mean", "conc": 0.12, "conc_sd": 0.04, "sem": 0.04,
+                    "common_pct": 5.0, "n": 2, "n_used": 2, "extrapolated": True,
+                    "mean": {"conc": 0.12, "sd": 0.0566, "sem": 0.04},
+                    "ratio": None, "notes": [],
+                },
+            },
+        ],
+    }
+    with tempfile.TemporaryDirectory() as td:
+        out = os.path.join(td, "extrap.quant.png")
+        with _capture_figures() as cap:
+            w, h = dens_plot.plot_quant(q, out, width=1200, cols=2)
+        assert w == 1200 and h > 400
+        fig, _ = cap[0]
+        assert len(fig.axes) == 2
+        texts = "\n".join(_fig_texts(fig))
+        assert texts.count("· extrapolated") == 2, f"expected 2 footer extrapolated markers: {texts}"
+        oor_color = _mcolor(OOR_RGB)
+        drop_color = _mcolor(DROP_RGB)
+        for ax in fig.axes:
+            leg_texts = [t.get_text() for t in ax.get_legend().get_texts()]
+            assert "extrapolated sample" in leg_texts, leg_texts
+            # Check that at least one marker is hollow red OOR_RGB
+            markers = [ln for ln in ax.lines if ln.get_marker() == "s"]
+            assert any(
+                ln.get_markerfacecolor() == "white" and ln.get_markeredgecolor() == oor_color
+                for ln in markers
+            ), "expected hollow red extrapolated sample marker"
+        # First panel also has a dropped OOR member -> must stay hollow orange DROP_RGB
+        ratio_markers = [ln for ln in fig.axes[0].lines if ln.get_marker() == "s"]
+        assert any(
+            ln.get_markerfacecolor() == "white" and ln.get_markeredgecolor() == drop_color
+            for ln in ratio_markers
+        ), "dropped OOR member should stay hollow orange"
+
+
 def run():
     checks = [
         _check_ratio_mode,
         _check_mean_and_grid_mode,
         _check_legacy_lanes_and_non_ascii_warning,
         _check_cli_and_errors,
+        _check_extrapolated_styling_and_footer,
     ]
     for fn in checks:
         fn()

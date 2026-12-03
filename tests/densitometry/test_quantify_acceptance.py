@@ -72,6 +72,8 @@ def _dens():
             {"lane": 13, "label": "NL1", "bands": [_band(1, 1.5, 66.0, 24.0, 23.0)]},
             {"lane": 14, "label": "NL2", "bands": [_band(1, 1.5, 66.0, 32.0, 30.5)]},
             {"lane": 15, "label": "NL4", "bands": [_band(1, 1.5, 66.0, 40.0, 38.0)]},
+            # Low out-of-range lane (lane 16: area 5.0 < vmin 10.2)
+            {"lane": 16, "label": "LowOOR", "bands": [_band(1, 1.5, 66.0, 5.0, 4.8)]},
         ],
     }
 
@@ -292,6 +294,139 @@ def check_no_scatter_and_reports_and_cli():
     return 1
 
 
+def check_accept_extrapolation():
+    dens = _dens()
+    curve = _curve(dens)
+
+    # 1. Default refuses OOR on both ends and sets flags false
+    q_default = densitometry.quantify(
+        dens, curve,
+        [densitometry.parse_sample("High=12"), densitometry.parse_sample("Low=16")],
+    )
+    assert q_default["accept_extrapolation"] is False
+    for s in q_default["samples"]:
+        assert s["est"]["conc"] is None
+        assert s["est"]["extrapolated"] is False
+        assert s["members"][0]["out_of_range"] is True
+        assert s["members"][0]["equiv"] is None
+    txt_def = densitometry.format_quant(q_default, curve=curve)
+    assert "超标曲范围" in txt_def and "[含外推]" not in txt_def
+    md_def = densitometry.format_quant_report(q_default, curve=curve)
+    assert "默认拒绝外推" in md_def and "| 超范围 |" in md_def
+
+    # 2. accept_extrapolation=True allows both low and high ends, single / mean / ratio
+    samples = [
+        densitometry.parse_sample("HighSingle=12"),
+        densitometry.parse_sample("LowSingle=16"),
+        densitometry.parse_sample("MixMean=6,7,12"),
+        densitometry.parse_sample("MixRatio=16@0.25,8@1.2,12@6"),
+        densitometry.parse_sample("DropOOR=6,7,12"),
+    ]
+    q = densitometry.quantify(dens, curve, samples[:4])
+    assert q["accept_extrapolation"] is False
+
+    q_ex = densitometry.quantify(dens, curve, samples[:4], accept_extrapolation=True)
+    assert q_ex["accept_extrapolation"] is True
+    by_name = {s["name"]: s for s in q_ex["samples"]}
+
+    hs = by_name["HighSingle"]
+    assert hs["members"][0]["out_of_range"] is True
+    assert hs["members"][0]["equiv"] is not None and hs["members"][0]["equiv"] > 2.5
+    assert hs["members"][0]["equiv_sd"] is not None and hs["members"][0]["equiv_sd"] > 0
+    assert hs["members"][0]["conc"] == hs["members"][0]["equiv"]
+    assert hs["members"][0]["conc_sd"] == hs["members"][0]["equiv_sd"]
+    assert hs["est"]["method"] == "single"
+    assert hs["est"]["extrapolated"] is True
+    assert any("高于标曲范围" in n and "结果含外推" in n for n in hs["est"]["notes"])
+
+    ls = by_name["LowSingle"]
+    assert ls["members"][0]["out_of_range"] is True
+    assert ls["members"][0]["equiv"] is not None and 0 < ls["members"][0]["equiv"] < 0.25
+    assert ls["members"][0]["equiv_sd"] is not None and ls["members"][0]["equiv_sd"] > 0
+    assert ls["members"][0]["conc"] == ls["members"][0]["equiv"]
+    assert ls["members"][0]["conc_sd"] == ls["members"][0]["equiv_sd"]
+    assert ls["est"]["method"] == "single"
+    assert ls["est"]["extrapolated"] is True
+    assert any("低于标曲范围" in n and "结果含外推" in n for n in ls["est"]["notes"])
+
+    mm = by_name["MixMean"]
+    assert mm["est"]["method"] == "mean"
+    assert mm["est"]["extrapolated"] is True
+    assert mm["est"]["n_used"] == 3 and mm["est"]["conc"] is not None
+
+    mr = by_name["MixRatio"]
+    assert mr["est"]["method"] == "ratio"
+    assert mr["est"]["extrapolated"] is True
+    assert any("低于标曲范围" in n and "高于标曲范围" in n for n in mr["est"]["notes"])
+
+    # 3. Dropped OOR lane still gets its value, but does not mark series extrapolated
+    q_drop = densitometry.quantify(
+        dens, curve, [densitometry.parse_sample("DropOOR=6,7,12")],
+        drop_sample={12}, accept_extrapolation=True,
+    )
+    est_drop = q_drop["samples"][0]["est"]
+    m12 = [m for m in q_drop["samples"][0]["members"] if m["lane"] == 12][0]
+    assert m12["used"] is False and m12["out_of_range"] is True
+    assert m12["equiv"] is not None and m12["conc"] is not None
+    assert est_drop["extrapolated"] is False
+    assert est_drop["method"] == "mean" and est_drop["n_used"] == 2
+
+    # 4. Non-positive hard guard stays enforced even with accept_extrapolation=True
+    neg_curve = dict(curve)
+    neg_curve["fit_params"] = dict(curve["fit_params"], intercept=-0.5, slope=0.025)
+    q_nonpos = densitometry.quantify(
+        dens, neg_curve, [densitometry.parse_sample("NegLow=16")],
+        accept_extrapolation=True,
+    )
+    assert q_nonpos["samples"][0]["members"][0]["out_of_range"] is True
+    assert q_nonpos["samples"][0]["members"][0]["equiv"] is None
+    assert q_nonpos["samples"][0]["est"]["conc"] is None
+    assert q_nonpos["samples"][0]["est"]["extrapolated"] is False
+    assert "拟合值非正（超标曲范围）" in densitometry.format_quant(q_nonpos, curve=neg_curve)
+    assert "| 超范围/非正 |" in densitometry.format_quant_report(q_nonpos, curve=neg_curve)
+
+    # 5. Power fit negative area hard guard still raises RuntimeError
+    p_curve = _curve(dens, fit="power")
+    bad_dens = dict(dens)
+    bad_dens["lanes"] = list(dens["lanes"]) + [
+        {"lane": 17, "label": "NegArea", "bands": [_band(1, 1.5, 66.0, -2.0, -2.0)]},
+    ]
+    _assert_raises_msg(
+        lambda: densitometry.quantify(
+            bad_dens, p_curve, [densitometry.parse_sample("BadPow=17")],
+            accept_extrapolation=True,
+        ),
+        "幂律标曲不能算负面积", "power negative area",
+    )
+
+    # 6. CLI --accept-extrapolation + --report end-to-end
+    with tempfile.TemporaryDirectory() as td:
+        dens_path = os.path.join(td, "fig.dens.json")
+        curve_path = os.path.join(td, "fig.curve.json")
+        densitometry.write_json(dens, dens_path)
+        densitometry.write_json(curve, curve_path)
+        rc, out, err = _run_cli([
+            "dens", "quantify",
+            "--dens", dens_path,
+            "--curve", curve_path,
+            "--sample", "Mix=6,7,12",
+            "--accept-extrapolation",
+            "--report",
+        ])
+        assert rc == 0, "CLI failed rc=%r stderr=%r" % (rc, err)
+        assert "[含外推]" in out and "[外推]" in out
+        with open(os.path.join(td, "fig.quant.json"), encoding="utf-8") as fh:
+            q_disk = json.load(fh)
+        with open(os.path.join(td, "fig.report.md"), encoding="utf-8") as fh:
+            md_disk = fh.read()
+        assert q_disk["accept_extrapolation"] is True
+        assert q_disk["samples"][0]["est"]["extrapolated"] is True
+        assert "允许外推" in md_disk
+        assert "mean（含外推）" in md_disk
+        assert "| 外推（超范围） |" in md_disk
+    return 1
+
+
 def run():
     checks = [
         check_parsers,
@@ -299,6 +434,7 @@ def run():
         check_nonlinear_ratio_fallback,
         check_sample_band_and_drop_sample,
         check_no_scatter_and_reports_and_cli,
+        check_accept_extrapolation,
     ]
     passed = 0
     for fn in checks:

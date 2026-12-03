@@ -405,8 +405,9 @@ def _common_pct(active, fit, stats, load_cv):
 # ------------------------------------------------------------------ main quantify
 
 def quantify(dens, curve, samples, *, drop_sample=(), sample_band=None, load_cv=None,
-             dens_path="", curve_path=""):
+             accept_extrapolation=False, dens_path="", curve_path=""):
     """dens.json + curve.json + sample series → quant.json (ep-srz)."""
+    accept_extrapolation = bool(accept_extrapolation)
     if not isinstance(dens, dict):
         raise RuntimeError("quantify：dens 不是 dict（收到 %s）" % type(dens).__name__)
     if not isinstance(curve, dict):
@@ -476,7 +477,7 @@ def quantify(dens, curve, samples, *, drop_sample=(), sample_band=None, load_cv=
 
             equiv, equiv_sd, conc, conc_sd = None, None, None, None
             nonpos = False
-            if not oor:
+            if not oor or accept_extrapolation:
                 val = _equiv_from_area(area, curve, fit_params)
                 if val <= 0.0:
                     nonpos = True
@@ -514,6 +515,8 @@ def quantify(dens, curve, samples, *, drop_sample=(), sample_band=None, load_cv=
                 "_conc": conc,
                 "_conc_sd": conc_sd,
                 "oor": oor,
+                "below": bool(below),
+                "above": bool(above),
                 "nonpos": nonpos,
                 "used": used,
             })
@@ -523,13 +526,14 @@ def quantify(dens, curve, samples, *, drop_sample=(), sample_band=None, load_cv=
         n_total = len(internal)
         n_used = len(active)
 
-        bad_oor = [m["lane"] for m in active if m["oor"]]
+        bad_oor = [m["lane"] for m in active if m["oor"]] if not accept_extrapolation else []
         bad_nonpos = [m["lane"] for m in active if m["nonpos"]]
 
         if n_used == 0:
             est = {
                 "method": None, "conc": None, "conc_sd": None, "sem": None,
                 "common_pct": None, "n": n_total, "n_used": 0,
+                "extrapolated": False,
                 "mean": None, "ratio": None, "notes": ["所有成员均已剔除，无法合并"],
             }
             notes.append("样品 %s：所有成员均已剔除，不给合并浓度" % sname)
@@ -545,47 +549,65 @@ def quantify(dens, curve, samples, *, drop_sample=(), sample_band=None, load_cv=
             est = {
                 "method": None, "conc": None, "conc_sd": None, "sem": None,
                 "common_pct": None, "n": n_total, "n_used": n_used,
+                "extrapolated": False,
                 "mean": None, "ratio": None, "notes": series_notes,
             }
-        elif n_used == 1:
-            m0 = active[0]
-            cpct = _common_pct(active, fit, stats, load_cv)
-            est = {
-                "method": "single",
-                "conc": _num(m0["_conc"], 3),
-                "conc_sd": None,
-                "sem": None,
-                "common_pct": cpct,
-                "n": n_total,
-                "n_used": 1,
-                "mean": {"conc": _num(m0["_conc"], 3), "sd": None, "sem": None},
-                "ratio": None,
-                "notes": [],
-            }
         else:
-            mean_est = _weighted_mean(active)
-            ratio_est = _ratio_regression(active)
-            if ratio_est is not None and ratio_est["nonlinear"]:
-                warn = "该系列上样比例不线性（截距显著偏离原点），ratio 合并不可信"
+            extrap_active = [m for m in active if m["oor"]]
+            is_extrap = bool(accept_extrapolation and extrap_active)
+            if is_extrap:
+                low_lanes = [m["lane"] for m in extrap_active if m["below"]]
+                high_lanes = [m["lane"] for m in extrap_active if m["above"]]
+                parts = []
+                if low_lanes:
+                    parts.append("泳道 %s 低于标曲范围（%s–%s）" % (_runs(low_lanes), _fmt_sig(vmin), _fmt_sig(vmax)))
+                if high_lanes:
+                    parts.append("泳道 %s 高于标曲范围（%s–%s）" % (_runs(high_lanes), _fmt_sig(vmin), _fmt_sig(vmax)))
+                warn = "；".join(parts) + "，结果含外推"
                 series_notes.append(warn)
                 notes.append("样品 %s：%s" % (sname, warn))
-            use_ratio = ratio_est is not None and not ratio_est["nonlinear"]
-            method = "ratio" if use_ratio else "mean"
-            conc_val = ratio_est["conc"] if use_ratio else mean_est["conc"]
-            conc_sd_val = ratio_est["slope_sd"] if use_ratio else mean_est["sem"]
-            cpct = _common_pct(active, fit, stats, load_cv)
-            est = {
-                "method": method,
-                "conc": conc_val,
-                "conc_sd": conc_sd_val,
-                "sem": mean_est["sem"],
-                "common_pct": cpct,
-                "n": n_total,
-                "n_used": n_used,
-                "mean": {k: v for k, v in mean_est.items() if not k.startswith("_")},
-                "ratio": None if ratio_est is None else {k: v for k, v in ratio_est.items() if not k.startswith("_")},
-                "notes": series_notes,
-            }
+
+            if n_used == 1:
+                m0 = active[0]
+                cpct = _common_pct(active, fit, stats, load_cv)
+                est = {
+                    "method": "single",
+                    "conc": _num(m0["_conc"], 3),
+                    "conc_sd": None,
+                    "sem": None,
+                    "common_pct": cpct,
+                    "n": n_total,
+                    "n_used": 1,
+                    "extrapolated": is_extrap,
+                    "mean": {"conc": _num(m0["_conc"], 3), "sd": None, "sem": None},
+                    "ratio": None,
+                    "notes": series_notes,
+                }
+            else:
+                mean_est = _weighted_mean(active)
+                ratio_est = _ratio_regression(active)
+                if ratio_est is not None and ratio_est["nonlinear"]:
+                    warn = "该系列上样比例不线性（截距显著偏离原点），ratio 合并不可信"
+                    series_notes.append(warn)
+                    notes.append("样品 %s：%s" % (sname, warn))
+                use_ratio = ratio_est is not None and not ratio_est["nonlinear"]
+                method = "ratio" if use_ratio else "mean"
+                conc_val = ratio_est["conc"] if use_ratio else mean_est["conc"]
+                conc_sd_val = ratio_est["slope_sd"] if use_ratio else mean_est["sem"]
+                cpct = _common_pct(active, fit, stats, load_cv)
+                est = {
+                    "method": method,
+                    "conc": conc_val,
+                    "conc_sd": conc_sd_val,
+                    "sem": mean_est["sem"],
+                    "common_pct": cpct,
+                    "n": n_total,
+                    "n_used": n_used,
+                    "extrapolated": is_extrap,
+                    "mean": {k: v for k, v in mean_est.items() if not k.startswith("_")},
+                    "ratio": None if ratio_est is None else {k: v for k, v in ratio_est.items() if not k.startswith("_")},
+                    "notes": series_notes,
+                }
 
         out_samples.append({
             "name": sname,
@@ -604,6 +626,7 @@ def quantify(dens, curve, samples, *, drop_sample=(), sample_band=None, load_cv=
         "fit": fit,
         "unit": unit,
         "load_cv_pct": None if load_cv is None else _num(load_cv, 2),
+        "accept_extrapolation": accept_extrapolation,
         "source": {
             "dens": dens_path,
             "curve": curve_path,
@@ -659,6 +682,7 @@ def format_quant(quant, curve=None):
         head += "；跳过 %d 条标准道" % skipped
 
     lines = [head]
+    accept_extrap = bool(quant.get("accept_extrapolation"))
     for s in quant.get("samples") or []:
         est = s.get("est") or {}
         method = est.get("method")
@@ -678,17 +702,29 @@ def format_quant(quant, curve=None):
         cpct = est.get("common_pct")
         if _finite_number(cpct):
             summary += "，共同模 ±%s%%" % _fmt_trim(cpct, 2)
+        if est.get("extrapolated"):
+            summary += " [含外推]"
         lines.append("样品 %s：%s" % (s["name"], summary))
 
         for m in s.get("members") or []:
-            tag = "" if m.get("used", True) else " [已剔除]"
+            tags = []
             if m.get("out_of_range"):
-                val_txt = "超标曲范围"
+                if m.get("conc") is not None:
+                    sd_txt = (" ± %s" % _fmt_sig(m["conc_sd"])) if _finite_number(m.get("conc_sd")) else ""
+                    val_txt = "%s%s %s" % (_fmt_value(m["conc"]), sd_txt, unit)
+                    tags.append("[外推]")
+                elif accept_extrap:
+                    val_txt = "拟合值非正（超标曲范围）"
+                else:
+                    val_txt = "超标曲范围"
             elif m.get("conc") is None:
                 val_txt = "拟合值非正"
             else:
                 sd_txt = (" ± %s" % _fmt_sig(m["conc_sd"])) if _finite_number(m.get("conc_sd")) else ""
                 val_txt = "%s%s %s" % (_fmt_value(m["conc"]), sd_txt, unit)
+            if not m.get("used", True):
+                tags.append("[已剔除]")
+            tag = (" " + " ".join(tags)) if tags else ""
             mw_txt = ("%.1f kDa" % m["mw_kda"]) if _finite_number(m.get("mw_kda")) else "— kDa"
             lines.append("  泳道 %d.%s（%s，ratio=%s，面积 %.1f）：%s%s"
                          % (m["lane"], m.get("band") or "?", mw_txt, _fmt_trim(m["ratio"], 3),
@@ -729,6 +765,8 @@ def format_quant_report(quant, curve=None):
     unit = str(quant.get("unit") or "ug")
     baseline = quant.get("baseline") or "flank"
     fit = quant.get("fit") or "linear"
+    accept_extrap = bool(quant.get("accept_extrapolation"))
+    extrap_txt = "允许外推（`--accept-extrapolation`，超范围数值仅供参考）" if accept_extrap else "默认拒绝外推"
 
     md = [
         "<!-- kind: %s -->" % REPORT_KIND,
@@ -739,6 +777,7 @@ def format_quant_report(quant, curve=None):
         "- **基线 / 拟合**：`%s` / `%s`（单位：`%s`）" % (baseline, fit, unit),
         "- **标曲方程**：%s" % _curve_equation_md(curve),
         "- **换算口径**：`conc_i = C_equiv_i / sample_standard_ratio_i`（当量浓度直算，跳过质量中间步；默认 ratio=1 为等体积当量）",
+        "- **外推口径**：%s" % extrap_txt,
         "",
         "## 2. 样品系列汇总",
         "",
@@ -749,6 +788,8 @@ def format_quant_report(quant, curve=None):
     for s in quant.get("samples") or []:
         est = s.get("est") or {}
         method = est.get("method") or "—"
+        if est.get("extrapolated") and method != "—":
+            method = "%s（含外推）" % method
         conc_txt = _fmt_value(est["conc"]) if _finite_number(est.get("conc")) else "—"
         sem_txt = ("±%s" % _fmt_sig(est["sem"])) if _finite_number(est.get("sem")) else "—"
         cpct_txt = ("±%s%%" % _fmt_trim(est["common_pct"], 2)) if _finite_number(est.get("common_pct")) else "—"
@@ -774,7 +815,19 @@ def format_quant_report(quant, curve=None):
             c_txt = _fmt_value(m["conc"]) if _finite_number(m.get("conc")) else "—"
             if _finite_number(m.get("conc_sd")) and c_txt != "—":
                 c_txt = "%s ± %s" % (c_txt, _fmt_sig(m["conc_sd"]))
-            status = "剔除" if not m.get("used", True) else ("超范围" if m.get("out_of_range") else ("非正" if m.get("conc") is None else "有效"))
+            if not m.get("used", True):
+                status = "剔除"
+            elif m.get("out_of_range"):
+                if m.get("conc") is not None:
+                    status = "外推（超范围）"
+                elif accept_extrap:
+                    status = "超范围/非正"
+                else:
+                    status = "超范围"
+            elif m.get("conc") is None:
+                status = "非正"
+            else:
+                status = "有效"
             md.append("| %d | %s | %s | %s | %.3f | %s | %s | %s |"
                       % (m["lane"], m.get("band") or "—", mw_txt, _fmt_trim(m["ratio"], 3),
                          m["area"], eq_txt, c_txt, status))

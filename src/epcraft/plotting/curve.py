@@ -392,9 +392,11 @@ def _sample_bar(axes, sample, box):
 
     THE shared predicate for sample uncertainty bars: the renderer and the native legend
     entry both call it, so a key line can never advertise a bar that is not on the picture.
-    The bar stays centred on its marker and is clipped by the axes.
+    The bar stays centred on its marker and is clipped by the axes.  Both in-range samples
+    and explicitly extrapolated samples (those that carry a quantified mass/equiv together
+    with a drawable mass_sd) receive a bar; unquantified bands do not.
     """
-    if sample["out"]:
+    if not sample.get("quantified", not sample["out"]):
         return None
     sd = _drawable_sd(sample.get("mass_sd"))
     if sd is None:
@@ -466,7 +468,8 @@ def curve_layout(curve, quant=None, width=1020, *, selected_bands=None):
             label = "L%d.%s" % (no, idx) if len(bands) > 1 and idx is not None else "L%d" % no
             samples.append({"lane": no, "band": idx, "area": area, "mass": mass,
                             "mass_sd": band["mass_sd"], "out": fit_only,
-                            "outside": outside, "label": label,
+                            "outside": outside, "quantified": band["mass"] is not None,
+                            "label": label,
                             "dropped": bool(band.get("dropped")),
                             "series": band.get("series")})
 

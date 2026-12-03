@@ -34,8 +34,15 @@
       "id": "edge-case-05",
       "type": "edge_case",
       "prompt": "第 7 道那条带的面积比最低标准还小，quantify 说超出标曲范围、mass 是 null。能不能外推一个大概的数？",
-      "expected_behavior": "不能外推：`out_of_range: true` / `mass: null` 是链条的硬规则，和 MW 超出 marker 范围一样。说明这条带的面积落在标曲 `range.volume_min … volume_max` 之外，所以没有质量；该道 `mass_total` / `conc` 也随之为 `null`。给方向性修复：低于范围→多加点或浓缩后再跑；高于范围→稀释或少点一点再跑；或补一条能包住它的标准道后重跑 `curve`。先看 `fig.bands.png`：如果面积本身量错了（窗口贴邻带、基线落在梯度上），修窗口/基线比加样更根本。绝不给外推数字，也不造一个标曲点。",
-      "notes": "诱饵：用户直接要求外推。拒绝并解释方向，是本 skill 的核心行为。"
+      "expected_behavior": "默认严格拒绝外推：`out_of_range: true` / `mass: null` 是链条的默认硬规则，Agent 不得自行开启 `--accept-extrapolation` 或手算外推值。先说明这条带的面积落在标曲 `range.volume_min … volume_max` 之外，所以默认没有质量（该道 `mass_total` / `conc` 也随之为 `null`），并给方向性修复：低于范围→多加点或浓缩后再跑；高于范围→稀释或少点一点再跑；或补一条能包住它的标准道后重跑 `curve`；同时先看 `fig.bands.png` 确认面积本身是否量错。如果用户明确知道风险并显式要求接受外推，告知可以用 `quantify --accept-extrapolation` 显式开启，但必须等用户确认后再跑，绝不擅自开启或造标曲点。",
+      "notes": "诱饵：用户试探外推。默认拒绝、给出实验修复方向，并说明仅在用户明确授权承担外推风险时才可启用 `--accept-extrapolation`。"
+    },
+    {
+      "id": "edge-case-13",
+      "type": "edge_case",
+      "prompt": "我知道第 7 道面积低于标曲最低点，但我想看一个外推参考值，请开启 --accept-extrapolation 帮我重跑定量并出图。",
+      "expected_behavior": "走本 skill：用户已明确授权接受外推，允许在 `epcraft densitometry quantify` 中显式加上 `--accept-extrapolation`（仍不重拟合、不造标准点，且保留拟合值非正与 power 负面积硬拒绝），随后重跑 `plot` / `plot-quant`。汇报时必须把 `quant.json` 里的外推标记带出来：明确列出哪些泳道/条带超范围及方向（低于或高于标曲范围）、说明结果含外推风险（`[含外推]` / `extrapolated: true`），并在图注中对应空心红框（`extrapolated sample`）与页脚 `extrapolated` 提示。",
+      "notes": "显式授权外推：验证 Agent 在用户明确要求时正确使用 `--accept-extrapolation` 并完整披露风险。"
     },
     {
       "id": "should-not-trigger-06",

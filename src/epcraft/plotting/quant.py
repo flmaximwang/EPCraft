@@ -213,6 +213,7 @@ def _panel_summary_lines(panel, unit_str):
         if common_pct is not None and math.isfinite(float(common_pct))
         else ""
     )
+    extrap_str = " · extrapolated" if est.get("extrapolated") else ""
 
     if method == "ratio":
         rinfo = est.get("ratio") or {}
@@ -227,10 +228,10 @@ def _panel_summary_lines(panel, unit_str):
         if sem is not None and math.isfinite(float(sem)):
             result = (
                 f"Conc = {_fmt_val(conc)} ± {_fmt_sd(sem)}{unit_sfx} "
-                f"(ratio WLS, n={n_used}/{n_tot}){common_str}{nl_str}"
+                f"(ratio WLS, n={n_used}/{n_tot}){common_str}{nl_str}{extrap_str}"
             )
         else:
-            result = f"Conc = {_fmt_val(conc)}{unit_sfx} (ratio WLS, n={n_used}/{n_tot}){common_str}{nl_str}"
+            result = f"Conc = {_fmt_val(conc)}{unit_sfx} (ratio WLS, n={n_used}/{n_tot}){common_str}{nl_str}{extrap_str}"
         return [formula, result]
 
     if method == "mean":
@@ -241,11 +242,11 @@ def _panel_summary_lines(panel, unit_str):
             formula = f"Weighted mean: Conc = {_fmt_val(conc)} ± {_fmt_sd(sem)}{unit_sfx}{sd_str}"
             result = (
                 f"Conc = {_fmt_val(conc)} ± {_fmt_sd(sem)}{unit_sfx} "
-                f"(SEM, n={n_used}/{n_tot}){common_str}"
+                f"(SEM, n={n_used}/{n_tot}){common_str}{extrap_str}"
             )
         else:
             formula = f"Weighted mean: Conc = {_fmt_val(conc)}{unit_sfx}{sd_str}"
-            result = f"Conc = {_fmt_val(conc)}{unit_sfx} (n={n_used}/{n_tot}){common_str}"
+            result = f"Conc = {_fmt_val(conc)}{unit_sfx} (n={n_used}/{n_tot}){common_str}{extrap_str}"
         return [formula, result]
 
     # single lane
@@ -255,7 +256,7 @@ def _panel_summary_lines(panel, unit_str):
         formula = f"Single lane: Conc = C_equiv / ratio = {_fmt_val(conc)} ± {_fmt_sd(m_sd)}{unit_sfx} (curve ±1 SD)"
     else:
         formula = f"Single lane: Conc = C_equiv / ratio = {_fmt_val(conc)}{unit_sfx}"
-    result = f"Conc = {_fmt_val(conc)}{unit_sfx} (single, n={n_used}/{n_tot}){common_str}"
+    result = f"Conc = {_fmt_val(conc)}{unit_sfx} (single, n={n_used}/{n_tot}){common_str}{extrap_str}"
     return [formula, result]
 
 
@@ -478,6 +479,7 @@ def _draw_quant_panel(fig, geo, panel):
     handles, labels = [], []
     boxes = []
     sample_handle = None
+    extrap_handle = None
     dropped_handle = None
     fit_handle = None
     has_err = False
@@ -527,6 +529,13 @@ def _draw_quant_panel(fig, geo, panel):
                              markeredgewidth=1.8, zorder=5)
                 dropped_handle = dropped_handle or h
                 lrgb = DROP_RGB
+            elif m["out"]:
+                h, = ax.plot([x_val], [y_val], marker="s",
+                             markersize=SAMPLE_HALF * 2 * 72 / DPI, linestyle="none",
+                             markerfacecolor="white", markeredgecolor=_mcolor(OOR_RGB),
+                             markeredgewidth=1.8, zorder=5)
+                extrap_handle = extrap_handle or h
+                lrgb = OOR_RGB
             else:
                 h, = ax.plot([x_val], [y_val], marker="s",
                              markersize=SAMPLE_HALF * 2 * 72 / DPI, linestyle="none",
@@ -577,6 +586,13 @@ def _draw_quant_panel(fig, geo, panel):
                              markeredgewidth=1.8, zorder=5)
                 dropped_handle = dropped_handle or h
                 lrgb = DROP_RGB
+            elif m["out"]:
+                h, = ax.plot([i], [y_val], marker="s",
+                             markersize=SAMPLE_HALF * 2 * 72 / DPI, linestyle="none",
+                             markerfacecolor="white", markeredgecolor=_mcolor(OOR_RGB),
+                             markeredgewidth=1.8, zorder=5)
+                extrap_handle = extrap_handle or h
+                lrgb = OOR_RGB
             else:
                 h, = ax.plot([i], [y_val], marker="s",
                              markersize=SAMPLE_HALF * 2 * 72 / DPI, linestyle="none",
@@ -599,6 +615,9 @@ def _draw_quant_panel(fig, geo, panel):
     if sample_handle is not None:
         handles.append(sample_handle)
         labels.append("sample")
+    if extrap_handle is not None:
+        handles.append(extrap_handle)
+        labels.append("extrapolated sample")
     if dropped_handle is not None:
         handles.append(dropped_handle)
         labels.append("dropped sample")
@@ -624,10 +643,9 @@ def _draw_quant_panel(fig, geo, panel):
     for i, line in enumerate(panel["lines"]):
         color = TEXT_RGB if i == 0 else MUTED_RGB
         size = geo["ann_font"]
-        if i == 0:
-            tw = _text_width(font, size, line)
-            if tw > room and tw > 0:
-                size *= room / tw
+        tw = _text_width(font, size, line)
+        if tw > room and tw > 0:
+            size *= (room / tw) * 0.94
         _fig_text(fig, box[0], panel["footer_y"] + i * geo["ann_step"], line, size, color,
                   va="top", font=font, clip_width=room)
 
