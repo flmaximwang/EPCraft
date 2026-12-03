@@ -1230,15 +1230,18 @@ def cmd_lane_label(args):
     names = list(names)
     from ..vc import doc_edit
     cur = doc_edit.current_names(ctx["document"], model)
+    explicit_lanes = set(range(1, n + 1)) if names_from_cfg else set()
     if getattr(args, "shift_labels", 0):
         names = doc_edit.shifted([names[i] if i < len(names) else (cur[i] if i < len(cur) else "")
                                   for i in range(n)], int(args.shift_labels))
         names = [v or "" for v in names]
+        explicit_lanes = set(range(1, n + 1))
     if getattr(args, "labels", None) is not None:
         lab = [t.strip() for t in args.labels.split(",")]
         if len(lab) > n:
             raise RuntimeError("--labels 有 %d 个名字，Workbench 上只有 %d 条泳道" % (len(lab), n))
         names = lab + [""] * (n - len(lab))
+        explicit_lanes = set(range(1, n + 1))
     for item in getattr(args, "label", None) or []:
         k, sep, t = item.partition("=")
         if not sep or not k.strip().isdigit():
@@ -1247,6 +1250,7 @@ def cmd_lane_label(args):
         if not 1 <= idx <= n:
             raise RuntimeError("--label 的泳道号 %d 超出 1–%d" % (idx, n))
         names[idx - 1] = t
+        explicit_lanes.add(idx)
 
     trim, trim_explicit = wconfig.trim_lanes(args, meta, n)
     if len(trim) == n:
@@ -1261,6 +1265,18 @@ def cmd_lane_label(args):
     ops = []
     ops += _replace_prefix_ops(ctx, "analysis", want_analysis, ("tag ", "edge ", "t-tag "))
     ops += _replace_layer_ops(ctx, "trimmed", _trim_specs(model, trim, gx, gy))
+    if explicit_lanes:
+        # 显式改名时同步更新 Figure 上已有的 `label lane n` 文字对象，避免下游
+        # plan_sync / export 优先读到旧的占位 "?" 把 ep-meta.lane_names 覆盖回去。
+        match, by_name, _old = doc_edit._labels(ctx["document"], model)
+        for j in sorted(explicit_lanes):
+            i = match[j - 1] if j - 1 < len(match) else None
+            node = by_name.get("label lane %d" % (i + 1)) if i is not None else None
+            if node is None:
+                continue
+            text = figure.UNNAMED if names[j - 1] is None else str(names[j - 1]).strip()
+            if vc_file.text_info(node)["text"] != text:
+                ops.append({"op": "set_text", "id": node["id"], "text": text})
     patch = {"lane_names": [_named(v) for v in names], "trim_lanes": trim}
     if names_from_cfg or any(a is not None for a in angles):
         patch["lane_angles"] = angles

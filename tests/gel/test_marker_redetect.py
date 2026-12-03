@@ -1357,6 +1357,52 @@ def test_margin_flags_zero(work):
     _check("顶 0.00 cm" in out and "底 0.00 cm" in out, "没打印 0.00 边距：%r" % out[:500])
 
 
+def test_lane_label_updates_figure_labels_and_plan_sync_keeps_meta_name(work):
+    """--label n=TEXT 同步更新已有 `label lane n`；plan_sync 遇到占位 '?' 不得反向抹掉 ep-meta.lane_names。"""
+    from epcraft.figure import figure, workbench as wb
+    from epcraft.gel import profiles
+
+    d = os.path.join(work, "label-sync.vectorcraft")
+    build_doc(d)
+    top, blobs = vc_file.read(d)
+    doc = top["document"]
+    lay = vc_file.layer_by_name(doc, "labels")
+    by_name = {n.get("name"): n for n in vc_file.lay_children(lay) if n["kind"].get("type") == "text"}
+    # 确保 label lane 2 是占位 "?"，label lane 3 是用户手改文字
+    figure.apply_ops_json(top, [
+        {"op": "set_text", "id": by_name["label lane 2"]["id"], "text": figure.UNNAMED},
+        {"op": "set_text", "id": by_name["label lane 3"]["id"], "text": "HandEdited"},
+    ])
+    vc_file.write({"top": top, "blobs": blobs}, d)
+
+    # 1) lane-label --label 2=WT：更新 label lane 2，不覆盖未指定的 label lane 3；重跑 0 改动
+    rc, out, err = _lane_label(d, _FakeVC(d), "--label", "2=WT")
+    _check(rc == 0, "lane-label 失败（rc=%r, stderr=%r）" % (rc, err[:400]))
+    top2, blobs2 = vc_file.read(d)
+    doc2 = top2["document"]
+    lay2 = vc_file.layer_by_name(doc2, "labels")
+    by_name2 = {n.get("name"): vc_file.text_info(n)["text"]
+                for n in vc_file.lay_children(lay2) if n["kind"].get("type") == "text"}
+    _check(by_name2.get("label lane 2") == "WT", "label lane 2 没同步更新：%r" % (by_name2,))
+    _check(by_name2.get("label lane 3") == "HandEdited", "未指定的 label lane 3 被覆盖：%r" % (by_name2,))
+    rc2, out2, _e2 = _lane_label(d, _FakeVC(d), "--label", "2=WT")
+    _check(rc2 == 0 and "0 个改动" in out2, "lane-label 重跑不是 0 改动：%r" % out2[:400])
+
+    # 2) plan_sync 兜底：label lane 2 仍是 "?" 但 ep-meta.lane_names[1] == "WT" → 升级文字，不抹掉 lane_names
+    n2 = next(n for n in vc_file.lay_children(lay2) if n.get("name") == "label lane 2")
+    figure.apply_ops_json(top2, [{"op": "set_text", "id": n2["id"], "text": figure.UNNAMED}])
+    model2, _notes = wb.from_document(doc2)
+    gel_node = vc_file.gel_node(doc2)
+    png = blobs2[gel_node["kind"]["key"]]
+    rep = profiles.analyze(model2, png, model2["meta"].get("lane_names") or [])
+    ops, synced_meta = figure.plan_sync(doc2, model2, rep)
+    _check(synced_meta["lane_names"][1] == "WT",
+           "plan_sync 用占位 '?' 反向覆盖了 ep-meta.lane_names：%r" % (synced_meta["lane_names"],))
+    _check(any(op.get("op") == "set_text" and op.get("id") == n2["id"] and op.get("text") == "WT"
+               for op in ops),
+           "plan_sync 没把占位 '?' 升级为 'WT'：%r" % (ops,))
+
+
 TESTS = [("parser_and_removed_flat_cli", test_parser_and_removed_flat_cli),
          ("marker_redetect_and_isolation", test_marker_redetect_and_isolation),
          ("low_confidence_downstream", test_low_confidence_downstream),
@@ -1365,6 +1411,8 @@ TESTS = [("parser_and_removed_flat_cli", test_parser_and_removed_flat_cli),
          ("sample_reset_clears_overrides", test_sample_reset_clears_overrides),
          ("crop_to_lanes_rebuild_noop", test_crop_to_lanes_rebuild_noop),
          ("lane_label_isolation", test_lane_label_isolation),
+         ("lane_label_updates_figure_labels_and_plan_sync_keeps_meta_name",
+          test_lane_label_updates_figure_labels_and_plan_sync_keeps_meta_name),
          ("first_detection_tries_configured_candidates", test_first_detection_tries_configured_candidates),
          ("plan_forwards_peak_margins", test_plan_forwards_peak_margins),
          ("margin_flags_persist_and_reuse", test_margin_flags_persist_and_reuse),

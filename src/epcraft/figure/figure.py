@@ -837,7 +837,13 @@ def plan_sync(document, model, report, layout=None, measure_fn=None, tol=0.01, p
         lane_angles.append(old_angles[i] if i is not None and i < len(old_angles) else None)
         if node_ is not None:
             info = vc_file.text_info(node_)
-            lane_names.append(None if info["text"] == UNNAMED else info["text"])   # 占位 "?" = 还没起名
+            meta_name = old_names[i] if i is not None and i < len(old_names) else None
+            if info["text"] == UNNAMED and isinstance(meta_name, str) and meta_name.strip() and meta_name.strip() != UNNAMED:
+                # 占位 "?" 不得反向覆盖 ep-meta.lane_names 里已经起好的名字（例如刚跑完 lane-label）
+                info = dict(info, text=meta_name.strip())
+                lane_names.append(info["text"])
+            else:
+                lane_names.append(None if info["text"] == UNNAMED else info["text"])   # 占位 "?" = 还没起名
             labels["label lane %d" % j] = info
             keep_ids["label lane %d" % j] = node_
         else:
@@ -964,6 +970,8 @@ def plan_sync(document, model, report, layout=None, measure_fn=None, tol=0.01, p
         used.add(n["id"])
         if n.get("name") != nm:
             ops.append({"op": "rename", "id": n["id"], "name": nm})
+        if vc_file.text_info(n)["text"] != sp["text"]:
+            ops.append({"op": "set_text", "id": n["id"], "text": sp["text"]})
         dx, dy = sp["x"] - n["kind"]["xf"][4], sp["y"] - n["kind"]["xf"][5]
         if abs(dx) > tol or abs(dy) > tol:
             ops.append({"op": "move", "id": n["id"], "dx": round(dx, 3), "dy": round(dy, 3)})
