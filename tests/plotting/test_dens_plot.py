@@ -3,15 +3,16 @@
 """test_dens_plot — independent acceptance suite for the matplotlib `plot-bands`.
 
 The renderer is a black box: every check calls the public
-`dens_plot.plot_bands(dens, out, baseline="both", lanes=None, cols=2, width=1120, *, groups=None)`
+`dens_plot.plot_bands(dens, out, baseline="flank", lanes=None, cols=2, width=1120, *, groups=None)`
 (or the public `dens plot-bands` CLI), captures the Matplotlib Figure that the renderer saves
 and reads the PNG back with Matplotlib's own image reader.  There are no MVG scripts, no
 ImageMagick calls and no pixel arithmetic borrowed from the renderer.
 
 What is asserted is the scientific content of the picture:
 
-* one Axes per (lane or explicit group, baseline); a lane with N bands gets N local traces at
-  their true migration positions — never the whole 0..height profile;
+* exactly one Axes per lane or explicit group (there is one baseline, flank, since `ep-30o`);
+  a lane with N bands gets N local traces at their true migration positions — never the whole
+  0..height profile;
 * x is true migration (cm), y is the lane's own baseline minus raw gray, signed; the stored
   band window is shaded to zero on both sides of the signed trace; there is a shared zero line;
 * the axes zoom to the span of the local traces rather than the full lane;
@@ -20,9 +21,8 @@ What is asserted is the scientific content of the picture:
   lane labels (plus a LaneLabelWarning carrying the lane number);
 * explicit `groups` overlay the selected bands in comparison panels with a lane+band legend;
   overlays use lines/dots/window ticks and no area fill, while a lane view keeps its signed fill;
-  each member's Flank/Global traces share one x sample grid, while its window markers and
-  areas stay member-specific; numeric concentrations map through Matplotlib `coolwarm`,
-  endpoints verified by hue;
+  each member keeps its own window markers and area inside the shared tile; numeric
+  concentrations map through Matplotlib `coolwarm`, endpoints verified by hue;
 * public errors, CLI defaults, overwrite protection and the atomic PNG write are all checked.
 
 Matplotlib is an optional `[plot]` extra; the gateway / base selftest decides whether the
@@ -103,7 +103,7 @@ def _capture_figures():
         yield figures, paths
 
 
-def _render(path, dens, baseline="both", lanes=None, cols=2, width=1120, groups=None,
+def _render(path, dens, baseline="flank", lanes=None, cols=2, width=1120, groups=None,
             api=True):
     _matplotlib, _Figure, _Canvas, _np = _mpl()
     figures, paths, caught = [], [], []
@@ -115,8 +115,7 @@ def _render(path, dens, baseline="both", lanes=None, cols=2, width=1120, groups=
                                          cols=cols, width=width, groups=groups)
             else:
                 ret = _cli(["dens", "plot-bands", "--dens", path, "--out", path,
-                            "--baseline", baseline, "--cols", str(cols),
-                            "--width", str(width)])
+                            "--cols", str(cols), "--width", str(width)])
     assert figures, "plot_bands 没有通过 Figure.savefig 保存任何 Figure（ticket 的 Agg 契约）"
     assert paths, "plot_bands 没有把 Figure 保存到文件"
     assert ret is not None, "plot_bands / CLI 没有返回结果"
@@ -397,24 +396,21 @@ def _ramp_at(band, x):
 
 
 def _expected_trace(lane, band, xs, baseline):
+    """One flank trace: the band's linear flank ramp minus the lane's raw gray."""
     _matplotlib, _Figure, _Canvas, _np = _mpl()
     prof = lane["profile"]
     xp = _arr(prof["y_cm"])
     gray = _np.interp(xs, xp, _arr(prof["gray"]))
-    if baseline == "global":
-        base = _np.interp(xs, xp, _arr(prof["baseline_global"]))
-    else:
-        base = _arr([_ramp_at(band, float(x)) for x in xs])
+    base = _arr([_ramp_at(band, float(x)) for x in xs])
     return base - gray
 
 
 def _axis_baseline(ax):
+    """The single baseline a panel draws; `global` must be gone from the picture (ep-30o)."""
     low = _ax_text(ax).lower()
-    has_f = bool(re.search(r"\bflank\b", low))
-    has_g = bool(re.search(r"\bglobal\b", low))
-    assert has_f != has_g, "Axes 没有把 flank / global 分开（flank=%r global=%r）：%r" % (
-        has_f, has_g, _ax_text(ax))
-    return "flank" if has_f else "global"
+    assert re.search(r"\bflank\b", low), "Axes 没有标出 flank 基线：%r" % _ax_text(ax)
+    assert not re.search(r"\bglobal\b", low), "Axes 仍画了 global 基线：%r" % _ax_text(ax)
+    return "flank"
 
 
 def _figure_texts(fig):
@@ -632,19 +628,24 @@ def check_api_signature():
     # Defaults may shrink with the user-facing redesign; only require sane, public values.
     assert isinstance(sig.parameters["cols"].default, int) and sig.parameters["cols"].default >= 1
     assert isinstance(sig.parameters["width"].default, int) and sig.parameters["width"].default >= 600
-    assert sig.parameters["baseline"].default == "both"
+    # ep-30o: flank is the only baseline, and it is the default.
+    assert sig.parameters["baseline"].default == "flank", sig.parameters["baseline"].default
+    band_sig = inspect.signature(dens_plot.band_layout)
+    assert band_sig.parameters["baseline"].default == "flank"
+    assert tuple(dens_plot.BASELINES) == ("flank",), dens_plot.BASELINES
     return True
 
 
 def check_cli_parser():
-    """`plot-bands` keeps §3.4 defaults and accepts repeatable --group."""
+    """`plot-bands` keeps its defaults, accepts repeatable --group, and has no --baseline."""
     from epcraft.cli import gel_photo
     for group in ("dens", "densitometry"):
         ap = gel_photo.build_parser(canvas=True)
         args = ap.parse_args([group, "plot-bands", "--dens", "d.json"])
         assert args.cmd == group and args.action == "plot-bands", (group, args.action)
         assert args.func.__name__ == "cmd_plot_bands", (group, args.func.__name__)
-        assert args.baseline in ("flank", "global", "both"), vars(args)
+        assert not hasattr(args, "baseline"), \
+            "plot-bands 仍暴露 --baseline：%r" % sorted(vars(args))
         assert isinstance(args.cols, int) and args.cols >= 1, vars(args)
         assert isinstance(args.width, int) and args.width >= 600, vars(args)
         assert args.lanes is None and args.out is None, vars(args)
@@ -659,12 +660,16 @@ def check_cli_parser():
                               "--group", "Samples=4"])
         assert len(getattr(args, key) or []) == 2, getattr(args, key)
 
-        try:
-            ap.parse_args([group, "plot-bands"])
-        except SystemExit as e:
-            assert e.code == 2, e.code
-        else:
-            raise AssertionError("--dens 缺失时 parser 没有拒绝")
+        # ep-30o: the flag is gone, so argparse must reject it outright (rc 2).
+        for bad in ("flank", "global", "both"):
+            with contextlib.redirect_stderr(io.StringIO()):
+                try:
+                    ap.parse_args([group, "plot-bands", "--dens", "d.json",
+                                   "--baseline", bad])
+                except SystemExit as exc:
+                    assert exc.code == 2, (bad, exc.code)
+                else:
+                    raise AssertionError("plot-bands 仍接受 --baseline %r" % (bad,))
     return True
 
 
@@ -724,12 +729,12 @@ def check_size_and_rerun():
 
 
 def check_lane_panels_and_local_traces():
-    """Implicit lanes get one Axes per baseline; each band is one local trace, not a profile."""
+    """Implicit lanes get exactly one Flank Axes each; each band is one local trace."""
     dens = _dens()
     with tempfile.TemporaryDirectory() as td:
         (_w, _h), fig, _caught, _out, _paths = _render_file(
-            td, "lanes.png", dens, baseline="both", lanes=[2, 3])
-        axes = _assert_axes_count(fig, 4)
+            td, "lanes.png", dens, lanes=[2, 3])
+        axes = _assert_axes_count(fig, 2)
         text = _all_text(fig)
         assert "Lane 2" in text and "Lane 3" in text, text
         assert "Std 1:4" in text and "Std 1:8" in text, text
@@ -738,10 +743,10 @@ def check_lane_panels_and_local_traces():
         span = _profile_span(lane2)
         two_trace_axes = _axes_with_traces(axes, span, 2)
         one_trace_axes = _axes_with_traces(axes, span, 1)
-        assert len(two_trace_axes) == 2, \
-            "lane 2 有 2 条带，flank/global 各应有 2 条局部 trace，实际 %d" % len(two_trace_axes)
-        assert len(one_trace_axes) == 2, \
-            "lane 3 只有 1 条带，flank/global 各应有 1 条局部 trace，实际 %d" % len(one_trace_axes)
+        assert len(two_trace_axes) == 1, \
+            "lane 2 有 2 条带，应有 1 个面板画 2 条局部 trace，实际 %d" % len(two_trace_axes)
+        assert len(one_trace_axes) == 1, \
+            "lane 3 只有 1 条带，应有 1 个面板画 1 条局部 trace，实际 %d" % len(one_trace_axes)
         for ax in two_trace_axes:
             for band in lane2["bands"]:
                 _band_trace(ax, band, span)
@@ -756,12 +761,12 @@ def check_lane_panels_and_local_traces():
 
 
 def check_trace_geometry_and_baseline():
-    """x is true migration cm; y is the lane's own baseline minus raw gray (signed)."""
+    """x is true migration cm; y is the lane's own flank ramp minus raw gray (signed)."""
     dens = _dens()
     with tempfile.TemporaryDirectory() as td:
         (_w, _h), fig, _caught, _out, _paths = _render_file(
-            td, "geom.png", dens, baseline="both", lanes=[2])
-        axes = _assert_axes_count(fig, 2)
+            td, "geom.png", dens, lanes=[2])
+        axes = _assert_axes_count(fig, 1)
         lane = _lane(dens, 2)
         span = _profile_span(lane)
         for ax in axes:
@@ -778,19 +783,19 @@ def check_trace_geometry_and_baseline():
                 expected = _expected_trace(lane, band, xs, baseline)
                 diff = float(abs(ys - expected).max())
                 assert diff <= 0.15, \
-                    "%s 基线 trace 的 y 不是 baseline-gray（max diff %.3f）" % (baseline, diff)
+                    "%s 基线 trace 的 y 不是 ramp-gray（max diff %.3f）" % (baseline, diff)
                 assert float(ys.max()) > 1.0, "trace 被归一化/压扁了：max %.3f" % float(ys.max())
     return True
 
 
 def check_window_shading():
-    """The stored window is shaded to zero, including negative parts of signed ink."""
+    """The stored flank window is shaded to zero, including negative parts of signed ink."""
     dens = _dens()
     with tempfile.TemporaryDirectory() as td:
         (_w, _h), fig, _caught, _out, _paths = _render_file(
-            td, "shade.png", dens, baseline="both", lanes=[2])
+            td, "shade.png", dens, lanes=[2])
         lane = _lane(dens, 2)
-        for ax in axes_for(fig):
+        for ax in _axes(fig):
             baseline = _axis_baseline(ax)
             for band in lane["bands"]:
                 fill, chosen = _window_fill(ax, band, baseline, +1)
@@ -802,16 +807,20 @@ def check_window_shading():
 
         # A window whose signed trace dips well below zero must still be shaded to the zero
         # line: area_of integrates signed ink, so hiding the negative lobe would misreport it.
+        # A deliberately low flank ramp makes the window straddle zero: the band peak stays
+        # positive while the window edges sit below the background gray.  (The old fixture
+        # relied on the removed global top-hat dipping under the band for this.)
         signed = _dens()
         lane = _lane(signed, 2)
         band = lane["bands"][0]
-        band["window_global"] = [1.0, 1.4]
+        band["window_flank"] = [1.0, 1.4]
+        band["ramp"] = {"left": [1.0, 196.0], "right": [1.4, 196.0], "source": "flank"}
         with tempfile.TemporaryDirectory() as td:
             (_w, _h), fig, _caught, _out, _paths = _render_file(
-                td, "signed.png", signed, baseline="global", lanes=[2])
+                td, "signed.png", signed, lanes=[2])
             ax = _assert_axes_count(fig, 1)[0]
-            pos, pos_v = _window_fill(ax, band, "global", +1)
-            neg, neg_v = _window_fill(ax, band, "global", -1)
+            pos, pos_v = _window_fill(ax, band, "flank", +1)
+            neg, neg_v = _window_fill(ax, band, "flank", -1)
             assert pos is not None, "签名窗口没有正向阴影"
             assert neg is not None, "签名窗口的负向 ink 没有画到零线"
             assert float(pos_v[:, 1].max()) > 5.0, float(pos_v[:, 1].max())
@@ -828,7 +837,7 @@ def check_zero_line_and_zoom():
     dens = _dens()
     with tempfile.TemporaryDirectory() as td:
         (_w, _h), fig, _caught, _out, _paths = _render_file(
-            td, "zoom.png", dens, baseline="both", lanes=[2, 3])
+            td, "zoom.png", dens, lanes=[2, 3])
         lane2 = _lane(dens, 2)
         span2 = _profile_span(lane2)
         for ax in _axes(fig):
@@ -852,21 +861,23 @@ def check_zero_line_and_zoom():
     return True
 
 
-def check_group_shared_limits():
-    """A group's flank and global panels share x and y limits so they compare directly."""
+def check_group_limits():
+    """A group panel spans every selected member and keeps the shared zero line."""
     dens = _dens()
     groups = [("Standards", [(2, 1), (3, 1), (5, 1)])]
     with tempfile.TemporaryDirectory() as td:
         (_w, _h), fig, _caught, _out, _paths = _render_file(
-            td, "limits.png", dens, baseline="both", groups=groups)
-        axes = _assert_axes_count(fig, 2)
-        assert {_axis_baseline(ax) for ax in axes} == {"flank", "global"}
-        xlims = [ax.get_xlim() for ax in axes]
-        ylims = [ax.get_ylim() for ax in axes]
-        assert abs(xlims[0][0] - xlims[1][0]) <= 1e-6, xlims
-        assert abs(xlims[0][1] - xlims[1][1]) <= 1e-6, xlims
-        assert abs(ylims[0][0] - ylims[1][0]) <= 1e-6, ylims
-        assert abs(ylims[0][1] - ylims[1][1]) <= 1e-6, ylims
+            td, "limits.png", dens, groups=groups)
+        ax = _assert_axes_count(fig, 1)[0]
+        assert _axis_baseline(ax) == "flank"
+        assert _has_zero_line(ax), "组面板没有 y=0 零线"
+        low, high = ax.get_xlim()
+        assert high > low, (low, high)
+        for no in (2, 3, 5):
+            band = _largest_band(_lane(dens, no), "flank")
+            assert low - 0.05 <= float(band["y_cm"]) <= high + 0.05, (no, low, high)
+        ylow, yhigh = ax.get_ylim()
+        assert ylow < 0.0 < yhigh, (ylow, yhigh)
     return True
 
 
@@ -894,17 +905,17 @@ def check_group_x_bounds():
 
 
 def check_lane_selection():
-    """`lanes=` keeps exactly the selected lanes in both baseline panels."""
+    """`lanes=` keeps exactly the selected lanes, one Flank panel each."""
     dens = _dens()
     with tempfile.TemporaryDirectory() as td:
         (_w, _h), fig, _caught, _out, _paths = _render_file(
-            td, "select.png", dens, baseline="both", lanes=[2, 5])
-        axes = _assert_axes_count(fig, 4)
+            td, "select.png", dens, lanes=[2, 5])
+        axes = _assert_axes_count(fig, 2)
         span = _profile_span(_lane(dens, 2))
-        assert len(_axes_with_traces(axes, span, 2)) == 2, \
-            "lane 2 的两个基线面板应各有 2 条局部 trace"
-        assert len(_axes_with_traces(axes, span, 1)) == 2, \
-            "lane 5 的两个基线面板应各有 1 条局部 trace"
+        assert len(_axes_with_traces(axes, span, 2)) == 1, \
+            "lane 2 的面板应有 2 条局部 trace"
+        assert len(_axes_with_traces(axes, span, 1)) == 1, \
+            "lane 5 的面板应有 1 条局部 trace"
         text = _all_text(fig)
         assert "Std 1:4" in text and "Std 1:16" in text, text
         assert "Std 1:2" not in text, "未选中的 lane 1 出现在图里"
@@ -913,87 +924,70 @@ def check_lane_selection():
     return True
 
 
-def check_baseline_single_and_both():
-    """Single baselines draw one Axes per lane; `both` draws two separate panels."""
+def check_baseline_flank_only():
+    """A single Flank panel per lane; `global` and `both` are refused, never drawn."""
     dens = _dens()
     with tempfile.TemporaryDirectory() as td:
         _ret, fig, _caught, _out, _paths = _render_file(
             td, "flank.png", dens, baseline="flank", lanes=[2, 3])
         axes = _assert_axes_count(fig, 2)
         assert all(_axis_baseline(ax) == "flank" for ax in axes)
-        assert "global" not in _all_text(fig).lower(), "baseline=flank 仍画了 global"
-
-        _ret, fig, _caught, _out, _paths = _render_file(
-            td, "global.png", dens, baseline="global", lanes=[2, 3])
-        axes = _assert_axes_count(fig, 2)
-        assert all(_axis_baseline(ax) == "global" for ax in axes)
-        assert "flank" not in _all_text(fig).lower(), "baseline=global 仍画了 flank"
-
-        _ret, fig, _caught, _out, _paths = _render_file(
-            td, "both.png", dens, baseline="both", lanes=[2, 3])
-        axes = _assert_axes_count(fig, 4)
-        for ax in axes:
-            low = _ax_text(ax).lower()
-            assert ("flank" in low) != ("global" in low), \
-                "baseline=both 的同一个 Axes 混了两种基线：%r" % _ax_text(ax)
+        assert "global" not in _all_text(fig).lower(), "图里仍出现 global"
         span = _profile_span(_lane(dens, 2))
-        for baseline in ("flank", "global"):
-            selected = [ax for ax in axes if _axis_baseline(ax) == baseline]
-            assert len(selected) == 2, (baseline, len(selected))
-            assert len(_axes_with_traces(selected, span, 2)) == 1, baseline
-            assert len(_axes_with_traces(selected, span, 1)) == 1, baseline
-        _expect(lambda: _plot().plot_bands(dens, os.path.join(td, "bad.png"),
-                                           baseline="bogus"))
+        assert len(_axes_with_traces(axes, span, 2)) == 1
+        assert len(_axes_with_traces(axes, span, 1)) == 1
+
+        out = os.path.join(td, "bad.png")
+        for bad in ("global", "both", "bogus", ""):
+            _expect(lambda bad=bad: _plot().plot_bands(dens, out, baseline=bad),
+                    (ValueError,))
+            assert not os.path.isfile(out), "拒绝 baseline=%r 后仍写出了 PNG" % (bad,)
     return True
 
 
 def check_groups_overlay():
-    """An explicit group overlays its selected bands in one comparison panel per baseline."""
+    """An explicit group overlays its selected bands in one Flank comparison panel."""
     dens = _dens()
     groups = [("Standards", [(2, None), (3, None), (5, None)])]
     with tempfile.TemporaryDirectory() as td:
         (_w, _h), fig, _caught, _out, _paths = _render_file(
-            td, "group.png", dens, baseline="both", groups=groups)
-        axes = _assert_axes_count(fig, 2)
-        assert {_axis_baseline(ax) for ax in axes} == {"flank", "global"}
+            td, "group.png", dens, groups=groups)
+        ax = _assert_axes_count(fig, 1)[0]
+        assert _axis_baseline(ax) == "flank"
         text = _all_text(fig)
         assert "Standards" in text, "图里没有组名 Standards：%r" % text
-        for ax in axes:
-            baseline = _axis_baseline(ax)
-            traces = _local_traces(ax, _profile_span(_lane(dens, 2)))
-            assert len(traces) == 3, "组里 3 个选择应对应 3 条 trace，实际 %d" % len(traces)
-            for no in (2, 3, 5):
-                lane = _lane(dens, no)
-                selected = _largest_band(lane, baseline)
-                _band_trace(ax, selected, _profile_span(lane))
+        traces = _local_traces(ax, _profile_span(_lane(dens, 2)))
+        assert len(traces) == 3, "组里 3 个选择应对应 3 条 trace，实际 %d" % len(traces)
+        for no in (2, 3, 5):
+            lane = _lane(dens, no)
+            selected = _largest_band(lane, "flank")
+            _band_trace(ax, selected, _profile_span(lane))
         assert "Std 1:4" in text and "Std 1:8" in text and "Std 1:16" in text, text
         assert "1:4" in text and "1:8" in text and "1:16" in text, "稀释度名字丢了"
     return True
 
 
 def check_group_band_selection_none():
-    """`None` selects the largest stored area on the panel's baseline; explicit index wins."""
+    """`None` selects the largest stored flank area; an explicit index wins over it."""
     dens = _dens()
     lane = _lane(dens, 2)
     with tempfile.TemporaryDirectory() as td:
-        for baseline in ("flank", "global"):
-            selected = _largest_band(lane, baseline)
-            groups = [("Largest", [(2, None)])]
-            (_w, _h), fig, _caught, _out, _paths = _render_file(
-                td, "largest-%s.png" % baseline, dens, baseline=baseline, groups=groups)
-            ax = _assert_axes_count(fig, 1)[0]
-            assert _band_trace(ax, selected, _profile_span(lane)) is not None, \
-                "%s 下 None 没有选中最大面积 band %d" % (baseline, selected["index"])
-            text = _all_text(fig)
-            assert _shows_band(text, selected, baseline), \
-                "%s 下可见文字没有标出选中 band（%r）：%r" % (
-                    baseline, selected, text)
+        selected = _largest_band(lane, "flank")
+        groups = [("Largest", [(2, None)])]
+        (_w, _h), fig, _caught, _out, _paths = _render_file(
+            td, "largest.png", dens, groups=groups)
+        ax = _assert_axes_count(fig, 1)[0]
+        assert _band_trace(ax, selected, _profile_span(lane)) is not None, \
+            "None 没有选中最大面积 band %d" % (selected["index"],)
+        text = _all_text(fig)
+        assert _shows_band(text, selected, "flank"), \
+            "可见文字没有标出选中 band（%r）：%r" % (selected, text)
 
         # Explicit band 2 (the smaller one) must be respected, not silently replaced by max.
         smaller = lane["bands"][1]
         groups = [("Second", [(2, smaller["index"])])]
         (_w, _h), fig, _caught, _out, _paths = _render_file(
-            td, "second.png", dens, baseline="flank", groups=groups)
+            td, "second.png", dens, groups=groups)
         ax = _assert_axes_count(fig, 1)[0]
         assert _band_trace(ax, smaller, _profile_span(lane)) is not None, smaller
         assert _shows_band(_all_text(fig), smaller, "flank"), _all_text(fig)
@@ -1027,22 +1021,20 @@ def check_group_legend_and_labels():
 
 
 def check_groups_two_and_order():
-    """Two groups are both drawn, in the given order, and keep their own comparison panels."""
+    """Two groups are both drawn, in the given order, one Flank panel each."""
     dens = _dens()
     groups = [("Standards", [(2, None), (3, None)]),
               ("Samples", [(4, None)])]
     with tempfile.TemporaryDirectory() as td:
         (_w, _h), fig, _caught, _out, _paths = _render_file(
-            td, "two.png", dens, baseline="both", groups=groups)
-        axes = _assert_axes_count(fig, 4)
+            td, "two.png", dens, groups=groups)
+        axes = _assert_axes_count(fig, 2)
         text = _all_text(fig)
         assert "Standards" in text and "Samples" in text, text
+        assert all(_axis_baseline(ax) == "flank" for ax in axes)
         span = _profile_span(_lane(dens, 2))
-        for baseline in ("flank", "global"):
-            selected = [ax for ax in axes if _axis_baseline(ax) == baseline]
-            assert len(selected) == 2, (baseline, len(selected))
-            assert len(_axes_with_traces(selected, span, 2)) == 1, baseline
-            assert len(_axes_with_traces(selected, span, 1)) == 1, baseline
+        assert len(_axes_with_traces(axes, span, 2)) == 1
+        assert len(_axes_with_traces(axes, span, 1)) == 1
         # The non-ASCII sample label in lane 4 must fall back, not become tofu.
         assert "Lane 4" in text, text
         assert not _CJK.search(text)
@@ -1111,11 +1103,12 @@ def check_english_and_unicode():
     dens = _dens()
     with tempfile.TemporaryDirectory() as td:
         (_w, _h), fig, _caught, _out, _paths = _render_file(
-            td, "english.png", dens, baseline="both", lanes=[2])
+            td, "english.png", dens, lanes=[2])
         text = _all_text(fig)
         assert not _CJK.search(text), "图里出现中日韩字符（应回退 / 英文）：%r" % _CJK.findall(text)
         low = text.lower()
-        assert "flank" in low and "global" in low, "缺 baseline 说明"
+        assert "flank" in low, "缺 baseline 说明：%r" % text
+        assert "global" not in low, "图里仍提到 global baseline：%r" % text
         assert "lane 2" in low, "缺 lane 2 标识"
         assert "std 1:4" in low, "缺原标签 Std 1:4"
         assert re.search(r"\bcm\b", low), "缺 migration 单位 cm：%r" % text
@@ -1257,8 +1250,8 @@ def check_cli_groups():
         assert rc == 0 and _stderr_ok(stderr), (rc, stderr)
         assert figures, "CLI --group 没有保存 Figure"
         fig = figures[-1]
-        axes = _assert_axes_count(fig, 2)
-        assert {_axis_baseline(ax) for ax in axes} == {"flank", "global"}
+        axes = _assert_axes_count(fig, 1)
+        assert _axis_baseline(axes[0]) == "flank"
         assert "Standards" in _all_text(fig)
         assert "Std 1:4" in _all_text(fig) and "Std 1:16" in _all_text(fig)
 
@@ -1270,15 +1263,19 @@ def check_cli_groups():
                                        "--group", "Samples=4"])
         assert rc == 0 and _stderr_ok(stderr), (rc, stderr)
         fig = figures[-1]
-        axes = _assert_axes_count(fig, 4)
+        axes = _assert_axes_count(fig, 2)
         text = _all_text(fig)
         assert "Standards" in text and "Samples" in text, text
         span = _profile_span(_lane(dens, 2))
-        for baseline in ("flank", "global"):
-            selected = [ax for ax in axes if _axis_baseline(ax) == baseline]
-            assert len(selected) == 2, (baseline, len(selected))
-            assert len(_axes_with_traces(selected, span, 2)) == 1, baseline
-            assert len(_axes_with_traces(selected, span, 1)) == 1, baseline
+        assert len(_axes_with_traces(axes, span, 2)) == 1
+        assert len(_axes_with_traces(axes, span, 1)) == 1
+
+        # The removed flag must be an argparse error (rc 2), not silently accepted.
+        rc, _stdout, _stderr = _cli(["dens", "plot-bands", "--dens", dens_path,
+                                     "--out", os.path.join(td, "x.png"),
+                                     "--baseline", "global"])
+        assert rc == 2, "CLI 仍接受 --baseline（rc %r）" % (rc,)
+        assert not os.path.exists(os.path.join(td, "x.png"))
     return True
 
 
@@ -1287,15 +1284,12 @@ def _rgba(line):
     return tuple(round(float(v), 6) for v in to_rgba(line.get_color()))
 
 
-def _colors_by_baseline(fig, dens):
-    """Trace colours in drawing order for each baseline panel of a group."""
+def _trace_colors(fig, dens):
+    """Trace colours in drawing order for the single flank panel of a group tile."""
     span = max(_profile_span(lane) for lane in dens["lanes"])
-    out = {}
-    for ax in _axes(fig):
-        baseline = _axis_baseline(ax)
-        if baseline in ("flank", "global"):
-            out[baseline] = [_rgba(line) for line in _local_traces(ax, span)]
-    return out
+    axes = _axes(fig)
+    assert axes, "图里没有 Axes"
+    return [_rgba(line) for line in _local_traces(axes[0], span)]
 
 
 def _rgb_dist(a, b):
@@ -1303,28 +1297,27 @@ def _rgb_dist(a, b):
 
 
 def check_group_concentration_colors():
-    """A group with concentrations colours members continuously, equally in both baselines."""
+    """A group with concentrations colours its members continuously on the flank panel."""
     dens = _dens()
     members = [(1, 1, 0.0), (2, 2, 0.5), (4, 1, 1.0)]
     equal = [(1, 1, 0.5), (2, 2, 0.5), (4, 1, 0.5)]
     with tempfile.TemporaryDirectory() as td:
         (_w, _h), fig, _caught, _out, _paths = _render_file(
-            td, "conc.png", dens, baseline="both", groups=[("Series", members)])
-        axes = _assert_axes_count(fig, 2)
-        assert {_axis_baseline(ax) for ax in axes} == {"flank", "global"}
-        colors = _colors_by_baseline(fig, dens)
-        flank, glob = colors["flank"], colors["global"]
-        assert len(flank) == len(members), "3 个成员应有 3 条 trace，实际 %d" % len(flank)
-        assert len(glob) == len(members)
-        assert len(set(flank)) == len(members),             "不同浓度没有映射到不同颜色：%r" % (flank,)
-        assert flank == glob, "同一个成员的 Flank / Global 颜色不一致：%r vs %r" % (flank, glob)
+            td, "conc.png", dens, groups=[("Series", members)])
+        axes = _assert_axes_count(fig, 1)
+        assert _axis_baseline(axes[0]) == "flank"
+        colors = _trace_colors(fig, dens)
+        assert len(colors) == len(members), \
+            "3 个成员应有 3 条 trace，实际 %d" % len(colors)
+        assert len(set(colors)) == len(members), \
+            "不同浓度没有映射到不同颜色：%r" % (colors,)
 
         # Equal concentrations cannot be ordered and therefore share one colour.
         (_w, _h), fig, _caught, _out, _paths = _render_file(
-            td, "conc-equal.png", dens, baseline="both", groups=[("Equal", equal)])
-        colors = _colors_by_baseline(fig, dens)
-        assert len(set(colors["flank"])) == 1,             "相同浓度应使用同一颜色：%r" % (colors["flank"],)
-        assert colors["flank"] == colors["global"]
+            td, "conc-equal.png", dens, groups=[("Equal", equal)])
+        _assert_axes_count(fig, 1)
+        colors = _trace_colors(fig, dens)
+        assert len(set(colors)) == 1, "相同浓度应使用同一颜色：%r" % (colors,)
         assert "Equal" in _all_text(fig)
     return True
 
@@ -1342,8 +1335,8 @@ def check_group_concentration_scale():
             td, "scale-a.png", dens, baseline="flank", groups=groups_a)
         (_w, _h), fig_b, _cb, _ob, _pb = _render_file(
             td, "scale-b.png", dens, baseline="flank", groups=groups_b)
-        col_a = _colors_by_baseline(fig_a, dens)["flank"]
-        col_b = _colors_by_baseline(fig_b, dens)["flank"]
+        col_a = _trace_colors(fig_a, dens)
+        col_b = _trace_colors(fig_b, dens)
         assert len(col_a) == len(col_b) == 3
         assert len(set(col_a)) == 3 and len(set(col_b)) == 3
         # In 1..100 the middle value (2) sits near the low end; a rank palette would not move.
@@ -1357,8 +1350,8 @@ def check_group_concentration_scale():
             td, "order-a.png", dens, baseline="flank", groups=order_a)
         (_w, _h), fig_b, _cb, _ob, _pb = _render_file(
             td, "order-b.png", dens, baseline="flank", groups=order_b)
-        ca = _colors_by_baseline(fig_a, dens)["flank"]
-        cb = _colors_by_baseline(fig_b, dens)["flank"]
+        ca = _trace_colors(fig_a, dens)
+        cb = _trace_colors(fig_b, dens)
         by_a = dict(zip((5, 1, 2), ca))
         by_b = dict(zip((1, 2, 5), cb))
         assert len(set(ca)) == 3
@@ -1372,66 +1365,45 @@ def check_group_no_area_fill():
     members = [(1, 1), (2, 2), (4, 1)]
     with tempfile.TemporaryDirectory() as td:
         (_w, _h), fig, _caught, _out, _paths = _render_file(
-            td, "group-nofill.png", dens, baseline="both",
-            groups=[("Overlay", members)])
-        axes = _assert_axes_count(fig, 2)
-        for ax in axes:
-            assert not _area_fills(ax), \
-                "分组叠加不应有面积填充（%s）" % _axis_baseline(ax)
+            td, "group-nofill.png", dens, groups=[("Overlay", members)])
+        ax = _assert_axes_count(fig, 1)[0]
+        assert not _area_fills(ax), "分组叠加不应有面积填充（%s）" % _axis_baseline(ax)
         # The lane view keeps the signed integration context.
         (_w, _h), fig, _caught, _out, _paths = _render_file(
-            td, "lane-fill.png", dens, baseline="both", lanes=[1])
-        axes = _assert_axes_count(fig, 2)
-        for ax in axes:
-            assert _area_fills(ax), \
-                "单泳道视图丢了面积填充（%s）" % _axis_baseline(ax)
+            td, "lane-fill.png", dens, lanes=[1])
+        ax = _assert_axes_count(fig, 1)[0]
+        assert _area_fills(ax), "单泳道视图丢了面积填充（%s）" % _axis_baseline(ax)
     return True
 
 
-def check_paired_trace_sample_grid():
-    """A group member's Flank/Global traces share one x sample grid even with unlike windows.
-
-    The two members deliberately have far-apart windows and different areas.  Pairing is by
-    group order (the renderer draws one data line per member in each baseline panel), so the
-    test also works when a grouped tile spans several peaks.
-    """
+def check_group_member_windows():
+    """Each group member keeps its own flank window ticks and area inside the shared tile."""
     dens = _dens()
     members = [(1, 1), (2, 2)]
     span = max(_profile_span(lane) for lane in dens["lanes"])
     with tempfile.TemporaryDirectory() as td:
         (_w, _h), fig, _caught, _out, _paths = _render_file(
-            td, "paired.png", dens, baseline="both", groups=[("Paired", members)])
-        axes = _assert_axes_count(fig, 2)
-        by_baseline = {_axis_baseline(ax): ax for ax in axes}
-        flank = _local_traces(by_baseline["flank"], span)
-        glob = _local_traces(by_baseline["global"], span)
-        assert len(flank) == len(members), (len(flank), members)
-        assert len(glob) == len(members), (len(glob), members)
+            td, "members.png", dens, groups=[("Paired", members)])
+        ax = _assert_axes_count(fig, 1)[0]
+        traces = _local_traces(ax, span)
+        assert len(traces) == len(members), (len(traces), members)
 
         bands = [_band_by_index(_lane(dens, lane_no), idx) for lane_no, idx in members]
-        for i, band in enumerate(bands):
-            xf, yf = _line_xy(flank[i])
-            xg, yg = _line_xy(glob[i])
-            assert len(xf) == len(xg),                 "member %d 的 Flank/Global 采样数不同：%d vs %d" % (i, len(xf), len(xg))
-            assert float(abs(xf - xg).max()) <= 1e-9,                 "member %d 的 Flank/Global x 采样网格没有对齐：%r vs %r" % (i, xf, xg)
-            assert float(abs(yf - yg).max()) > 1e-6,                 "member %d 的 Flank/Global 数据被混用了" % i
-            for baseline, ax in by_baseline.items():
-                w0, w1 = _window(band, baseline)
-                ticks = _window_tick_positions(ax)
-                for edge in (w0, w1):
-                    assert any(abs(pos - edge) <= 0.02 for pos in ticks),                         "member %d 的 %s 窗口刻度缺失 x=%.3f" % (i, baseline, edge)
+        ticks = _window_tick_positions(ax)
+        for band in bands:
+            w0, w1 = _window(band, "flank")
+            for edge in (w0, w1):
+                assert any(abs(pos - edge) <= 0.02 for pos in ticks), \
+                    "band index %s 的 flank 窗口刻度缺失 x=%.3f" % (band["index"], edge)
 
-        # The aligned grids must not collapse the two members' windows or areas.
-        for baseline in ("flank", "global"):
-            wa = _window(bands[0], baseline)
-            wb = _window(bands[1], baseline)
-            assert max(abs(wa[0] - wb[0]), abs(wa[1] - wb[1])) > 0.2, (baseline, wa, wb)
+        # Members keep their own windows and areas; sharing one panel must not merge them.
+        wa, wb = _window(bands[0], "flank"), _window(bands[1], "flank")
+        assert max(abs(wa[0] - wb[0]), abs(wa[1] - wb[1])) > 0.2, (wa, wb)
         text = _all_text(fig)
         for band in bands:
-            for baseline in ("flank", "global"):
-                assert _has_number(text, band["area_%s" % baseline], 0.12),                     "band index %s 的 %s 面积没有出现在图中" % (band["index"], baseline)
+            assert _has_number(text, band["area_flank"], 0.12), \
+                "band index %s 的 flank 面积没有出现在图中" % (band["index"],)
         assert abs(float(bands[0]["area_flank"]) - float(bands[1]["area_flank"])) > 0.2
-        assert abs(float(bands[0]["area_global"]) - float(bands[1]["area_global"])) > 0.2
     return True
 
 
@@ -1441,17 +1413,16 @@ def check_group_coolwarm_colors():
     members = [(1, 1, 0.0), (2, 2, 1.0)]
     with tempfile.TemporaryDirectory() as td:
         (_w, _h), fig, _caught, _out, _paths = _render_file(
-            td, "coolwarm.png", dens, baseline="both",
-            groups=[("Ramp", members)])
-        colors = _colors_by_baseline(fig, dens)
-        flank, glob = colors["flank"], colors["global"]
-        assert len(flank) == 2 and flank == glob
-        assert flank[0] != flank[1], "两个端点浓度用了同一种颜色"
+            td, "coolwarm.png", dens, groups=[("Ramp", members)])
+        _assert_axes_count(fig, 1)
+        colors = _trace_colors(fig, dens)
+        assert len(colors) == 2
+        assert colors[0] != colors[1], "两个端点浓度用了同一种颜色"
         from matplotlib import colormaps
         cmap = colormaps["coolwarm"]
         lo = _hue(cmap(0.0))
         hi = _hue(cmap(1.0))
-        hues = [_hue(c) for c in flank]
+        hues = [_hue(c) for c in colors]
         assert any(_hue_gap(h, lo) <= 0.08 for h in hues), \
             "低浓度端点不是 coolwarm 的蓝色端：%r（期望 hue %.3f）" % (hues, lo)
         assert any(_hue_gap(h, hi) <= 0.08 for h in hues), \
@@ -1498,9 +1469,8 @@ def check_cli_group_concentrations():
         assert rc == 0 and _stderr_ok(stderr), (rc, stderr)
         assert figures, "CLI concentration group 没有保存 Figure"
         fig = figures[-1]
-        colors = _colors_by_baseline(fig, dens)
-        assert len(set(colors["flank"])) == 3
-        assert colors["flank"] == colors["global"]
+        colors = _trace_colors(fig, dens)
+        assert len(set(colors)) == 3
         assert os.path.isfile(out)
 
         for k, spec in enumerate(["Series=2@0.1,3",
@@ -1528,8 +1498,8 @@ CHECKS = (
     check_window_shading,
     check_zero_line_and_zoom,
     check_lane_selection,
-    check_baseline_single_and_both,
-    check_group_shared_limits,
+    check_baseline_flank_only,
+    check_group_limits,
     check_group_x_bounds,
     check_groups_overlay,
     check_group_band_selection_none,
@@ -1537,7 +1507,7 @@ CHECKS = (
     check_group_concentration_colors,
     check_group_concentration_scale,
     check_group_no_area_fill,
-    check_paired_trace_sample_grid,
+    check_group_member_windows,
     check_group_coolwarm_colors,
     check_group_concentration_validation,
     check_cli_group_concentrations,

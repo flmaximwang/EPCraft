@@ -18,18 +18,19 @@ the contracts and helpers they share:
     bands.py      §4.1 band math: smoothing, the ink walk, integration windows, the flank ramp
     lanes.py      §4.1 / R8 lane grammar (`--lanes`)
     json_io.py    the chain's JSON I/O plus the report v2 validation `measure` relies on
-    measure.py    §4.2-§4.4: report v2 → dens.json (areas on both baselines)
+    measure.py    §4.2-§4.4: report v2 → dens.json (areas on the flank baseline)
     curve.py      §2.6, §2.7, §2.9, §4.5: dens.json + `--std` → curve.json
     layout.py     display width and number formatters shared by the two terminal tables (§5)
     quantify.py   §2.8, §3.3, §4.6: dens.json + curve.json + `--load` → quant.json
 
-Two baselines, always both, per band (decision §2.2):
-  * global — the report's top-hat `baseline` array (half window 0.30 cm).  It dips under a dense
-    band, so `ink` from it under-reports the dark end of a titration.
-  * flank — a straight ramp in y through the median gray of the rows beside the band (§2.3).
-Both are integrated over their own window: walk outward on ink smoothed over a SMOOTH_CM half
-window while it stays above min_ink, clamped to the midpoints of the neighbouring bands in the
-same lane (§2.4, ruling R7).
+One baseline, flank, per band (decision §2.2; ep-30o removed the global one): a straight ramp in
+y through the median gray of the rows beside the band (§2.3).  It is integrated over its own
+window: walk outward on ink smoothed over a SMOOTH_CM half window while it stays above min_ink,
+clamped to the midpoints of the neighbouring bands in the same lane (§2.4, ruling R7).
+
+The report's top-hat `baseline` array (half window 0.30 cm) is still carried in the profile, but
+only as the flank ramp's fallback when a flank has fewer than 2 usable rows, and as the seed window
+of the flank walk — it is never turned into an area of its own.
 
 Engineering notes are English, user-facing strings (JSON `notes`, error messages) are Chinese,
 like the rest of the package (ruling R1).  Rounding happens only when the returned dict is built

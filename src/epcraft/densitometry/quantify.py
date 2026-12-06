@@ -334,7 +334,7 @@ def _select_band(lane, band_index, sample_band, baseline):
                                % (no, lo, hi, len(hits)))
         return hits[0]
 
-    area_key = "area_flank" if baseline == "flank" else "area_global"
+    area_key = "area_" + baseline
     return max(bands, key=lambda b: (float(b.get(area_key, 0.0)), -int(b.get("index", 0))))
 
 
@@ -463,7 +463,8 @@ def quantify(dens, curve, samples, *, drop_sample=(), sample_band=None, load_cv=
 
     baseline = curve.get("baseline")
     if baseline not in BASELINES:
-        raise RuntimeError("quantify：curve 的 baseline 不是 flank 或 global（收到 %r）" % (baseline,))
+        raise RuntimeError("quantify：curve 的 baseline 必须是 flank（global 基线已移除；收到 %r）"
+                           % (baseline,))
     fit_params, fit = _quant_fit(curve)
     unit = curve.get("unit")
     if not isinstance(unit, str) or not unit.strip():

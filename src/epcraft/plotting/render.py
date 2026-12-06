@@ -40,9 +40,7 @@ from ..gfx import text_layout
 # ---------------------------------------------------------------- colours and type sizes
 
 CURVE_RGB = (32, 32, 32)           # the old gray-profile colour, kept for compatibility
-GLOBAL_RGB = (30, 90, 200)         # the global baseline: blue
 FLANK_RGB = (235, 130, 15)         # the flank ramp: orange
-GLOBAL_FILL = (30, 90, 200)
 FLANK_FILL = (240, 140, 20)
 FILL_ALPHA = 0.35
 GRID_RGB = (150, 150, 150)

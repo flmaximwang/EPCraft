@@ -209,7 +209,7 @@ init-canvas → img-to-crop → crop → crop-to-workbench → lane-position →
 ### 6.3 Densitometry (`src/epcraft/densitometry/measure.py`)
 
 - When `lane["profile"].get("area_factor")` is present:
-  - Integrate `area_global` and `area_flank` over `weighted_ink[k] = ink[k] * area_factor[k]` (window walking still runs on unweighted smoothed `ink` so `min_ink` threshold semantics in gray levels remain unchanged).
+  - Integrate `area_flank` over `weighted_ink[k] = ink[k] * area_factor[k]` (window walking still runs on unweighted smoothed `ink` so `min_ink` threshold semantics in gray levels remain unchanged). `area_global` was removed in `ep-30o`.
   - Set `"warped": true` on the measured lane object, append `"warped"` to each band's `notes` tags, and add a top-level Chinese disclosure note:
     `"泳道 N 经过 2D 非刚性拉直重采样，峰面积已按逐行 Jacobian 面积因子补偿"`.
 - Propagate the `warped` disclosure flag into `curve`, `quantify`, and `plot-bands` summaries.

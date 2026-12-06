@@ -10,10 +10,9 @@ curve.json 由**公开**的 `densitometry.build_curve` 生成，quant.json 由�
 验收条目
 
 1. 空白标准道（`densitometry.build_curve`）
-   - `std=[(空白道, None, 0.0), …]` 在 `baseline=flank` / `global` 下都成功：`points` 里有 `mass == 0.0`
-     的点，其 `volume` 等于该空白道自身剖面的独立梯形积分（global 用 `baseline_global - gray`，
-     flank 用 `flank_ramp`），窗口取**非空白标准带两道窗口的平均值**（3、4、5 三道的窗口刻意互不相同，
-     平均值只可能是真的算出来的）；
+   - `std=[(空白道, None, 0.0), …]` 在唯一的 `baseline=flank` 下成功：`points` 里有 `mass == 0.0`
+     的点，其 `volume` 等于该空白道自身剖面的独立梯形积分（`flank_ramp`），窗口取**非空白标准带
+     两道窗口的平均值**（3、4、5 三道的窗口刻意互不相同，平均值只可能是真的算出来的）；
    - `residuals` 里 `mass == 0.0` 那条的 `rel_pct` 是 `None`，正标准点的 `rel_pct` 是有限数字；
    - `mass == 0.0` + `fit="power"` 抛 `RuntimeError`；
    - 空白道上写 `2:1=0.0`（显式带号）抛 `RuntimeError`；
@@ -28,7 +27,7 @@ curve.json 由**公开**的 `densitometry.build_curve` 生成，quant.json 由�
 
 3. 统一 CLI（`epcraft dens plot` / `epcraft densitometry plot`，ep-4xa）
    - `dens` / `densitometry` 两个组都注册 `plot`，接受 `--dens`、`--curve`、可选 `--quant`、可重复
-     `--group`、`--baseline`、`--cols`、`--width`、`--bands-out`、`--curve-out`；
+     `--group`、`--cols`、`--width`、`--bands-out`、`--curve-out`（没有 `--baseline`：基线固定 flank）；
    - `plot-bands` / `plot-curve` 仍注册且仍能端到端出图；
    - 端到端（临时目录 + 真 CLI）：同时写出 `<dens stem>.bands.png` 与 `<curve stem>.curve.png`，
      给了 `--bands-out` / `--curve-out` 就以它们为准；
@@ -69,11 +68,11 @@ FLANK_CM = densitometry.FLANK_CM
 BLANK_CENTRE = 1.5            # 空白道那道很淡、很宽的染色起伏（不构成带）
 BLANK_HALF = 0.30             # cm，compact support：support 外灰度严格等于 BG
 BLANK_AMP = 3.0               # 灰度级
-STD_WINDOWS = {               # (global, flank) — 三道故意互不相同，平均值才可能是真的算出来的
-    3: ((1.34, 1.66), (1.36, 1.64)),
-    4: ((1.32, 1.68), (1.35, 1.65)),
-    5: ((1.30, 1.70), (1.34, 1.66)),
-    6: ((1.28, 1.72), (1.33, 1.67)),
+STD_WINDOWS = {               # flank 窗口 — 三道故意互不相同，平均值才可能是真的算出来的
+    3: (1.36, 1.64),
+    4: (1.35, 1.65),
+    5: (1.34, 1.66),
+    6: (1.33, 1.67),
 }
 LANES = [
     {"lane": 2, "label": "blank 2", "blank": True, "bands": []},
@@ -132,27 +131,24 @@ def _blank_gray(v):
     return BG - BLANK_AMP * math.cos(math.pi * (v - BLANK_CENTRE) / (2.0 * BLANK_HALF)) ** 2
 
 
-def _blank_ink(lane, baseline, y0, y1):
-    """空白道在给定窗口上的独立 ink 序列（global 用存储的 baseline_global；flank 用 flank_ramp）。"""
+def _blank_ink(lane, y0, y1):
+    """空白道在给定窗口上的独立 ink 序列（flank：flank_ramp − gray）。"""
     y = [float(v) for v in lane["profile"]["y_cm"]]
     gray = [float(v) for v in lane["profile"]["gray"]]
-    if baseline == "global":
-        base = [float(v) for v in lane["profile"]["baseline_global"]]
-        return [b - g for b, g in zip(base, gray)]
     ramp = densitometry.flank_ramp(y, gray, y0, y1, y[0], y[-1], FLANK_CM,
                                    lane["profile"]["baseline_global"])
     return [_ramp_value(ramp, v) - g for v, g in zip(y, gray)]
 
 
-def _blank_expected_volume(lane, baseline, y0, y1):
+def _blank_expected_volume(lane, y0, y1):
     return _trapezoid([float(v) for v in lane["profile"]["y_cm"]],
-                      _blank_ink(lane, baseline, y0, y1), y0, y1)
+                      _blank_ink(lane, y0, y1), y0, y1)
 
 
 # ---------------------------------------------------------------- 合成 dens.json
 
 def _lane_dict(spec):
-    """一条泳道 → dens 泳道（profile 两条基线、band 的窗口 / 面积 / ramp 都是自洽算出来的）。"""
+    """一条泳道 → dens 泳道（profile 保留 top-hat baseline，band 的 flank 窗口 / 面积 / ramp 自洽）。"""
     no = int(spec["lane"])
     y = _y_rows()
     if spec.get("blank"):
@@ -170,27 +166,20 @@ def _lane_dict(spec):
         y_dn = (c + centres[pos]) / 2.0 if pos < len(centres) else y[-1]
         std_w = STD_WINDOWS.get(no)
         if std_w is None:
-            w0g, w1g = round(c - 0.15, 4), round(c + 0.15, 4)
-            w0f, w1f = w0g, w1g
+            w0f, w1f = round(c - 0.15, 4), round(c + 0.15, 4)
         else:
-            (w0g, w1g), (w0f, w1f) = std_w
+            w0f, w1f = std_w
         ramp = densitometry.flank_ramp(y, gray, w0f, w1f, y_up, y_dn, FLANK_CM, baseline)
-        ink_g = [b - g for b, g in zip(baseline, gray)]
         ink_f = [_ramp_value(ramp, v) - g for v, g in zip(y, gray)]
-        area_g = _trapezoid(y, ink_g, w0g, w1g)
         area_f = _trapezoid(y, ink_f, w0f, w1f)
-        peak_g = max(ink_g[k] for k in _rows_in(y, w0g, w1g))
         peak_f = max(ink_f[k] for k in _rows_in(y, w0f, w1f))
         bands.append({
             "index": pos,
             "y_cm": round(float(c), 4),
             "mw_kda": 45.0,
             "strongest": False,
-            "peak_ink_global": round(float(peak_g), 2),
             "peak_ink_flank": round(float(peak_f), 2),
-            "window_global": [round(float(w0g), 4), round(float(w1g), 4)],
             "window_flank": [round(float(w0f), 4), round(float(w1f), 4)],
-            "area_global": round(float(area_g), 3),
             "area_flank": round(float(area_f), 3),
             "ramp": {"left": [round(float(ramp["left"][0]), 4), round(float(ramp["left"][1]), 2)],
                      "right": [round(float(ramp["right"][0]), 4), round(float(ramp["right"][1]), 2)],
@@ -211,7 +200,6 @@ def _lane_dict(spec):
         "noise": 0.4,
         "profile": {"y_cm": y, "gray": gray, "baseline_global": baseline},
         "bands": bands,
-        "area_global": round(sum(b["area_global"] for b in bands), 3),
         "area_flank": round(sum(b["area_flank"] for b in bands), 3),
     }
 
@@ -238,10 +226,9 @@ def _lane_of(dens, no):
     raise AssertionError("合成 dens 里没有泳道 %d" % no)
 
 
-def _std_average_window(dens, baseline, lanes=STD_LANES):
-    """非空白标准带两道窗口的平均值（窗口按 baseline 取 window_global / window_flank）。"""
-    key = "window_global" if baseline == "global" else "window_flank"
-    wins = [_lane_of(dens, no)["bands"][0][key] for no in lanes]
+def _std_average_window(dens, lanes=STD_LANES):
+    """非空白标准带两道 flank 窗口的平均值。"""
+    wins = [_lane_of(dens, no)["bands"][0]["window_flank"] for no in lanes]
     return (sum(float(w[0]) for w in wins) / len(wins),
             sum(float(w[1]) for w in wins) / len(wins))
 
@@ -464,39 +451,38 @@ def _zero_residual(curve):
     raise AssertionError("curve.residuals 里缺少 mass == 0.0 的那条")
 
 
-def _check_blank_standard(baseline):
-    """空白标准道在某个基线下成功，且 volume 等于独立梯形积分。"""
+def _check_blank_standard():
+    """空白标准道在 flank 基线下成功，且 volume 等于独立梯形积分。"""
     dens = _dens()
     lane = _lane_of(dens, 2)
-    y0, y1 = _std_average_window(dens, baseline)
-    expected = _blank_expected_volume(lane, baseline, y0, y1)
+    y0, y1 = _std_average_window(dens)
+    expected = _blank_expected_volume(lane, y0, y1)
     assert abs(expected) > 0.01, \
-        "夹具不对：空白道在 [%.3f, %.3f] 上的 %s 积分只有 %.6f，太小测不出差异" % (y0, y1, baseline, expected)
+        "夹具不对：空白道在 [%.3f, %.3f] 上的 flank 积分只有 %.6f，太小测不出差异" % (y0, y1, expected)
     # 夹具自检：窗口远在剖面两端之内，flank 的 y_up / y_dn 取法不影响预期值，
     # 所以任何合理实现都必须落在同一个积分上（这才是「空白道自身剖面」的意思）。
-    if baseline == "flank":
-        alt = (float(lane["profile"]["y_cm"][0]) + 0.9, float(lane["profile"]["y_cm"][-1]) - 0.9)
-        alt_ramp = densitometry.flank_ramp(
-            [float(v) for v in lane["profile"]["y_cm"]],
-            [float(v) for v in lane["profile"]["gray"]],
-            y0, y1, alt[0], alt[1], FLANK_CM,
-            lane["profile"]["baseline_global"])
-        alt_ink = [_ramp_value(alt_ramp, v) - float(g)
-                   for v, g in zip(lane["profile"]["y_cm"], lane["profile"]["gray"])]
-        alt_value = _trapezoid([float(v) for v in lane["profile"]["y_cm"]], alt_ink, y0, y1)
-        assert abs(alt_value - expected) < 5e-4, \
-            "夹具不对：flank 端点取法不同会改变预期值（%.6f vs %.6f）" % (alt_value, expected)
+    alt = (float(lane["profile"]["y_cm"][0]) + 0.9, float(lane["profile"]["y_cm"][-1]) - 0.9)
+    alt_ramp = densitometry.flank_ramp(
+        [float(v) for v in lane["profile"]["y_cm"]],
+        [float(v) for v in lane["profile"]["gray"]],
+        y0, y1, alt[0], alt[1], FLANK_CM,
+        lane["profile"]["baseline_global"])
+    alt_ink = [_ramp_value(alt_ramp, v) - float(g)
+               for v, g in zip(lane["profile"]["y_cm"], lane["profile"]["gray"])]
+    alt_value = _trapezoid([float(v) for v in lane["profile"]["y_cm"]], alt_ink, y0, y1)
+    assert abs(alt_value - expected) < 5e-4, \
+        "夹具不对：flank 端点取法不同会改变预期值（%.6f vs %.6f）" % (alt_value, expected)
 
     std = [(2, None, 0.0), (3, None, 0.5), (4, None, 1.0), (5, None, 2.0)]
     curve = _must_succeed(
-        lambda: densitometry.build_curve(dens, std, fit="linear", baseline=baseline),
-        "build_curve(std 含 0 质量空白道, baseline=%r)" % baseline)
+        lambda: densitometry.build_curve(dens, std, fit="linear", baseline="flank"),
+        "build_curve(std 含 0 质量空白道, baseline='flank')")
 
     assert curve.get("kind") == CURVE_KIND, curve.get("kind")
     zero = _zero_point(curve)
     assert abs(float(zero["volume"]) - expected) <= 0.002, \
-        ("空白标准道 volume %.3f ≠ 独立梯形积分 %.3f（baseline=%s，窗口 [%.3f, %.3f]）"
-         % (float(zero["volume"]), expected, baseline, y0, y1))
+        ("空白标准道 volume %.3f ≠ 独立梯形积分 %.3f（baseline=flank，窗口 [%.3f, %.3f]）"
+         % (float(zero["volume"]), expected, y0, y1))
     assert zero.get("n") in (1, None), \
         "空白标准点不该是重复点：n=%r" % (zero.get("n"),)
 
@@ -521,12 +507,8 @@ def _check_blank_standard(baseline):
     return True
 
 
-def check_blank_std_linear_global():
-    return _check_blank_standard("global")
-
-
 def check_blank_std_linear_flank():
-    return _check_blank_standard("flank")
+    return _check_blank_standard()
 
 
 def check_blank_std_power_nls():
@@ -593,8 +575,8 @@ def check_plot_parser_registration():
         assert callable(args.func), "plot 没有 handler：%r" % (vars(args),)
         assert args.dens == "d.json" and args.curve == "c.json", vars(args)
         assert getattr(args, "quant") is None, "没有 --quant 时 quant 应为 None：%r" % (vars(args),)
-        assert str(args.baseline).lower() in ("flank", "global", "both"), \
-            "--baseline 默认值异常：%r" % (args.baseline,)
+        assert not hasattr(args, "baseline"), \
+            "plot 不该再有 --baseline（基线固定 flank）：%r" % (vars(args),)
         assert isinstance(args.cols, int) and args.cols >= 1, vars(args)
         assert isinstance(args.width, int) and args.width >= 600, vars(args)
         assert getattr(args, "bands_out", None) is None and getattr(args, "curve_out", None) is None, \
@@ -604,13 +586,13 @@ def check_plot_parser_registration():
             ap,
             [group, "plot", "--dens", "d.json", "--curve", "c.json",
              "--quant", "q.json", "--group", SAMPLE_GROUPS, "--group", "Blank=2",
-             "--baseline", "both", "--cols", "2", "--width", "900",
+             "--cols", "2", "--width", "900",
              "--bands-out", "b.png", "--curve-out", "c.png"],
             "%s plot 的全部选项" % group)
         assert full.quant == "q.json", vars(full)
         given = getattr(full, "group", None) or getattr(full, "groups", None) or []
         assert len(given) == 2, "--group 应可重复（收到 %r）" % (given,)
-        assert full.baseline == "both" and full.cols == 2 and full.width == 900, vars(full)
+        assert full.cols == 2 and full.width == 900, vars(full)
         assert full.bands_out == "b.png" and full.curve_out == "c.png", vars(full)
 
         # 缺 --curve 是用法错误（argparse 退出码 2），不是崩溃。
@@ -691,9 +673,9 @@ def check_plot_curve_none_rel_pct_renders():
     dens = _dens()
     curve = densitometry.build_curve(
         dens, [(3, None, 0.5), (4, None, 1.0), (5, None, 2.0)],
-        fit="linear", baseline="global")
-    y0, y1 = _std_average_window(dens, "global")
-    volume = round(_blank_expected_volume(_lane_of(dens, 2), "global", y0, y1), 3)
+        fit="linear", baseline="flank")
+    y0, y1 = _std_average_window(dens)
+    volume = round(_blank_expected_volume(_lane_of(dens, 2), y0, y1), 3)
     fp = curve["fit_params"]
     zero = {"mass": 0.0, "volume": volume, "n": 1, "sd": None, "cv_pct": None,
             "lanes": [2], "entries": [[2, None]], "used": True}
@@ -764,7 +746,7 @@ def _e2e_files(td):
 def _plot_argv(dens_path, curve_path, quant_path, *extra):
     return ["dens", "plot", "--dens", dens_path, "--curve", curve_path,
             "--quant", quant_path, "--group", SAMPLE_GROUPS,
-            "--baseline", "both", "--cols", "2", "--width", "900"] + list(extra)
+            "--cols", "2", "--width", "900"] + list(extra)
 
 
 def check_cli_plot_end_to_end():
@@ -826,7 +808,7 @@ def check_cli_plot_end_to_end():
         legacy_bands = os.path.join(td, "legacy.bands.png")
         legacy_curve = os.path.join(td, "legacy.curve.png")
         rc, out, err = _cli(["dens", "plot-bands", "--dens", dens_path, "--out", legacy_bands,
-                             "--baseline", "flank", "--width", "900"])
+                             "--width", "900"])
         assert rc == 0, "plot-bands 退出码 %r，stderr=%r" % (rc, err)
         _assert_png(legacy_bands, width=900)
         rc, out, err = _cli(["dens", "plot-curve", "--curve", curve_path,
@@ -893,7 +875,6 @@ def check_cli_plot_refusals():
 
 CHECKS_BASE = [
     check_parse_std_blank,
-    check_blank_std_linear_global,
     check_blank_std_linear_flank,
     check_blank_std_power_nls,
     check_blank_std_band_index_refused,

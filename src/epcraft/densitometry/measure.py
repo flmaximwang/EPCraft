@@ -1,8 +1,9 @@
 """
 measure — §4.2-§4.4: report v2 (fig.mw.json) → dens.json.
 
-One measured lane carries the smoothed ink, the profile it came from, both baselines' areas and
-windows, and the flags (§4.3); `measure` only selects the lanes and builds the file around them.
+One measured lane carries the profile it came from, the flank baseline's area and window, and the
+flags (§4.3); `measure` only selects the lanes and builds the file around them.  The report's
+top-hat `baseline` is still what seeds the window, but it is no longer a second measured baseline.
 """
 
 import math
@@ -45,17 +46,14 @@ def _lanes_text(selected, lanes_all):
     return "lanes " + _runs(selected)
 
 
-def _invisible_note(no, index, inv, min_ink):
+def _invisible_note(no, index, min_ink):
     """One Chinese sentence per invisible case (R7); the ASCII tag stays in band.notes."""
-    both = len(inv) == 2
-    where = "两种基线" if both else ("global 基线" if inv[0] == "global" else "flank 基线")
-    pad = "" if both else " "                                  # "在两种基线上" / "在 global 基线上"
-    return ("泳道 %d 的带 %d 的平滑墨量在%s%s上 ≤ min_ink（%g 灰度级），窗口按带宽取"
-            % (no, index, pad, where, min_ink))
+    return ("泳道 %d 的带 %d 的平滑墨量在 flank 基线上 ≤ min_ink（%g 灰度级），窗口按带宽取"
+            % (no, index, min_ink))
 
 
 def _measure_lane(lane, flank_cm, min_ink, smooth_cm, notes):
-    """One report lane → one dens lane (bands integrated on both baselines); appends top-level notes."""
+    """One report lane → one dens lane (bands integrated on the flank baseline); appends top-level notes."""
     no = int(lane["lane"])
     prof = lane.get("profile")
     if not isinstance(prof, dict):
@@ -80,7 +78,6 @@ def _measure_lane(lane, flank_cm, min_ink, smooth_cm, notes):
         raise RuntimeError("泳道 %d 的 profile.area_factor 长度 %d 与 y_cm %d 不一致"
                            % (no, len(af), len(y)))
     warped = bool(af)
-    w_ink_g = [ink_g[k] * af[k] for k in range(len(y))] if af else ink_g
 
     raw_bands = lane.get("bands") or []
     if not isinstance(raw_bands, list):
@@ -94,7 +91,6 @@ def _measure_lane(lane, flank_cm, min_ink, smooth_cm, notes):
     band_ys = [float(b["y_cm"]) for b in bands]
 
     out_bands = []
-    total_g = 0.0
     total_f = 0.0
     for index, b in enumerate(bands, 1):
         y_band = band_ys[index - 1]
@@ -103,19 +99,16 @@ def _measure_lane(lane, flank_cm, min_ink, smooth_cm, notes):
         i = _nearest(y, y_band)
         width = max(float(b.get("width_cm") or 0.0), 2.0 * dy)
 
-        # (1) global baseline: walk on the report's own ink, then integrate (§4.2, R7 order)
+        # (1) seed window: walk on the report's top-hat ink (§4.2, R7 order).  This window no
+        # longer has an area of its own — it only feeds _flank_levels and the flank fallback.
         inv = []
         if sm_g[i] <= min_ink:
             y0g, y1g = y_band - width / 2.0, y_band + width / 2.0
-            up_g = dn_g = None
-            inv.append("global")
         else:
-            i0g, i1g, up_g, dn_g = _walk(y, sm_g, i, y_up, y_dn, min_ink)
+            i0g, i1g, _up_g, _dn_g = _walk(y, sm_g, i, y_up, y_dn, min_ink)
             y0g, y1g = y[i0g], y[i1g]
-        area_g = area_of(y, w_ink_g, y0g, y1g)
-        peak_g = _peak_in(y, w_ink_g, y0g, y1g)
 
-        # (2) flank ramp from the global window, then its own walk on ink_flank (§4.3)
+        # (2) flank ramp from the seed window, then its own walk on ink_flank (§4.3)
         left, right = _flank_levels(y, gray, y0g, y1g, y_up, y_dn, flank_cm, base)
         ramp = _ramp_dict(left, right)
         ink_f = [_ramp_at(ramp, value) - gray[k] for k, value in enumerate(y)]
@@ -131,13 +124,13 @@ def _measure_lane(lane, flank_cm, min_ink, smooth_cm, notes):
         area_f = area_of(y, w_ink_f, y0f, y1f)
         peak_f = _peak_in(y, w_ink_f, y0f, y1f)
 
-        # (3) tags (fixed ASCII vocabulary, R7) and their Chinese sentences
+        # (3) tags (fixed ASCII vocabulary, R7) and their Chinese sentences — flank window only
         tags = ["warped"] if warped else []
         if inv:
             tags.append("invisible")
-            notes.append(_invisible_note(no, index, inv, min_ink))
-        up_stop = "end" if (up_g == "end" or up_f == "end") else ("mid" if (up_g == "mid" or up_f == "mid") else None)
-        dn_stop = "end" if (dn_g == "end" or dn_f == "end") else ("mid" if (dn_g == "mid" or dn_f == "mid") else None)
+            notes.append(_invisible_note(no, index, min_ink))
+        up_stop = "end" if up_f == "end" else ("mid" if up_f == "mid" else None)
+        dn_stop = "end" if dn_f == "end" else ("mid" if dn_f == "mid" else None)
         if up_stop == "end":
             tags.append("clamped_top")
             notes.append("泳道 %d 的带 %d 窗口贴到剖面上端" % (no, index))
@@ -152,10 +145,10 @@ def _measure_lane(lane, flank_cm, min_ink, smooth_cm, notes):
             notes.append("泳道 %d 的带 %d 窗口贴到下方相邻带的中点" % (no, index))
         if not left[2]:
             tags.append("flank_fallback_left")
-            notes.append("泳道 %d 的带 %d 左侧 flank 不足 2 行，取 global 基线" % (no, index))
+            notes.append("泳道 %d 的带 %d 左侧 flank 不足 2 行，取报告 top-hat 基线" % (no, index))
         if not right[2]:
             tags.append("flank_fallback_right")
-            notes.append("泳道 %d 的带 %d 右侧 flank 不足 2 行，取 global 基线" % (no, index))
+            notes.append("泳道 %d 的带 %d 右侧 flank 不足 2 行，取报告 top-hat 基线" % (no, index))
 
         # (4) saturation flags: notes, never errors (§4.4)
         a_win, b_win = _rows_in(y, y0f, y1f)
@@ -168,11 +161,8 @@ def _measure_lane(lane, flank_cm, min_ink, smooth_cm, notes):
             "y_cm": _num(y_band, 4),
             "mw_kda": b.get("mw_kda"),
             "strongest": bool(b.get("strongest", False)),
-            "peak_ink_global": _num(peak_g, 2),
             "peak_ink_flank": _num(peak_f, 2),
-            "window_global": [_num(y0g, 4), _num(y1g, 4)],
             "window_flank": [_num(y0f, 4), _num(y1f, 4)],
-            "area_global": _num(area_g, 3),
             "area_flank": _num(area_f, 3),
             "ramp": {"left": [_num(left[0], 4), _num(left[1], 2)],
                      "right": [_num(right[0], 4), _num(right[1], 2)],
@@ -181,7 +171,6 @@ def _measure_lane(lane, flank_cm, min_ink, smooth_cm, notes):
             "flat_top": flat_top,
             "notes": tags,
         })
-        total_g += area_g
         total_f += area_f
 
     label = lane.get("label")
@@ -199,7 +188,6 @@ def _measure_lane(lane, flank_cm, min_ink, smooth_cm, notes):
                     "gray": list(prof.get("gray") or []),
                     "baseline_global": list(prof.get("baseline") or [])},
         "bands": out_bands,
-        "area_global": _num(total_g, 3),
         "area_flank": _num(total_f, 3),
     }
 

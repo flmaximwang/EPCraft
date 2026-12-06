@@ -50,7 +50,7 @@ The public entry point is the single executable `epcraft`, shared by both skills
 | `epcraft transform sample-band-detect DOC [--reset-peaks [N ...]] [--top-margin CM] [--bottom-margin CM]` | Rebuild the sample band ticks on `03 - Transformation`. `--reset-peaks` drops the hand edits of the given lanes (no numbers = every lane; flag omitted = keep them). |
 | `epcraft export DOC --canvas {crop,lanes,transform,profile,figure,all} [--format png\|json] [--out PATH] [--dpi N] [--background C]` | Export a canvas as PNG (default `figure` → `<DOC stem>.png`) or, for `crop` / `lanes` / `transform`, as its JSON form. |
 | `epcraft import DOC --canvas {crop,lanes} --input PATH` | Validate and apply an exported canvas JSON; never runs a downstream stage. |
-| `epcraft densitometry measure REPORT [--out DENS] ...` | Measure every band's area on two baselines from `fig.mw.json`; writes `fig.dens.json` next to it. |
+| `epcraft densitometry measure REPORT [--out DENS] ...` | Measure every band's area on the flank baseline from `fig.mw.json`; writes `fig.dens.json` next to it. |
 | `epcraft densitometry curve --dens DENS --std ...` | Fit the standard curve from the standard lanes; writes `fig.curve.json`. |
 | `epcraft densitometry quantify --dens DENS --curve CURVE ...` | Map each sample band's area to mass; writes `fig.quant.json`. |
 | `epcraft densitometry plot --dens DENS --curve CURVE ...` | Draw both pictures in one run: the band overlay with an automatic `Standards` group built from the fitted points (a blank standard lane shows as `(blank)`), plus one tile per repeatable `--group 'Samples=1@0.5,3@0.25'`, and the standard curve (`--quant` adds the sample points, limited to the groups drawn). Writes `fig.bands.png` and `fig.curve.png`. |

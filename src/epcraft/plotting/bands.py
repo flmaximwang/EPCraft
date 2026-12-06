@@ -1,9 +1,9 @@
 """
 bands — plot-bands: local band-peak traces of a dens.json (spec §4.7).
 
-``plot_bands(dens, out, baseline="both", lanes=None, cols=2, width=1120, *, groups=None)``
+``plot_bands(dens, out, baseline="flank", lanes=None, cols=2, width=1120, *, groups=None)``
     Local band-peak traces, one tile per lane (or per named group).  The x axis is the true
-    migration distance from the dens.json profile (``y_cm``), the y axis is the active
+    migration distance from the dens.json profile (``y_cm``), the y axis is the flank
     baseline minus the raw gray value (a signed ink trace).  All traces in the figure share a
     zero line and one y scale, so a standard peak and a sample peak can be compared directly.
     Single-lane tiles show all bands in the lane palette and shade each signed integration
@@ -27,7 +27,7 @@ import warnings
 from .. import densitometry
 
 from .render import (BAND_CONTEXT_MAX, BAND_CONTEXT_MIN, COL_GAP, DPI, FLANK_RGB,
-                    GAP_ROWS, GLOBAL_RGB, GRID_RGB, GUTTER, HEADER_FONT,
+                    GAP_ROWS, GRID_RGB, GUTTER, HEADER_FONT,
                     LANE_PALETTE, LEGEND_FONT, LEGEND_HEADER_H, LEGEND_LINE_H,
                     LEGEND_PAD, LaneLabelWarning, MARGIN, MUTED_RGB, PARAMS_FONT,
                     RIGHT_PAD, SEQUENTIAL_RGB, SUB_GAP, TEXT_RGB, TILE_HEADER_H,
@@ -37,7 +37,7 @@ from .render import (BAND_CONTEXT_MAX, BAND_CONTEXT_MIN, COL_GAP, DPI, FLANK_RGB
                     _fig_text, _font, _font_prop, _is_english_label, _load_mpl,
                     _mcolor, _safe_ascii, _save_png, _text_width, _ticks, _trim_num)
 
-BASELINES = ("flank", "global", "both")
+BASELINES = ("flank",)            # flank is the only baseline (ep-30o): global / both are gone
 KIND = densitometry.KIND
 
 
@@ -103,8 +103,7 @@ def _select(dens, lanes):
 def _check_options(baseline, cols, width):
     """plot-bands' option contract (ValueError, per §4.7)."""
     if baseline not in BASELINES:
-        raise ValueError("baseline 只能是 %s（收到 %r）"
-                         % ("/".join(BASELINES), baseline))
+        raise ValueError("baseline 只能是 flank（global / both 已移除；收到 %r）" % (baseline,))
     try:
         c = int(cols)
         w = int(width)
@@ -159,8 +158,8 @@ def _bands(lane):
 
 
 def _window(band, baseline, lane_no):
-    """A validated (y0, y1) integration window for one baseline."""
-    key = "window_flank" if baseline == "flank" else "window_global"
+    """A validated (y0, y1) integration window (flank is the only baseline)."""
+    key = "window_" + baseline
     win = band.get(key)
     if (not isinstance(win, (list, tuple)) or len(win) != 2):
         raise RuntimeError("dens 的泳道 %d 的带 %r 缺少 %s"
@@ -178,8 +177,8 @@ def _window(band, baseline, lane_no):
 
 
 def _area(band, baseline, lane_no):
-    """The stored area for one baseline, as a float."""
-    key = "area_flank" if baseline == "flank" else "area_global"
+    """The stored flank area of one band, as a float."""
+    key = "area_" + baseline
     try:
         return float(band[key])
     except (KeyError, TypeError, ValueError):
@@ -224,49 +223,40 @@ def _blank_band(dens, lane, lane_no, measured, baseline):
     """The virtual band a blank group member is traced with (§4.7, §4.5).
 
     A blank standard lane has no detected band, so `measure` wrote no window, ramp or area.  The
-    member inherits the average window of the group's measured members (per baseline, clamped to
-    the blank lane's own profile) and its ink is rebuilt on the blank lane's own profile with the
-    same flank / global definitions `measure` uses.  The returned dict carries every key
-    `_window`, `_area`, `_ramp_at` and `_trace_for` read, so a blank draws like any other trace.
+    member inherits the average flank window of the group's measured members (clamped to the
+    blank lane's own profile) and its ink is rebuilt on the blank lane's own profile with the
+    same flank definition `measure` uses.  The returned dict carries every key `_window`,
+    `_area`, `_ramp_at` and `_trace_for` read, so a blank draws like any other trace.
     """
     y, gray, base = densitometry._profile_arrays(lane, lane_no)
-    windows = {}
-    for which, key in (("flank", "window_flank"), ("global", "window_global")):
-        spans = []
-        for other in measured:
-            band = other.get("band") if isinstance(other.get("band"), dict) else {}
-            win = band.get(key)
-            try:
-                spans.append((float(win[0]), float(win[1])))
-            except (TypeError, ValueError, IndexError):
-                continue
-        if not spans:
-            spans = [windows.get("global") or (float(y[0]), float(y[-1]))]
-        mean_c = sum(0.5 * (a + b) for a, b in spans) / len(spans)
-        mean_w = sum(abs(b - a) for a, b in spans) / len(spans)
-        lo, hi = float(y[0]), float(y[-1])
-        y0 = min(hi, max(lo, mean_c - 0.5 * mean_w))
-        y1 = min(hi, max(lo, mean_c + 0.5 * mean_w))
-        if y1 < y0:
-            y0, y1 = y1, y0
-        windows[which] = (y0, y1)
-    y0f, y1f = windows["flank"]
-    y0g, y1g = windows["global"]
+    spans = []
+    for other in measured:
+        band = other.get("band") if isinstance(other.get("band"), dict) else {}
+        win = band.get("window_flank")
+        try:
+            spans.append((float(win[0]), float(win[1])))
+        except (TypeError, ValueError, IndexError):
+            continue
+    if not spans:
+        spans = [(float(y[0]), float(y[-1]))]
+    mean_c = sum(0.5 * (a + b) for a, b in spans) / len(spans)
+    mean_w = sum(abs(b - a) for a, b in spans) / len(spans)
+    lo, hi = float(y[0]), float(y[-1])
+    y0, y1 = min(hi, max(lo, mean_c - 0.5 * mean_w)), min(hi, max(lo, mean_c + 0.5 * mean_w))
+    if y1 < y0:
+        y0, y1 = y1, y0
     flank_cm = float((dens.get("params") or {}).get("flank_cm") or densitometry.FLANK_CM)
-    left, right = densitometry._flank_levels(y, gray, y0f, y1f, y[0], y[-1], flank_cm, base)
+    left, right = densitometry._flank_levels(y, gray, y0, y1, y[0], y[-1], flank_cm, base)
     ramp = densitometry._ramp_dict(left, right)
     ink_f = [densitometry._ramp_at(ramp, value) - g for value, g in zip(y, gray)]
-    ink_g = [b - g for b, g in zip(base, gray)]
     return {
         "index": None,
         "blank": True,
-        "y_cm": round(0.5 * (y0f + y1f), 4),
+        "y_cm": round(0.5 * (y0 + y1), 4),
         "mw_kda": None,
         "strongest": False,
-        "window_flank": [round(y0f, 4), round(y1f, 4)],
-        "window_global": [round(y0g, 4), round(y1g, 4)],
-        "area_flank": round(densitometry.area_of(y, ink_f, y0f, y1f), 3),
-        "area_global": round(densitometry.area_of(y, ink_g, y0g, y1g), 3),
+        "window_flank": [round(y0, 4), round(y1, 4)],
+        "area_flank": round(densitometry.area_of(y, ink_f, y0, y1), 3),
         "ramp": ramp,
         "clipped": False,
         "flat_top": False,
@@ -275,12 +265,12 @@ def _blank_band(dens, lane, lane_no, measured, baseline):
 
 
 def _pick_band(lane, lane_no, band_index, baseline, group_name):
-    """Resolve ``None`` to the strongest band for `baseline`; validate an explicit index."""
+    """Resolve ``None`` to the strongest flank band; validate an explicit index."""
     bands = _bands(lane)
     if not bands:
         raise ValueError("group %r 的泳道 %d 没有带，不能画局部峰" % (group_name, lane_no))
     if band_index is None:
-        key = "area_flank" if baseline in ("flank", "both") else "area_global"
+        key = "area_" + baseline
         best = None
         for idx, band in bands:
             try:
@@ -413,20 +403,16 @@ def _context_span(band, lane_no, baseline):
 
 
 def _trace_for(lane, lane_no, band, idx, baseline, x_min, x_max, domain=None):
-    """Extract one local ink trace (true migration on x, active baseline minus gray on y).
+    """Extract one local ink trace (true migration on x, flank baseline minus gray on y).
 
-    `domain` is the shared sampling range for this band.  A grouped tile passes the tile's
-    full local x range so the Flank and Global traces of one member have identical extents;
-    a single-lane tile passes the union of that member's own window contexts only, so a
-    trace neither stops at its own narrower window nor runs through another band.
+    `domain` is the shared sampling range for this band.  A grouped tile passes the tile's full
+    local x range; a single-lane tile passes the union of that member's own window contexts
+    only, so a trace neither stops at its own narrower window nor runs through another band.
     """
     prof = lane["profile"]
     ys = [float(v) for v in prof["y_cm"]]
     gray = [float(v) for v in prof["gray"]]
-    if baseline == "flank":
-        base = [_ramp_at(band, y) for y in ys]
-    else:
-        base = [float(v) for v in prof["baseline_global"]]
+    base = [_ramp_at(band, y) for y in ys]
     ink = [b - g for b, g in zip(base, gray)]
     w0, w1 = _window(band, baseline, lane_no)
     a0, a1 = domain if domain is not None else (w0, w1)
@@ -440,12 +426,6 @@ def _trace_for(lane, lane_no, band, idx, baseline, x_min, x_max, domain=None):
     vals = [ink[k] for k in rows]
     inside = [k for k in rows if w0 - 1e-9 <= ys[k] <= w1 + 1e-9]
     peak_k = max(inside, key=lambda k: ink[k]) if inside else max(rows, key=lambda k: ink[k])
-    areas = {}
-    for key, name in (("area_flank", "flank"), ("area_global", "global")):
-        try:
-            areas[name] = float(band[key])
-        except (KeyError, TypeError, ValueError):
-            areas[name] = None
     mw = band.get("mw_kda")
     try:
         mw = float(mw) if mw is not None else None
@@ -463,7 +443,7 @@ def _trace_for(lane, lane_no, band, idx, baseline, x_min, x_max, domain=None):
         "window": (w0, w1), "x": xs, "ink": vals,
         "peak": (ys[peak_k], ink[peak_k]),
         "area": _area(band, baseline, lane_no),
-        "areas": areas, "mw": mw,
+        "mw": mw,
         "clipped": bool(band.get("clipped")),
         "flat_top": bool(band.get("flat_top")),
         "notes": notes, "baseline": baseline,
@@ -534,7 +514,7 @@ def _fmt_conc(value):
 
 
 def _band_legend_row(member, display, baseline):
-    """One compact legend-table row: lane.band, label, MW, flank/global area, flags."""
+    """One compact legend-table row: lane.band, label, MW, flank area, flags."""
     lane_no = int(member["lane"])
     index = member.get("index")
     lane_band = str(lane_no) if index is None else "%d.%d" % (lane_no, int(index))
@@ -547,13 +527,8 @@ def _band_legend_row(member, display, baseline):
     band = member.get("band") or {}
     mw = band.get("mw_kda")
     mw_text = "-" if mw is None else "%.1f" % float(mw)
-    if baseline == "both":
-        f, g = band.get("area_flank"), band.get("area_global")
-        area_text = "%s / %s" % ("-" if f is None else "%.1f" % float(f),
-                                 "-" if g is None else "%.1f" % float(g))
-    else:
-        value = band.get("area_" + baseline)
-        area_text = "-" if value is None else "%.1f" % float(value)
+    value = band.get("area_" + baseline)
+    area_text = "-" if value is None else "%.1f" % float(value)
     flags = []
     if band.get("flat_top"):
         flags.append("flat")
@@ -569,7 +544,7 @@ def _band_legend_row(member, display, baseline):
 
 def _legend_text(member, display, baseline):
     """One legend line: lane, band, English label, MW, area and notable flags."""
-    trace = member["traces"]["flank" if baseline in ("flank", "both") else "global"]
+    trace = member["traces"][baseline]
     if member.get("blank"):
         text = "Lane %d (blank)" % member["lane"]
     else:
@@ -578,14 +553,8 @@ def _legend_text(member, display, baseline):
         text += " (%s)" % display
     if trace.get("mw") is not None:
         text += " · %.1f kDa" % trace["mw"]
-    areas = trace.get("areas") or {}
-    if baseline == "both":
-        f, g = areas.get("flank"), areas.get("global")
-        text += " · flank %s / global %s gray·cm" % (
-            "-" if f is None else "%.1f" % f, "-" if g is None else "%.1f" % g)
-    else:
-        value = trace.get("area")
-        text += " · %s %s gray·cm" % (baseline, "-" if value is None else "%.1f" % value)
+    value = trace.get("area")
+    text += " · flank %s gray·cm" % ("-" if value is None else "%.1f" % value)
     flags = []
     if trace.get("clipped"):
         flags.append("!clipped")
@@ -607,17 +576,16 @@ def _tile_subtitle(tile, baseline):
     else:
         count = len(tile["members"])
         text = "%d band%s" % (count, "" if count == 1 else "s") if count else "no bands"
-    text += " · flank + global" if baseline == "both" else " · baseline " + baseline
+    text += " · baseline flank"
     return text
 
 
-def band_layout(dens, baseline="both", lanes=None, cols=2, width=1120, groups=None):
+def band_layout(dens, baseline="flank", lanes=None, cols=2, width=1120, groups=None):
     """Geometry and trace data for plot-bands.
 
     Returns a dict with the canvas size, one entry per *tile* (a lane or a named group), the
-    pixel boxes of each baseline sub-panel and the extracted local traces.  A tile contains
-    one plot for ``baseline='flank'/'global'`` and two paired plots for ``baseline='both'``;
-    ``--cols`` counts tiles, so a pair never splits across columns.
+    pixel box of the tile's flank sub-panel and the extracted local traces.  A tile contains
+    exactly one plot (flank is the only baseline since ep-30o).
     """
     cols, width = _check_options(baseline, cols, width)
     tiles = _normalize_groups(dens, groups, baseline, lanes)
@@ -640,11 +608,10 @@ def band_layout(dens, baseline="both", lanes=None, cols=2, width=1120, groups=No
     colors = _lane_color_map(all_lane_numbers)
 
     def _tile_x_range(tile):
-        """Local x limits: union of this tile's band contexts, pair included, no full profile."""
+        """Local x limits: union of this tile's band contexts, no full profile."""
         xs = []
         for member in tile["members"]:
-            for which in (("flank", "global") if baseline == "both" else (baseline,)):
-                xs.extend(_context_span(member["band"], member["lane"], which))
+            xs.extend(_context_span(member["band"], member["lane"], baseline))
         if not xs:
             xs = [float(v) for v in tile["lane_dict"]["profile"]["y_cm"]]
         if not xs:
@@ -676,22 +643,19 @@ def band_layout(dens, baseline="both", lanes=None, cols=2, width=1120, groups=No
             m["linestyle"] = ("-", "--", "-.", ":")[busy % 4]
             m["traces"] = {}
             if tile.get("kind") == "group":
-                # Every baseline of every member shares the tile-local x domain, so a
-                # narrower Global window cannot visibly cut its trace short.
+                # Every member shares the tile-local x domain so no trace is cut short.
                 trace_domain = tile["x_range"]
             else:
-                # Per member, not per band window: Flank and Global align, but the trace
-                # does not wander through this lane's other bands.
-                spans = [_context_span(m["band"], lane_no, which)
-                         for which in (("flank", "global") if baseline == "both" else (baseline,))]
-                trace_domain = (min(a for a, _b in spans), max(b for _a, b in spans))
-            for which in (("flank", "global") if baseline == "both" else (baseline,)):
-                tr = _trace_for(lane, lane_no, m["band"], m["index"], which,
-                                tile["x_range"][0], tile["x_range"][1], domain=trace_domain)
-                tr["color"] = m["color"]
-                tr["linestyle"] = m["linestyle"]
-                m["traces"][which] = tr
-                loose.append(tr)
+                # Per member, not per band window: the trace does not wander through this
+                # lane's other bands.
+                span = _context_span(m["band"], lane_no, baseline)
+                trace_domain = span
+            tr = _trace_for(lane, lane_no, m["band"], m["index"], baseline,
+                            tile["x_range"][0], tile["x_range"][1], domain=trace_domain)
+            tr["color"] = m["color"]
+            tr["linestyle"] = m["linestyle"]
+            m["traces"][baseline] = tr
+            loose.append(tr)
     values = [v for tr in loose for v in tr["ink"]] or [0.0, 1.0]
     lo, hi = min(values), max(values)
     if hi - lo < 1e-9:
@@ -706,7 +670,7 @@ def band_layout(dens, baseline="both", lanes=None, cols=2, width=1120, groups=No
         y_hi = y_lo + 1.0
     y_range = (y_lo, y_hi)
 
-    n_plots = 2 if baseline == "both" else 1
+    n_plots = 1
     sub_h = 200.0
     max_members = max([len(t["members"]) for t in tiles] + [1])
     legend_h = (LEGEND_PAD + LEGEND_HEADER_H + max_members * LEGEND_LINE_H + 6)
@@ -730,15 +694,14 @@ def band_layout(dens, baseline="both", lanes=None, cols=2, width=1120, groups=No
                               + (n_plots - 1) * SUB_GAP + XLABEL_H,
                               cx + tile_w - 4.0, cy + tile_h - 2.0)
         tile["plots"] = []
-        for p, which in enumerate(("flank", "global") if baseline == "both" else (baseline,)):
-            top = cy + TILE_HEADER_H + p * (sub_h + SUB_GAP)
-            box = (plot_x0 + col * (tile_w + COL_GAP), top,
-                   plot_x1 + col * (tile_w + COL_GAP), top + sub_h)
-            axes = TraceAxes(box, tile["x_range"], y_range)
-            plot = {"baseline": which, "box": box, "axes": axes,
-                    "title": which, "x_range": tile["x_range"],
-                    "traces": [m["traces"][which] for m in tile["members"]]}
-            tile["plots"].append(plot)
+        top = cy + TILE_HEADER_H
+        box = (plot_x0 + col * (tile_w + COL_GAP), top,
+               plot_x1 + col * (tile_w + COL_GAP), top + sub_h)
+        axes = TraceAxes(box, tile["x_range"], y_range)
+        plot = {"baseline": baseline, "box": box, "axes": axes,
+                "title": baseline, "x_range": tile["x_range"],
+                "traces": [m["traces"][baseline] for m in tile["members"]]}
+        tile["plots"].append(plot)
         tile["legend_rows"] = [_band_legend_row(m, m["display"], baseline)
                                for m in tile["members"]]
         # Both names carry the SAME dict rows: _draw_band_legend reads row["color"] /
@@ -811,7 +774,7 @@ def _style_trace_axes(ax, geo, show_y_label, show_x_label):
 
 
 def _draw_band_plot(fig, geo, tile, plot, show_y_label, show_x_label):
-    """Draw one baseline sub-panel.
+    """Draw one tile's flank sub-panel.
 
     Individual lane tiles keep the signed window fill; grouped overlays deliberately drop
     fills so several concentration traces stay readable, but keep the lines, peak dots,
@@ -824,9 +787,8 @@ def _draw_band_plot(fig, geo, tile, plot, show_y_label, show_x_label):
     ax.set_ylim(geo["y_range"])
     ax.set_autoscale_on(False)
     _style_trace_axes(ax, geo, show_y_label, show_x_label)
-    panel_name = "Global" if plot["baseline"] == "global" else "Flank"
-    ax.text(0.010, 0.96, panel_name, transform=ax.transAxes, ha="left", va="top",
-            color=_mcolor(GLOBAL_RGB if plot["baseline"] == "global" else FLANK_RGB),
+    ax.text(0.010, 0.96, "Flank", transform=ax.transAxes, ha="left", va="top",
+            color=_mcolor(FLANK_RGB),
             fontproperties=_font_prop(TRACE_PANEL_FONT, geo["font"]), zorder=6,
             bbox={"facecolor": "white", "edgecolor": "none", "alpha": 0.68, "pad": 1.0})
     ax.axhline(0.0, color=_mcolor(ZERO_RGB), linewidth=1.0, zorder=1.4)
@@ -862,8 +824,7 @@ def _draw_band_plot(fig, geo, tile, plot, show_y_label, show_x_label):
         ax.plot([px], [py], marker="o", markersize=4.5, color=color,
                 markeredgecolor=_mcolor((42, 42, 42)) if grouped else "white",
                 markeredgewidth=0.9 if grouped else 0.7, zorder=4)
-    # tick sets: include zero; the top panel of a pair hides its x numbers so the pair reads
-    # as one shared migration axis.
+    # tick sets: always include zero in the y ticks.
     yticks = sorted(set([0.0] + [v for v in _ticks(geo["y_range"][0], geo["y_range"][1], 4)]))
     yticks = [v for v in yticks if geo["y_range"][0] - 1e-9 <= v <= geo["y_range"][1] + 1e-9]
     ax.set_yticks(yticks)
@@ -889,8 +850,8 @@ def _draw_band_header(fig, geo, tile):
               va="center", font=geo["font"], clip_width=tw - 10.0)
 
 
-def _draw_band_legend(fig, geo, tile, baseline="both"):
-    """Compact table under a tile: lane.band, label, MW, flank/global area, flags."""
+def _draw_band_legend(fig, geo, tile, baseline="flank"):
+    """Compact table under a tile: lane.band, label, MW, flank area, flags."""
     lx0, ly0, lx1, _ly1 = tile["legend_box"]
     from matplotlib.lines import Line2D
     rule = Line2D([lx0 / geo["width"], lx1 / geo["width"]],
@@ -913,10 +874,9 @@ def _draw_band_legend(fig, geo, tile, baseline="both"):
     x_flags = lx0 + 0.92 * width
     hy = ly0 + LEGEND_PAD + 10.0
     header_size = 16
-    area_header = ("F/G area (gray·cm)" if baseline == "both"
-                   else "area (gray·cm)")
+    area_header = "area (gray·cm)"
     if _text_width(geo["font"], header_size, area_header) > x_flags - x_area - 4.0:
-        area_header = "F/G area" if baseline == "both" else "area"
+        area_header = "area"
     header_cells = [("lane", x_lane, 38.0),
                     ("label", x_label, (x_conc if has_conc else x_mw) - x_label - 6.0)]
     if has_conc:
@@ -971,7 +931,7 @@ def _draw_bands_title(fig, geo):
               va="top", font=geo["font"], clip_width=geo["width"] - 2 * MARGIN)
 
 
-def plot_bands(dens, out, baseline="both", lanes=None, cols=2, width=1120, *, groups=None):
+def plot_bands(dens, out, baseline="flank", lanes=None, cols=2, width=1120, *, groups=None):
     """Render dens.json as local band-peak traces → (width, height).
 
     ``groups=None`` preserves the lane view: one tile per selected lane, all of that lane's
@@ -983,8 +943,8 @@ def plot_bands(dens, out, baseline="both", lanes=None, cols=2, width=1120, *, gr
     in the compact table's ``conc`` column; groups without values use member order and make
     no numerical scale claim.  Group overlays keep the traces, peak dots, same-colour
     integration endpoint ticks and AUC table, but no area fill; individual lane tiles keep
-    the signed area shading.  ``baseline='both'`` renders a paired flank/global tile;
-    ``--cols`` counts tiles, not sub-panels.
+    the signed area shading.  ``baseline`` must be ``"flank"`` (the only baseline since
+    ep-30o); ``--cols`` counts tiles.
 
     The returned tuple is the actual PNG size.  Output validation and the non-English lane
     warning follow the module docstring; no report file is read or written.

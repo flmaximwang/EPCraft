@@ -4,8 +4,9 @@
 
 Every report used here is built in memory by `_synthetic_report` (exported: test_cli reuses it
 for the end-to-end CLI run), so no user file is read and no ImageMagick is called.  The gray /
-baseline arrays follow the real pipeline: `profiles.ink_trace` builds the top-hat baseline, so the
-global-baseline numbers below are what a real report would give (the top-hat dips under a band).
+baseline arrays follow the real pipeline: `profiles.ink_trace` builds the top-hat baseline, which
+`ep-30o` keeps only as the seed window / fewer-than-2-rows flank fallback; every area here is the
+flank one.
 
 `run()` returns the number of passed checks and prints one `test_densitometry N/N 通过` line.
 """
@@ -140,37 +141,31 @@ def _finite(obj, path="dens"):
 
 def check_single_gaussian():
     """σ = 0.03 recovers the analytic area on the flank baseline; σ = 0.06 (the spec's sizing)
-    is −3.1 % on flank and −42.4 % on global — the numbers the spec was calibrated with (R9)."""
+    is −3.1 % — the number the spec was calibrated with (R9).  Global was removed in ep-30o."""
     rep = _synthetic_report([{"label": "S1", "bands": [(3.0, 30.0, 0.03)]}])
     band = _band_of(densitometry.measure(rep))
     truth = _truth(30.0, 0.03)
     # narrow band: the flank ramp recovers the analytic area within 2 %
     assert abs(_rel(band["area_flank"], truth)) <= 0.02, ("σ=0.03", band["area_flank"], truth)
-    # the global top-hat dips under the band: ≥ 10 % short (the reason the flank baseline exists)
-    assert _rel(band["area_global"], truth) <= -0.10, ("σ=0.03 global", band["area_global"], truth)
 
-    # the spec's own sizing: σ = 0.06, A = 30 → flank −3.1 %, global −42.4 % (R9, measured)
+    # the spec's own sizing: σ = 0.06, A = 30 → flank −3.1 % (R9, measured)
     rep = _synthetic_report([{"label": "S1", "bands": [(3.0, 30.0, 0.06)]}])
     band = _band_of(densitometry.measure(rep))
     truth = _truth(30.0, 0.06)
     assert abs(_rel(band["area_flank"], truth)) <= 0.05, ("σ=0.06", band["area_flank"], truth)
     assert abs(_rel(band["area_flank"], truth) + 0.031) <= 0.010, \
         ("σ=0.06 flank 应约 −3.1 %", band["area_flank"] / truth)
-    assert _rel(band["area_global"], truth) <= -0.25, ("σ=0.06 global", band["area_global"], truth)
-    assert abs(_rel(band["area_global"], truth) + 0.424) <= 0.015, \
-        ("global 应约 −42.4 %", band["area_global"] / truth)
     return True
 
 
 # ---------------------------------------------------------------- 2) sloping background
 
 def check_sloping_background():
-    """40 gray levels over the profile: the flank ramp absorbs the slant, the global one does not."""
+    """40 gray levels over the profile: the flank ramp absorbs the slant (the global one did not)."""
     rep = _synthetic_report([{"label": "S1", "bands": [(3.0, 30.0, 0.03)]}], slope=40.0 / 5.0)
     band = _band_of(densitometry.measure(rep))
     truth = _truth(30.0, 0.03)
     assert abs(_rel(band["area_flank"], truth)) <= 0.02, ("slope flank", band["area_flank"], truth)
-    assert _rel(band["area_global"], truth) <= -0.10, ("slope global", band["area_global"], truth)
     assert band["ramp"]["source"] == "flank", band["ramp"]
     # the ramp follows the background: its two levels differ by the slope over their y span
     (yl, gl), (yr, gr) = band["ramp"]["left"], band["ramp"]["right"]
@@ -194,12 +189,10 @@ def check_two_gaussians():
     for b in (b1, b2):
         assert abs(_rel(b["area_flank"], truth) + 0.333) <= 0.02, \
             ("close pair 每侧 flank 约 −33 %", b["area_flank"] / truth)
-    assert b1["window_global"][1] <= mid + densitometry.FUZZ, b1["window_global"]
-    assert b2["window_global"][0] >= mid - densitometry.FUZZ, b2["window_global"]
     assert b1["window_flank"][1] <= mid + densitometry.FUZZ, b1["window_flank"]
     assert b2["window_flank"][0] >= mid - densitometry.FUZZ, b2["window_flank"]
     # the windows meet at the midpoint but never cross it (no double counting of a band)
-    assert b1["window_global"][1] <= b2["window_global"][0] + densitometry.FUZZ, (b1, b2)
+    assert b1["window_flank"][1] <= b2["window_flank"][0] + densitometry.FUZZ, (b1, b2)
     assert "clamped_mid_down" in b1["notes"], b1["notes"]
     assert "clamped_mid_up" in b2["notes"], b2["notes"]
     assert any("的中点" in n for n in dens["notes"]), dens["notes"]
@@ -221,7 +214,9 @@ def check_band_free_lane():
     dens = densitometry.measure(_synthetic_report([{"label": "S1", "bands": []}]))
     lane = dens["lanes"][0]
     assert lane["bands"] == [], lane["bands"]
-    assert lane["area_global"] == 0.0 and lane["area_flank"] == 0.0, (lane["area_global"], lane["area_flank"])
+    assert lane["area_flank"] == 0.0, lane["area_flank"]
+    for key in ("area_global", "peak_ink_global", "window_global"):
+        assert key not in lane, (key, sorted(lane))
     _finite(dens)
 
     # an invisible band (ink never above min_ink) still gets a band object: the fallback window
@@ -230,7 +225,9 @@ def check_band_free_lane():
     dens = densitometry.measure(rep)
     band = _band_of(dens)
     assert band["notes"] == ["invisible"], band["notes"]
-    assert abs(band["window_global"][1] - band["window_global"][0] - 2.3548 * 0.03) <= 0.011, band["window_global"]
+    assert abs(band["window_flank"][1] - band["window_flank"][0] - 2.3548 * 0.03) <= 0.011, band["window_flank"]
+    for key in ("area_global", "peak_ink_global", "window_global"):
+        assert key not in band, (key, sorted(band))
     assert any("min_ink" in n for n in dens["notes"]), dens["notes"]
     _finite(dens)
     return True
@@ -280,15 +277,13 @@ def check_profile_ends():
         dens = densitometry.measure(rep)
         band = _band_of(dens)
         edges = (rep["lanes"][0]["profile"]["y_cm"][0], rep["lanes"][0]["profile"]["y_cm"][-1])
-        assert band["window_global"][0] >= edges[0] - densitometry.FUZZ, band["window_global"]
-        assert band["window_global"][1] <= edges[1] + densitometry.FUZZ, band["window_global"]
         assert band["window_flank"][0] >= edges[0] - densitometry.FUZZ, band["window_flank"]
         assert band["window_flank"][1] <= edges[1] + densitometry.FUZZ, band["window_flank"]
         assert tag in band["notes"], (centre, band["notes"])
         if centre == "top":
-            assert abs(band["window_global"][0] - edges[0]) <= densitometry.FUZZ, band["window_global"]
+            assert abs(band["window_flank"][0] - edges[0]) <= densitometry.FUZZ, band["window_flank"]
         else:
-            assert abs(band["window_global"][1] - edges[1]) <= densitometry.FUZZ, band["window_global"]
+            assert abs(band["window_flank"][1] - edges[1]) <= densitometry.FUZZ, band["window_flank"]
         assert any(note in n for n in dens["notes"]), (centre, dens["notes"])
     # and walk_window itself returns the profile rows, never an index below zero
     y = [0.01 * k for k in range(40)]
@@ -443,9 +438,9 @@ def check_schema():
     assert set(dens["params"]) == {"flank_cm", "min_ink", "smooth_cm", "window", "lanes"}, dens["params"]
     assert dens["source"]["report"] == "", "内存里的报告没有路径，source.report 应是空串"
     lane_keys = {"lane", "label", "marker", "trimmed", "warped", "noise", "profile", "bands",
-                 "area_global", "area_flank"}
-    band_keys = {"index", "y_cm", "mw_kda", "strongest", "peak_ink_global", "peak_ink_flank",
-                 "window_global", "window_flank", "area_global", "area_flank", "ramp", "clipped",
+                 "area_flank"}
+    band_keys = {"index", "y_cm", "mw_kda", "strongest", "peak_ink_flank",
+                 "window_flank", "area_flank", "ramp", "clipped",
                  "flat_top", "notes"}
     tags = {"invisible", "clamped_top", "clamped_bottom", "clamped_mid_up", "clamped_mid_down",
             "flank_fallback_left", "flank_fallback_right", "warped"}
@@ -453,14 +448,13 @@ def check_schema():
         assert set(lane) == lane_keys, sorted(lane)
         assert set(lane["profile"]) == {"y_cm", "gray", "baseline_global"}, sorted(lane["profile"])
         assert "ink" not in lane["profile"], "ink 不该被存进 dens.json（可推导）"
-        assert isinstance(lane["area_global"], float) and isinstance(lane["area_flank"], float)
+        assert isinstance(lane["area_flank"], float)
         for band in lane["bands"]:
             assert set(band) == band_keys, sorted(band)
             assert set(band["ramp"]) == {"left", "right", "source"}, sorted(band["ramp"])
             assert isinstance(band["strongest"], bool), band["strongest"]
             assert isinstance(band["clipped"], bool) and isinstance(band["flat_top"], bool)
-            assert len(band["window_global"]) == 2 and len(band["window_flank"]) == 2
-            assert band["window_global"][0] <= band["window_global"][1], band["window_global"]
+            assert len(band["window_flank"]) == 2
             assert band["window_flank"][0] <= band["window_flank"][1], band["window_flank"]
             for tag in band["notes"]:
                 assert tag in tags, "band.notes 只放固定的 ASCII 词：%r" % (tag,)
@@ -562,19 +556,19 @@ def _curve_dens(bands_by_lane, marker_lanes=()):
     """A dens-like dict for `build_curve`: only the keys the curve reads (spec §4.4 shape).
 
     `bands_by_lane` = [[2.5], [5.0, 3.0], …]: one inner list of band areas per lane.  Every band
-    becomes {index, strongest, area_global, area_flank} and the lane totals are the sums, so a
-    `:i` entry and a `:*` entry can both be checked.  `marker_lanes` marks 1-based lanes.
+    becomes {index, strongest, area_flank} and the lane total is the sum, so a `:i` entry and a
+    `:*` entry can both be checked.  There is one baseline (flank) since `ep-30o`.
+    `marker_lanes` marks 1-based lanes.
     """
     lanes = []
     for no, areas in enumerate(bands_by_lane, 1):
         values = [float(a) for a in areas]
         best = max(values) if values else None
-        bands = [{"index": index, "strongest": area == best, "area_global": area,
-                  "area_flank": area}
+        bands = [{"index": index, "strongest": area == best, "area_flank": area}
                  for index, area in enumerate(values, 1)]
         lanes.append({"lane": no, "label": "S%d" % no, "marker": no in marker_lanes,
                       "trimmed": False, "bands": bands,
-                      "area_global": float(sum(values)), "area_flank": float(sum(values))})
+                      "area_flank": float(sum(values))})
     return {"version": 1, "kind": "ep-craft-densitometry", "lanes": lanes}
 
 
@@ -961,17 +955,22 @@ def check_curve_schema_and_fit():
     for residual in power["residuals"]:
         assert abs(residual["predicted_mass"] - residual["mass"]) < 1e-2, residual
         assert residual["rel_pct"] == 0.0, residual
-    # --baseline global reads the other column, --unit is recorded, source keeps the typed paths
+    # flank is the only baseline; `--unit` is recorded and source keeps the typed paths
     dens = _curve_dens([[2.5], [5.0], [10.0]])
-    for lane in dens["lanes"]:
-        lane["area_global"] = lane["area_flank"] * 2.0
-        for band in lane["bands"]:
-            band["area_global"] = band["area_flank"] * 2.0
-    global_curve = densitometry.build_curve(dens, [(1, None, 22), (2, None, 42), (3, None, 82)],
-                                            baseline="global", unit="ng", fit="linear",
-                                            dens_path="fig.dens.json", std_text="1=22,2=42,3=82")
-    assert global_curve["baseline"] == "global" and global_curve["unit"] == "ng"
-    assert global_curve["fit_params"]["slope"] == 4.0, global_curve["fit_params"]
+    ng_curve = densitometry.build_curve(dens, [(1, None, 22), (2, None, 42), (3, None, 82)],
+                                        baseline="flank", unit="ng", fit="linear",
+                                        dens_path="fig.dens.json", std_text="1=22,2=42,3=82")
+    assert ng_curve["baseline"] == "flank" and ng_curve["unit"] == "ng"
+    assert ng_curve["fit_params"]["slope"] == 8.0 and ng_curve["fit_params"]["intercept"] == 2.0, \
+        ng_curve["fit_params"]
+    # ep-30o: the global (and the never-existing both) baseline is refused, not silently ignored
+    for bad in ("global", "both", "local"):
+        try:
+            densitometry.build_curve(dens, [(1, None, 22), (2, None, 42), (3, None, 82)], baseline=bad)
+        except ValueError as e:
+            assert "flank" in str(e) and bad in str(e), (bad, str(e))
+        else:
+            raise AssertionError("build_curve 该拒绝 baseline=%r" % (bad,))
     # the function is pure: neither input is modified, and two calls agree byte for byte
     dens = _curve_dens([[2.5], [5.0], [10.0], [15.0]])
     std = [(1, None, 22), (2, None, 42), (3, None, 82), (4, None, 122)]
@@ -1099,7 +1098,8 @@ def check_curve_refusals():
     dens = _curve_dens([[2.5], [5.0], [10.0], [15.0]], marker_lanes=(4,))
     std = [(1, None, 22), (2, None, 42), (3, None, 82)]
     # ValueError: the enum-like arguments (§4.1 style)
-    for kwargs, want in (({"fit": "cubic"}, "--fit"), ({"baseline": "local"}, "--baseline"),
+    for kwargs, want in (({"fit": "cubic"}, "--fit"), ({"baseline": "global"}, "--baseline"),
+                         ({"baseline": "both"}, "--baseline"), ({"baseline": "local"}, "--baseline"),
                          ({"unit": " "}, "--unit")):
         try:
             densitometry.build_curve(dens, std, **kwargs)

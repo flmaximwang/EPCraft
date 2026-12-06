@@ -29,7 +29,7 @@
 | `03 - Transformation`（`transformed gel`） | **已几何变换**（各片单应 + 边界修正对齐到 `target_y_cm`） | **未乘 $J$**（保强度双线性反采样，alpha 恒为 255） | 不改写像素 | [`src/epcraft/gel/warp.py`](../../src/epcraft/gel/warp.py) (`rectify_plan_rgb`) |
 | `04 - Figure`（`gel seg *` + `fig.png`） | **已几何变换**（从 `transformed gel` 按泳道矩形裁切，不二次插值） | **未乘 $J$** | 不改写像素 | [`src/epcraft/figure/figure.py`](../../src/epcraft/figure/figure.py) |
 | `05 - Profiles`（剖面线）& `fig.mw.json` | **已几何变换**（沿 `transformed gel` 直列采样，纵轴为目标 `y_cm`） | **`profile.gray` / `ink` / `band.prominence` 均未乘 $J$** | 在每条拉直泳道的 `profile.area_factor` 中**逐行预计算并保存** | [`src/epcraft/gel/profiles.py`](../../src/epcraft/gel/profiles.py) (`analyze`, `transformed_lane_profile`)<br>[`src/epcraft/gel/warp.py`](../../src/epcraft/gel/warp.py) (`plan_area_factors`) |
-| `epcraft densitometry measure`（`fig.dens.json`） | 积分窗口 `[y0, y1]` **仍按未乘 $J$ 的平滑 `ink` 走到 `min_ink`**（保证 `min_ink` 的灰度门槛语义不变） | `area_global` / `area_flank` 按 $J$ 积分；`peak_ink_global` / `peak_ink_flank` 取窗口内 `ink × J` 最大值 | **实际生效处**：按行相乘后积分 $\int_{y_0}^{y_1} \text{ink}(y)\,J(y)\,dy$ | [`src/epcraft/densitometry/measure.py`](../../src/epcraft/densitometry/measure.py) (`_measure_lane`) |
+| `epcraft densitometry measure`（`fig.dens.json`） | 积分窗口 `[y0, y1]` **仍按未乘 $J$ 的平滑 `ink` 走到 `min_ink`**（保证 `min_ink` 的灰度门槛语义不变） | `area_flank` 按 $J$ 积分；`peak_ink_flank` 取窗口内 `ink × J` 最大值（global 基线已在 `ep-30o` 移除） | **实际生效处**：按行相乘后积分 $\int_{y_0}^{y_1} \text{ink}(y)\,J(y)\,dy$ | [`src/epcraft/densitometry/measure.py`](../../src/epcraft/densitometry/measure.py) (`_measure_lane`) |
 
 ---
 
@@ -43,7 +43,7 @@
    $$J_i(y_{\text{cm}}) = \frac{\frac{1}{N_{\text{cols}}}\sum_{ix=\text{px0}}^{\text{px1}-1} \det\!\left(\frac{\partial S}{\partial (u, v)}\right)}{W_i \cdot \Delta y_k}$$
 4. 对物理意义而言，目标行上的微元积分满足：
    $$\iint_{\text{源片}} \text{ink}_{\text{源}}\, dA_{\text{源}} \approx \int_{y_0}^{y_1} \underbrace{\overline{\text{ink}}(y)}_{\text{profile.ink}} \cdot \underbrace{J_i(y)}_{\text{area\_factor}} \, dy$$
-   因此，`area_global` / `area_flank`（单位：灰度级 × 目标 cm，已等效还原成“标准宽度参考切片下的二维总墨量”）在任意分段弯曲或非等距拉伸下仍保持总墨量守恒（实测合成斜带守恒误差 $< 0.2\%$）。
+   因此，`area_flank`（单位：灰度级 × 目标 cm，已等效还原成“标准宽度参考切片下的二维总墨量”）在任意分段弯曲或非等距拉伸下仍保持总墨量守恒（实测合成斜带守恒误差 $< 0.2\%$）。
 
 ---
 
@@ -57,4 +57,4 @@
   - 未拉直的纯矩形/平底平顶泳道走直采路径，不附带 `area_factor`（相当于 $J \equiv 1$），`fig.dens.json` 中标记 `warped: false`。
 - **关键不变量**：
   - `len(profile.area_factor) == len(profile.y_cm)`（若手工改坏长度，`_measure_lane` 会立即报错拒绝）。
-  - `epcraft densitometry plot-bands` 绘制的是 `profile.ink`（未乘 $J$，与积分窗行走阈值 `min_ink` 对齐），而定量面积与标准曲线使用已乘 $J$ 的 `area_global` / `area_flank`。
+  - `epcraft densitometry plot-bands` 绘制的是 `profile.ink`（未乘 $J$，与积分窗行走阈值 `min_ink` 对齐），而定量面积与标准曲线使用已乘 $J$ 的 `area_flank`。

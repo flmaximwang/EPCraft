@@ -94,7 +94,7 @@ def _area_of(obj, lane_no, what, baseline):
     key = "area_" + baseline
     value = obj.get(key)
     if value is None:
-        raise RuntimeError("泳道 %d 的%s没有 %s（dens.json 由 measure 生成时两种基线都有；重跑 measure）"
+        raise RuntimeError("泳道 %d 的%s没有 %s（dens.json 由 measure 生成时写入 flank 面积；重跑 measure）"
                            % (lane_no, what, key))
     if isinstance(value, bool) or not isinstance(value, (int, float)):
         raise RuntimeError("泳道 %d 的%s的 %s 不是数字（收到 %r）" % (lane_no, what, key, value))

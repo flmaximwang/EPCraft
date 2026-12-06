@@ -391,8 +391,8 @@ def test_densitometry_cli():
         assert stderr == "", "成功路径不该写 stderr：%r" % (stderr,)
         lines = stdout.strip().splitlines()
         assert lines[0].startswith("[i] 报告 ") and "2 条泳道" in lines[0], lines[0]
-        assert lines[1] == "泳道 2 S1：2 带，面积 5.3 / 3.7 gray·cm", lines[1]
-        assert lines[2] == "泳道 3：0 带，面积 0.0 / 0.0 gray·cm", lines[2]
+        assert lines[1] == "泳道 2 S1：2 带，面积 5.3 gray·cm", lines[1]
+        assert lines[2] == "泳道 3：0 带，面积 0.0 gray·cm", lines[2]
         assert lines[-1] == "[i] 写出 %s" % out, lines[-1]
         assert os.path.isfile(out), out
         dens = test_densitometry.densitometry.load_json(out, "ep-craft-densitometry")
@@ -406,7 +406,7 @@ def test_densitometry_cli():
         assert "3 条泳道" in stdout and "泳道 1 M：1 带" in stdout, stdout
         rc, stdout, stderr = _run(["dens", "measure", report, "--lanes", "1"])
         assert rc == 0 and stderr == "", stderr
-        assert "泳道 1 M：1 带，面积 1.5 / 1.1 gray·cm" in stdout, stdout
+        assert "泳道 1 M：1 带，面积 1.5 gray·cm" in stdout, stdout
 
         # .vectorcraft 参数解析到它的 <stem>.mw.json；报告比文档旧 → 先 sync
         doc = os.path.join(td, "fig.vectorcraft")
@@ -458,13 +458,14 @@ def test_densitometry_curve_cli():
     ap = gel_photo.build_parser(canvas=True)
     a = ap.parse_args(["dens", "curve", "--dens", "fig.dens.json", "--std", "2=20"])
     assert a.cmd == "dens" and a.action == "curve" and a.func.__name__ == "cmd_curve"
-    assert a.baseline == "flank" and a.fit == "linear" and a.unit == "ug" and a.out is None
+    assert not hasattr(a, "baseline"), "--baseline 已移除（ep-30o：只有 flank 基线）"
+    assert a.fit == "linear" and a.unit == "ug" and a.out is None
     assert a.drop == [], "不给 --drop 时 drop 应是空列表（不是 None）"
     a = ap.parse_args(["densitometry", "curve", "--dens", "d.json", "--std", "2=20",
-                       "--drop", "4", "--drop", "5", "--baseline", "global", "--fit", "power",
+                       "--drop", "4", "--drop", "5", "--fit", "power",
                        "--unit", "ng", "--out", "c.json"])
     assert a.drop == [4, 5], a.drop
-    assert (a.baseline, a.fit, a.unit, a.out) == ("global", "power", "ng", "c.json")
+    assert (a.fit, a.unit, a.out) == ("power", "ng", "c.json")
 
     with tempfile.TemporaryDirectory() as td:
         rep = test_densitometry._synthetic_report([
@@ -548,15 +549,7 @@ def test_densitometry_curve_cli():
                                                             "ep-craft-densitometry-curve")
         assert abs(whole["points"][1]["volume"] - 8.0) < 0.01, whole["points"][1]
 
-        # --baseline global / --fit power / --unit ng 都进曲线，power 用 mass = scale·area^exponent
-        rc, stdout, stderr = _run(["dens", "curve", "--dens", dens, "--std", "2=24,3=48,4=96",
-                                   "--baseline", "global", "--out", os.path.join(td, "g.json")])
-        assert rc == 0 and stderr == "", stderr
-        assert "基线 global" in stdout, stdout
-        global_curve = test_densitometry.densitometry.load_json(os.path.join(td, "g.json"),
-                                                                    "ep-craft-densitometry-curve")
-        assert global_curve["baseline"] == "global", global_curve
-        assert abs(global_curve["fit_params"]["slope"] - 11.544) < 1e-3, global_curve["fit_params"]
+        # --fit power / --unit ng 都进曲线，power 用 mass = scale·area^exponent
         rc, stdout, stderr = _run(["dens", "curve", "--dens", dens, "--std", "2=24,3=48,4=96",
                                    "--fit", "power", "--unit", "ng", "--out", os.path.join(td, "p.json")])
         assert rc == 0 and stderr == "", stderr
@@ -604,8 +597,9 @@ def test_densitometry_curve_cli():
         assert rc == 2 and "所有标准点" in err, err
         rc, _o, err = _run(["dens", "curve", "--dens", dens, "--std", "2=24,3=48", "--drop", "9"])
         assert rc == 2 and "不在 --std 里" in err, err
-        # --baseline / --fit 的非法取值由 argparse 的 choices 挡掉（usage + 2，不进命令体）
-        for argv, flag in ((("--baseline", "local"), "--baseline"), (("--fit", "cubic"), "--fit")):
+        # --baseline 已移除（ep-30o）：argparse 直接拒绝；--fit 的非法取值仍由 choices 挡掉
+        for argv, flag in ((("--baseline", "global"), "--baseline"),
+                           (("--baseline", "local"), "--baseline"), (("--fit", "cubic"), "--fit")):
             err = io.StringIO()
             with contextlib.redirect_stderr(err):
                 try:

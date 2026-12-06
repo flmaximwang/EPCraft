@@ -1,6 +1,6 @@
 # Spec: Densitometry (Quantify Protein from an SDS-PAGE Gel)
 
-Status: implemented · Scope: `src/epcraft` + `skills/epcraft-quantify` · Written 2026-11-23 · Updated 2026-11-24 (ep-bqv.7 errata) · Builds on `docs/specs/gel-prior.md`, `docs/specs/crop-artboard.md`
+Status: implemented · Scope: `src/epcraft` + `skills/epcraft-quantify` · Written 2026-11-23 · Updated 2026-12-04 (ep-30o: global baseline removed) · Builds on `docs/specs/gel-prior.md`, `docs/specs/crop-artboard.md`
 
 ## 1. Problem
 
@@ -19,9 +19,9 @@ No VectorCraft involvement: everything reads `fig.mw.json` (already on disk afte
 ## 2. Decisions
 
 1. **Input is the report, not the document.** `measure REPORT` takes `fig.mw.json` (v2). If handed a `.vectorcraft` document path instead, it derives `<stem>.mw.json` and, when that file is missing or older than the document, says so (`[!] … 先 sync（它会重写这份报告）`) and exits 2. Rationale: profiles, bands, lane labels, trim and the marker lane are all in the report already; reading the document would need the control port for no gain.
-2. **Two baselines, always both.** Per band `measure` computes the area under the **global** baseline (the report's top-hat `baseline` array, half-window 0.30 cm) *and* under a **flank** baseline derived from the rows immediately beside the band. `curve --baseline flank|global` picks which column drives the standard curve; `plot-bands` draws both so the choice is visible. Measuring both costs nothing and removes the "re-run measure because I changed my mind" step. Default `flank`: the top-hat baseline dips under a dense band (that is why `profiles.call_bands` peaks on raw gray), so `ink` from it under-reports the dense end of a titration — exactly where standards sit.
-3. **Flank baseline is a ramp, not a constant.** Two flank medians (left / right, each `--flank-cm` 0.15 cm of rows, clamped to the band's valley limits) are joined by a straight line in y. A constant level is wrong on the usual gel (gradient + smile) and on the top/bottom of the profile the global baseline is the natural fallback (used when a flank has fewer than 2 usable rows).
-4. **One windowing rule, applied per baseline.** For each band and each baseline the ink trace is walked outward from the band's `y_cm` while the **smoothed** ink (0.03 cm half-window) stays above `--min-ink` (default 0.5 gray), stopping at the last row above, at the first row below, and never past the **midpoint to the neighbouring band** (valley-to-valley, so overlapping bands are not double counted). Area = trapezoid rule over the window; unit `gray·cm`.
+2. **One baseline: flank.** Per band `measure` integrates the area under the **flank** baseline derived from the rows immediately beside the band, and only that. The report's top-hat `baseline` array (half-window 0.30 cm) is still read: it seeds the initial window that `_flank_levels` uses to locate the left / right flanks, and it is the level taken when a flank has fewer than 2 usable rows. It no longer produces an area of its own (`area_global` / `window_global` / `peak_ink_global` were removed in `ep-30o`): the top-hat dips under a dense band (that is why `profiles.call_bands` peaks on raw gray), so `ink` from it under-reports the dense end of a titration — exactly where standards sit. `curve` / `quantify` / `plot-bands` therefore accept `baseline="flank"` only and raise on `global` / `both`.
+3. **Flank baseline is a ramp, not a constant.** Two flank medians (left / right, each `--flank-cm` 0.15 cm of rows, clamped to the band's valley limits) are joined by a straight line in y. A constant level is wrong on the usual gel (gradient + smile); on the top/bottom of the profile, where a flank has fewer than 2 usable rows, the report's top-hat `baseline` is the natural fallback level.
+4. **One windowing rule.** For each band the flank ink trace is walked outward from the band's `y_cm` while the **smoothed** ink (0.03 cm half-window) stays above `--min-ink` (default 0.5 gray), stopping at the last row above, at the first row below, and never past the **midpoint to the neighbouring band** (valley-to-valley, so overlapping bands are not double counted). Area = trapezoid rule over the window; unit `gray·cm`.
 5. **Areas are reported, not OD.** `gray` is 8-bit intensity; `ink = baseline − gray` is linear in stain, and so is the area. Coomassie saturation is a property of the standard curve (it bends at the top), which is why the fit and its residuals are always printed and plotted. Decision: no optical-density conversion — it would need an illumination reference this skill does not have.
 6. **Two fits, both cheap.** `--fit linear` (default): least squares `mass = a + b·volume`, `r2` + residuals. `--fit power`: least squares in log10 for both axes, `mass = 10^c · volume^b` (the usual densitometry model of dye response), `r2` in log space. Whatever the fit, `plot-curve` shows points, line and residuals so the choice is checked, not trusted.
 7. **Replicates are averaged, never silently merged.** Standard entries with the same mass become one point (`n`, `sd`, `cv_pct`, `lanes`); the curve is fitted on the points. `--drop LANE` excludes a lane (outlier) and keeps it as `used: false` in the JSON, so the plot shows what was dropped.
@@ -50,7 +50,7 @@ epcraft densitometry measure REPORT [--out dens.json] [--flank-cm 0.15] [--min-i
 
 ```
 epcraft densitometry curve --dens dens.json --std "2=20,3=10,4=5" [--out curve.json]
-                            [--baseline flank|global] [--fit linear|power] [--unit ug]
+                            [--fit linear|power] [--unit ug]
                             [--drop 4] [--drop 5]
 ```
 
@@ -69,18 +69,18 @@ epcraft densitometry quantify --dens dens.json --curve curve.json [--out quant.j
 
 ```
 epcraft densitometry plot --dens dens.json --curve curve.json [--quant quant.json]
-                          [--group NAME=LANE[:BAND][@CONC],…] [--baseline flank|global|both]
+                          [--group NAME=LANE[:BAND][@CONC],…]
                           [--cols 2] [--width 1120] [--curve-width 1020]
                           [--bands-out bands.png] [--curve-out curve.png]
 epcraft densitometry plot-bands --dens dens.json [--out dens.png] [--lanes 2-15]
-                                 [--baseline flank|global|both] [--cols 3] [--width 2400]
+                                 [--cols 3] [--width 2400]
 epcraft densitometry plot-curve --curve curve.json [--quant quant.json] [--out curve.png]
                                  [--width 1600]
 ```
 
 `plot` is the command to run: one invocation writes both pictures. It always draws a `Standards` group built from the curve's used points — a blank standard lane (mass 0, §4.5) shows there as `(blank)` — and one tile per repeated `--group`; with `--quant`, the curve marks the sample bands those groups drew. `plot-bands` and `plot-curve` render one of the two pictures on its own for standalone use or troubleshooting, and take the same `--group` / `--quant` grammar.
 
-Defaults: `plot` → `<dens stem>.bands.png` + `<curve stem>.curve.png`, `baseline both`, `cols 2`; `plot-bands` → `<dens stem>.bands.png`, `baseline both`, `cols 3`; `plot-curve` → `<curve stem>.curve.png`. `--quant` is optional and only adds the sample markers.
+Defaults: `plot` → `<dens stem>.bands.png` + `<curve stem>.curve.png`, `cols 2`; `plot-bands` → `<dens stem>.bands.png`, `cols 3`; `plot-curve` → `<curve stem>.curve.png`. The baseline is always flank; no command takes a `--baseline` flag. `--quant` is optional and only adds the sample markers.
 
 ## 4. Contracts
 
@@ -124,7 +124,7 @@ y0, y1 = walk_window(y, ink, y_band, y_up, y_dn, min_ink, smooth_cm)
 3. Walk up while `sm > min_ink` and `y >= y_up`; stop at the first row failing either. Same down (`y <= y_dn`). Return the row where the walk stopped on each side, exclusive of the stopped row.
 4. `y_up` / `y_dn`: the midpoint between this band's `y_cm` and the previous / next band in the same lane; the profile's first / last `y` when there is none. Edge reasons recorded in `notes` when a clamp actually bites.
 
-Every band is integrated twice: once on `ink_global = baseline_global − gray` with the report's `baseline`, once on `ink_flank = flank_ramp − gray` with the ramp.
+Every band is integrated once, on `ink_flank = flank_ramp − gray`. The report's top-hat `baseline` enters only through `flank_ramp`'s seed window and its fewer-than-2-rows fallback level.
 
 ### 4.3 Flank ramp (§2.3)
 
@@ -150,19 +150,19 @@ flank_ramp(y, gray, y0, y1, y_up, y_dn, flank_cm, baseline) -> {"left": [y_c, g]
             "lanes": "all sample lanes, trimmed and marker excluded"},
  "lanes": [{"lane": 9, "label": "S1", "marker": false, "trimmed": false, "noise": 0.8,
             "profile": {"y_cm": [...], "gray": [...], "baseline_global": [...]},
-            "bands": [{"index": 1, "y_cm": 2.4, "mw_kda": 45.0, "peak_ink_global": 12.3, "peak_ink_flank": 13.1,
-                       "window_global": [2.31, 2.49], "window_flank": [2.30, 2.50],
-                       "area_global": 14.2, "area_flank": 15.1,
+            "bands": [{"index": 1, "y_cm": 2.4, "mw_kda": 45.0, "peak_ink_flank": 13.1,
+                       "window_flank": [2.30, 2.50],
+                       "area_flank": 15.1,
                        "ramp": {"left": [2.24, 197.4], "right": [2.56, 194.1], "source": "flank"},
                        "clipped": false, "flat_top": false, "notes": []}],
-            "area_global": 22.3, "area_flank": 23.4}],
+            "area_flank": 23.4}],
  "notes": ["泳道 4 的带 1 窗口贴到相邻带中点"]}
 ```
 
 - `profile.gray` and `profile.baseline_global` are copied verbatim from the report (rounded to 2 dp, as there). `ink` is *not* stored (derivable); `dens_plot` recomputes it.
-- `window_*` / `area_*` exist only for the baselines actually integrated — both, always, for every band.
+- `window_flank` / `area_flank` are the only window / area keys; there is no `*_global` column any more (`ep-30o`).
 - `clipped` = some row inside `window_flank` has `gray <= 8` (black, i.e. saturated). `flat_top` = ≥ 3 rows inside `window_flank` within 1 gray level of the window minimum. Both are notes, never errors.
-- `peak_ink_*` = the maximum of the corresponding ink trace inside its own window (not the band's `prominence`, which is measured against the raw gray flank rule).
+- `peak_ink_flank` = the maximum of the flank ink trace inside its own window (not the band's `prominence`, which is measured against the raw gray flank rule).
 - `ramp` is per band (the flank baseline is a property of that band, not the lane).
 - `index` is 1-based, top → bottom within the lane; `curve --std "lane:i"` addresses it.
 
@@ -184,7 +184,7 @@ flank_ramp(y, gray, y0, y1, y_up, y_dn, flank_cm, baseline) -> {"left": [y_c, g]
 - `entries` keeps the original `(lane, band)` per replicate so a later stage (or the user) can trace a point back. `band` is the 1-based `index`, `"*"` for a whole-lane total, or `null` for the lane's strongest band.
 - `used: false` = dropped by `--drop`. Dropped points stay in the JSON and in the plot.
 - `--fit linear` needs ≥ 2 used points with distinct volumes; `--fit power` needs all `volume > 0` and `mass > 0`. Slope ≤ 0 (linear) or `exponent <= 0` (power) → `RuntimeError`("标准点不单调…"), with a hint to run `plot-bands`.
-- `mass 0` is the zero point of a linear fit and is legal only for a **blank standard lane**: a lane with no detected bands. It inherits the average `window_<baseline>` of the measured single-band standards in the same `--std` list, is integrated on its own profile (both baselines), and carries `rel_pct: null` (no residual dot). A lane that does show bands may not take mass 0 (`RuntimeError`), and `--fit power` refuses the point outright (`log10(0)`).
+- `mass 0` is the zero point of a linear fit and is legal only for a **blank standard lane**: a lane with no detected bands. It inherits the average `window_flank` of the measured single-band standards in the same `--std` list, is integrated on its own profile on the flank baseline, and carries `rel_pct: null` (no residual dot). A lane that does show bands may not take mass 0 (`RuntimeError`), and `--fit power` refuses the point outright (`log10(0)`).
 - `notes` collects: `n < 3` ("只有 %d 个标准点，r² 不足以说明形状"), top-point residual < −10% ("最高标准点比线性低 %.0f%%，可能已饱和；试 --fit power 或 --drop 它"), replicate `cv_pct > 15`.
 
 ### 4.6 `quant.json` (`kind: "ep-craft-densitometry-quant"`)
@@ -211,7 +211,7 @@ flank_ramp(y, gray, y0, y1, y_up, y_dn, flank_cm, baseline) -> {"left": [y_c, g]
 ### 4.7 `dens_plot.py` (ImageMagick only, no math)
 
 ```python
-plot_bands(dens, out, baseline="both", lanes=None, cols=3, width=2400) -> (w, h)
+plot_bands(dens, out, baseline="flank", lanes=None, cols=3, width=2400) -> (w, h)
 plot_curve(curve, out, quant=None, width=1600) -> (w, h)
 ```
 
@@ -219,9 +219,9 @@ Both build an MVG script in a `tempfile` file, call `magick -size WxH xc:white -
 
 `plot-bands` (§2.10, §2.2, §2.4): a grid of `cols` columns, one panel per lane, panel width `(width − 2·M)/cols`, panel height 4:3. Per panel: y axis = `y_cm` downward (gel order, top of gel at the top), x axis = gray 0→255 to the right; the polished view is *gray* vs *y* with the **baseline drawn as a dashed line and the area between it and the curve filled** for the active baseline, so the shaded area **is** the number. Requirements:
 
-- Draw `gray` as a solid dark polyline; `baseline_global` as a blue dashed polyline; the per-band flank ramps as orange dashed segments.
-- Shade (translucent fill) each band's window for the active baseline(s): `baseline=both` shades the global window in blue-ish and the flank window in orange-ish, translucent so both windows are visible when they differ.
-- Label each band with `area` (`.1f`) and `MW` when present, plus a `LANE n: label` header, the lane's `area_{active}`, the `clipped` / `flat_top` flags as `! clipped` / `flat top`, and the run parameters (`baseline`, `flank_cm`, `min_ink`) once in the margin.
+- Draw `gray` as a solid dark polyline; the per-band flank ramps as orange dashed segments (one orange `Flank` panel per tile — the blue `Global` panel and the paired `flank`/`global` plot are gone, `ep-30o`).
+- Shade (translucent fill) each band's `window_flank` in orange-ish, translucent so the shaded area is the number.
+- Label each band with `area` (`.1f`) and `MW` when present, plus a `LANE n: label` header, the lane's `area_flank`, the `clipped` / `flat_top` flags as `! clipped` / `flat top`, and the run parameters (`baseline flank`, `flank_cm`, `min_ink`) once in the margin.
 - Axes: cm ticks each 1 cm on the left of column 1, a `gray` axis under each panel labelled `0 … 255` with `dark →` direction, and the integration window edges drawn as thin vertical rules.
 
 `plot-curve`: log-free linear axes; x = `volume` (area), y = `mass`; standard points as filled circles with x-error bars (horizontal, along the area axis) when `n > 1` (sd), dropped points as hollow circles labelled `dropped`; the fitted line across `range.volume_min … volume_max` extended by 10 % either side; a residual strip under the main axes (x = volume, y = `rel_pct`, zero line, ±10 % guides); annotation block top-right with `fit`, `r2`, `n`, `baseline`, `unit`, the equation (`mass = a + b·volume` or `mass = c · volume^b`); sample markers from `quant` when given (filled squares, hollow for `out_of_range`, labelled with their lane).
@@ -265,8 +265,8 @@ Both build an MVG script in a `tempfile` file, call `magick -size WxH xc:white -
 
 Synthetic report v2 built in memory (`_synthetic_report(...)` inside `tests/densitometry/test_densitometry.py`): uniform `y`, `dy = 0.01 cm`, `gray = 200 + slope·y − Σ A_k·exp(−½((y−c_k)/σ_k)²) + deterministic texture`.
 
-1. Single Gaussian band, flat background: `area_flank` ≈ `A·σ·√(2π)` within 2 %; `area_global` within 6 % (the top-hat dip is real). The synthetic case is sized so the ink at the window edge is still above `min_ink` (σ = 0.06 cm, `A` = 30) — otherwise the assertion measures the threshold, not the baseline.
-2. Sloping background (40 gray levels over the profile): flank within 2 %, global off by ≥ 10 % — asserts *why* flank exists.
+1. Single Gaussian band, flat background: `area_flank` ≈ `A·σ·√(2π)` within 2 % (the top-hat global area was removed in `ep-30o`; it used to land within 6 % because the dip is real). The synthetic case is sized so the ink at the window edge is still above `min_ink` (σ = 0.06 cm, `A` = 30) — otherwise the assertion measures the threshold, not the baseline.
+2. Sloping background (40 gray levels over the profile): flank within 2 % — the reason the flank baseline exists at all.
 3. Two Gaussians 0.06 cm apart: each window stops at the midpoint; each area within 5 % of its own analytic value; `window_*[1] ≤ midpoint ≤ window_*[0]` of the next band.
 4. Noise only (no band) → `measure --lanes` on a lane with `bands: []` produces no bands and no NaN.
 5. `clipped`: gray ≤ 8 in the band → flag true; `flat_top` on a flat-bottomed synthetic band.
@@ -283,7 +283,7 @@ Synthetic report v2 built in memory (`_synthetic_report(...)` inside `tests/dens
 
 - `skills/epcraft-quantify/SKILL.md`: quantification workflow (`measure` → `curve` → `quantify`, `plot-bands` / `plot-curve`), checkpoint lines for out-of-range and monotonicity errors.
 - `README.md`: command table and three-file label output note (densitometry writes siblings, opt-in).
-- `skills/epcraft-quantify/references/quantification-conventions.md`: baseline choice (why flank is the default, what to look for in `plot-bands`), the windowing rule, the area unit, both fits, out-of-range policy, JSON keys.
+- `skills/epcraft-quantify/references/quantification-conventions.md`: baseline choice (flank is the only baseline, what to look for in `plot-bands`), the windowing rule, the area unit, both fits, out-of-range policy, JSON keys.
 - `skills/epcraft-quantify/test-prompts.json`: trigger and non-trigger prompts for the quantification workflow.
 
 ## 9. Out of scope
@@ -298,6 +298,6 @@ Synthetic report v2 built in memory (`_synthetic_report(...)` inside `tests/dens
 
 1. **§4.7 replicate error bars (settled, `ep-bqv.7`)**: `curve.points[].sd` is the sample SD of replicate **areas** (`volume`, `gray·cm`), not mass. Standard points with `n > 1` therefore carry horizontal **x-error bars** (`±sd` along the area axis, clipped to the main axes, with caps) and no y-error bars. Points with `n = 1` and dropped points carry no bar. Error bars on sample points are out of scope for this epic.
 2. **§4.6 fit direction**: `quantify` evaluates the stored `fit_params` forward (`mass = intercept + slope · area` for `linear`, `mass = scale · area^exponent` for `power`), consistent with §2.6, §5, and §7.8–7.9. Where §4.6 informally referred to the "inverse of the fit", the forward area → mass evaluation is authoritative.
-3. **§7 synthetic Gaussian tolerances**: Under the specified 0.30 cm top-hat baseline, 0.03 cm smoothing, 0.15 cm flank ramp, and midpoint clamp (§§2.3–2.4, 4.2–4.3), a single Gaussian at σ = 0.06 cm, A = 30 integrates to approximately −3.1 % (`area_flank`) and −42.4 % (`area_global`), and two equal Gaussians 0.06 cm apart integrate to approximately −33.3 % each due to midpoint truncation. The algorithm is kept as specified and `tests/densitometry/test_densitometry.py` assertions are calibrated to those measured bounds (flank within 2 % at σ = 0.03 cm, within 5 % at σ = 0.06 cm; global visibly depressed; close pair asserts the midpoint clamp).
+3. **§7 synthetic Gaussian tolerances**: Under the specified 0.30 cm top-hat seed baseline, 0.03 cm smoothing, 0.15 cm flank ramp, and midpoint clamp (§§2.3–2.4, 4.2–4.3), a single Gaussian at σ = 0.06 cm, A = 30 integrates to approximately −3.1 % (`area_flank`), and two equal Gaussians 0.06 cm apart integrate to approximately −33.3 % each due to midpoint truncation. The algorithm is kept as specified and `tests/densitometry/test_densitometry.py` assertions are calibrated to those measured bounds (flank within 2 % at σ = 0.03 cm, within 5 % at σ = 0.06 cm; close pair asserts the midpoint clamp).
 4. **Explicit extrapolation opt-in (`ep-ylp`, `docs/specs/quantify-accept-extrapolation.md`)**: By default `quantify` strictly refuses out-of-range areas (`mass: null`, `out_of_range: true`). Passing `--accept-extrapolation` explicitly evaluates out-of-range areas on both ends through the stored fit parameters while keeping `out_of_range: true`, recording top-level `accept_extrapolation: true` and `est.extrapolated: true` on affected sample series, emitting directional extrapolation warnings, and preserving hard guards (non-positive fitted value refusal; `--fit power` negative-area refusal). See `docs/specs/quantify-accept-extrapolation.md` for full contract, plotting rules, and skill guardrails.
 5. **2-parameter NLS power fit + explicit `log-log` fit (`ep-sy4`, `docs/specs/power-fit-nls.md`)**: `FITS = ("linear", "power", "log-log")`. `--fit power` fits `mass = scale · area^exponent` by 2-parameter nonlinear least squares directly in linear mass space (`space: "nls"`, storing `scale_sd` / `exponent_sd` / `cov_scale_exponent` / `residual_sd` from Gauss-Newton covariance `s² (J^T J)^-1`) and supports blank standard lanes (`mass == 0`, negative noise area clamped to `0` for fitting; requires ≥ 2 distinct positive-mass standard points). The original log10-log10 OLS fit (`space: "log10"`, equal relative-error weighting for wide dynamic ranges, requiring `mass > 0` and `area > 0`) is explicitly preserved as `--fit log-log`. `quantify` propagates Gauss-Newton covariance for `space: "nls"` and log10 OLS propagation for `--fit log-log` (as well as legacy `fit: "power", space: "log10"` files).

@@ -154,7 +154,11 @@ def _std_area(lane, lane_no, band, baseline):
 
 
 def _profile_arrays(lane, lane_no):
-    """(y_cm, gray, baseline_global) of one dens lane as float lists (the §4.1 profile)."""
+    """(y_cm, gray, baseline) of one dens lane as float lists (the §4.1 profile).
+
+    The third array is the report's top-hat baseline, kept only as the flank ramp's fallback when a
+    flank has fewer than 2 rows; it is not a measured baseline of its own (ep-30o).
+    """
     prof = lane.get("profile")
     if not isinstance(prof, dict):
         raise RuntimeError("泳道 %d 没有 profile（dens.json 由 measure 生成）" % lane_no)
@@ -173,7 +177,7 @@ def _profile_arrays(lane, lane_no):
 def _blank_window(windows, y):
     """The window a blank standard lane inherits, clamped to its own profile (§4.5).
 
-    `windows` are the `window_<baseline>` pairs of the measured single-band standards: the blank
+    `windows` are the `window_flank` pairs of the measured single-band standards: the blank
     lane has no peak to walk, so it is integrated where those standards' bands sit — at their
     average centre and average width.  Returns (y0, y1) inside [y[0], y[-1]].
     """
@@ -193,20 +197,16 @@ def _blank_area(dens, lane, lane_no, windows, baseline):
     """A blank standard lane's area: its own profile integrated inside the inherited window.
 
     The lane has no detected bands, so `measure` wrote neither a window nor an area for it.  The
-    ink is built on the blank lane's own profile with the same flank / global definition `measure`
-    uses (`_flank_levels` + `_ramp_dict` for flank, the profile's `baseline_global` for global), so
-    the number is comparable with the real standard bands and the blank point can anchor the curve
-    at mass 0 (§4.5).
+    ink is built on the blank lane's own profile with the same flank definition `measure` uses
+    (`_flank_levels` + `_ramp_dict`), so the number is comparable with the real standard bands and
+    the blank point can anchor the curve at mass 0 (§4.5).
     """
     y, gray, base = _profile_arrays(lane, lane_no)
     y0, y1 = _blank_window(windows, y)
-    if baseline == "flank":
-        flank_cm = float((dens.get("params") or {}).get("flank_cm") or FLANK_CM)
-        left, right = _flank_levels(y, gray, y0, y1, y[0], y[-1], flank_cm, base)
-        ramp = _ramp_dict(left, right)
-        ink = [_ramp_at(ramp, value) - g for value, g in zip(y, gray)]
-    else:
-        ink = [b - g for b, g in zip(base, gray)]
+    flank_cm = float((dens.get("params") or {}).get("flank_cm") or FLANK_CM)
+    left, right = _flank_levels(y, gray, y0, y1, y[0], y[-1], flank_cm, base)
+    ramp = _ramp_dict(left, right)
+    ink = [_ramp_at(ramp, value) - g for value, g in zip(y, gray)]
     return area_of(y, ink, y0, y1)
 
 
@@ -417,7 +417,7 @@ def build_curve(dens, std, unit="ug", fit="linear", baseline="flank", drop=(),
     RuntimeError (marker lane, unknown lane, missing band, non-monotonic fit, …).
     """
     if baseline not in BASELINES:
-        raise ValueError("--baseline 只能是 flank 或 global（收到 %r）" % (baseline,))
+        raise ValueError("--baseline 只能是 flank（global 基线已移除；收到 %r）" % (baseline,))
     if fit not in FITS:
         raise ValueError("--fit 只能是 linear、power 或 log-log（收到 %r）" % (fit,))
     if not isinstance(unit, str) or not unit.strip():

@@ -62,13 +62,12 @@ def _refuse_overwrite(target, sources):
 
 
 def _lane_line(lane):
-    """`泳道 9 S1：2 带，面积 12.4 / 8.1 gray·cm` (flank / global, ruling R6 for a None label)."""
+    """`泳道 9 S1：2 带，面积 12.4 gray·cm` (flank baseline, ruling R6 for a None label)."""
     head = "泳道 %d" % lane["lane"]
     label = lane.get("label")
     if label:
         head += " %s" % label
-    return "%s：%d 带，面积 %.1f / %.1f gray·cm" % (
-        head, len(lane["bands"]), lane["area_flank"], lane["area_global"])
+    return "%s：%d 带，面积 %.1f gray·cm" % (head, len(lane["bands"]), lane["area_flank"])
 
 
 # ---------------------------------------------------------------- measure
@@ -83,7 +82,7 @@ def cmd_measure(args):
     dens = densitometry.measure(report, lanes=lanes, flank_cm=args.flank_cm, min_ink=args.min_ink,
                                 include_marker=args.include_marker, include_trimmed=args.include_trimmed)
     densitometry.write_json(dens, out)
-    print("[i] 报告 %s：量了 %d 条泳道，面积按 flank / global 顺序（gray·cm）"
+    print("[i] 报告 %s：量了 %d 条泳道，面积按 flank 基线（gray·cm）"
           % (resolved, len(dens["lanes"])))
     for lane in dens["lanes"]:
         print(_lane_line(lane))
@@ -95,7 +94,7 @@ def cmd_measure(args):
 
 def _add_measure(actions):
     """`measure` — the only command ticket .1 owns."""
-    p = actions.add_parser("measure", help="Measure band areas on both baselines from a report v2")
+    p = actions.add_parser("measure", help="Measure band areas on the flank baseline from a report v2")
     p.add_argument("report", help="report v2 (fig.mw.json), or the .vectorcraft document it belongs to")
     p.add_argument("--out", help="dens.json path (default: <report stem>.dens.json)")
     p.add_argument("--flank-cm", type=float, default=densitometry.FLANK_CM,
@@ -176,7 +175,7 @@ def cmd_curve(args):
     _refuse_overwrite(out, (args.dens,))
     std = densitometry.parse_std(args.std)
     curve = densitometry.build_curve(dens, std, unit=args.unit, fit=args.fit,
-                                     baseline=args.baseline, drop=args.drop or (),
+                                     baseline="flank", drop=args.drop or (),
                                      dens_path=args.dens, std_text=args.std)
     densitometry.write_json(curve, out)
     print(densitometry.format_curve(curve))
@@ -193,8 +192,6 @@ def _add_curve(actions):
                         "lane's strongest band, :* the whole-lane total, mass 0 a blank standard "
                         "lane — linear or power fit)")
     p.add_argument("--out", help="curve.json path (default: fig.dens.json → fig.curve.json)")
-    p.add_argument("--baseline", choices=list(densitometry.BASELINES), default="flank",
-                   help="baseline column that drives the curve (default %(default)s)")
     p.add_argument("--fit", choices=list(densitometry.FITS), default="linear",
                    help="fit model (default %(default)s)")
     p.add_argument("--unit", default="ug", help="mass unit recorded in the curve (default %(default)s)")
@@ -251,14 +248,14 @@ def cmd_plot_bands(args):
             raise RuntimeError("--lanes 选了 %s，但这份 dens 里只有泳道 %s"
                                % (args.lanes, ", ".join(str(v) for v in available) or "（空）"))
     groups = [_parse_plot_group(text) for text in args.group] if args.group else None
-    w, h = dens_plot.plot_bands(dens, out, baseline=args.baseline, lanes=lanes,
+    w, h = dens_plot.plot_bands(dens, out, baseline="flank", lanes=lanes,
                                 cols=args.cols, width=args.width, groups=groups)
     if groups is not None:
         selection = "%d groups" % len(groups)
     else:
         selection = "%d 条泳道" % (len(lanes) if lanes is not None else len(dens.get("lanes") or []))
-    print("[i] dens %s：%s → %s（%dx%d 像素，baseline %s）"
-          % (dens_path, selection, out, w, h, args.baseline))
+    print("[i] dens %s：%s → %s（%dx%d 像素，baseline flank）"
+          % (dens_path, selection, out, w, h))
     return 0
 
 
@@ -272,8 +269,6 @@ def _add_plot_bands(actions):
     selection.add_argument("--group", action="append", metavar="NAME=LANE[:BAND][@CONC],…",
                            help="overlay named peaks (repeatable); omit :band to select by area; "
                            "supply @concentration for every peak in a group to color by concentration")
-    p.add_argument("--baseline", choices=["flank", "global", "both"], default="both",
-                   help="baseline correction to display (default %(default)s)")
     p.add_argument("--cols", type=int, default=2, help="columns in the grid (default %(default)s)")
     p.add_argument("--width", type=int, default=1120, help="image width in pixels (default %(default)s)")
     p.set_defaults(func=cmd_plot_bands)
@@ -434,13 +429,13 @@ def _standards_title(curve):
     return "Standards"
 
 
-def _selected_bands(dens, groups, baseline):
+def _selected_bands(dens, groups):
     """The (lane, band) pairs the user groups drew, for `plot-curve`'s sample markers.
 
-    `band is None` resolves to the same band `plot-bands` picks (largest area on the plotted
-    baseline, ties to the lower index) or to `None` for a blank standard lane, which has no band.
+    `band is None` resolves to the same band `plot-bands` picks (largest flank area, ties to the
+    lower index) or to `None` for a blank standard lane, which has no band.
     """
-    key = "area_flank" if baseline in ("flank", "both") else "area_global"
+    key = "area_flank"
     by_no = {}
     for lane in dens.get("lanes") or []:
         if isinstance(lane, dict) and isinstance(lane.get("lane"), int) \
@@ -499,16 +494,16 @@ def cmd_plot(args):
     _refuse_overwrite(curve_out, sources)
     standards = (_standards_title(curve), _standards_members(curve))
     user_groups = [_parse_plot_group(text) for text in args.group] if args.group else []
-    bands_w, bands_h = dens_plot.plot_bands(dens, bands_out, baseline=args.baseline,
+    bands_w, bands_h = dens_plot.plot_bands(dens, bands_out, baseline="flank",
                                             cols=args.cols, width=args.width,
                                             groups=[standards] + user_groups)
     selected = None
     if user_groups and quant is not None:
-        selected = _selected_bands(dens, user_groups, args.baseline)
+        selected = _selected_bands(dens, user_groups)
     curve_w, curve_h = dens_plot.plot_curve(curve, curve_out, quant=quant,
                                             width=args.curve_width, selected_bands=selected)
-    print("[i] dens %s：%d 组 → %s（%dx%d 像素，baseline %s）"
-          % (dens_path, 1 + len(user_groups), bands_out, bands_w, bands_h, args.baseline))
+    print("[i] dens %s：%d 组 → %s（%dx%d 像素，baseline flank）"
+          % (dens_path, 1 + len(user_groups), bands_out, bands_w, bands_h))
     print("[i] curve %s → %s（%dx%d 像素，fit %s）"
           % (curve_path, curve_out, curve_w, curve_h, curve.get("fit")))
     return 0
@@ -524,8 +519,6 @@ def _add_plot(actions):
     p.add_argument("--group", action="append", metavar="NAME=LANE[:BAND][@CONC],…",
                    help="extra overlay next to the automatic Standards group (repeatable); omit "
                         ":band to select by area; a lane with no detected band is a blank standard")
-    p.add_argument("--baseline", choices=["flank", "global", "both"], default="both",
-                   help="baseline correction to display (default %(default)s)")
     p.add_argument("--cols", type=int, default=2,
                    help="columns in the band grid (default %(default)s)")
     p.add_argument("--width", type=int, default=1120,

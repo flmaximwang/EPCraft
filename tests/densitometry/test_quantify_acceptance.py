@@ -29,13 +29,12 @@ from epcraft import cli as gel_photo
 from epcraft import densitometry, plotting
 
 
-def _band(index, y_cm, mw_kda, area_flank, area_global, *, strongest=True):
+def _band(index, y_cm, mw_kda, area_flank, *, strongest=True):
     return {
         "index": index,
         "y_cm": y_cm,
         "mw_kda": mw_kda,
         "area_flank": area_flank,
-        "area_global": area_global,
         "strongest": strongest,
     }
 
@@ -48,39 +47,39 @@ def _dens():
         "y_cm": [0.0, 1.0, 2.0, 3.0],
         "lanes": [
             # Standards: 0.25, 0.50, 1.00, 2.00 mg/mL -> areas ~10, 20, 40, 80 (C ~ 0.025 * area)
-            {"lane": 1, "label": "S1", "bands": [_band(1, 1.5, 66.0, 10.2, 9.8)]},
-            {"lane": 2, "label": "S2", "bands": [_band(1, 1.5, 66.0, 19.8, 19.2)]},
-            {"lane": 3, "label": "S3", "bands": [_band(1, 1.5, 66.0, 40.3, 39.0)]},
-            {"lane": 4, "label": "S4", "bands": [_band(1, 1.5, 66.0, 79.7, 76.0)]},
+            {"lane": 1, "label": "S1", "bands": [_band(1, 1.5, 66.0, 10.2)]},
+            {"lane": 2, "label": "S2", "bands": [_band(1, 1.5, 66.0, 19.8)]},
+            {"lane": 3, "label": "S3", "bands": [_band(1, 1.5, 66.0, 40.3)]},
+            {"lane": 4, "label": "S4", "bands": [_band(1, 1.5, 66.0, 79.7)]},
             # Single sample (lane 5)
-            {"lane": 5, "label": "Single", "bands": [_band(1, 1.5, 66.0, 30.0, 28.5)]},
+            {"lane": 5, "label": "Single", "bands": [_band(1, 1.5, 66.0, 30.0)]},
             # Replicate pair (lanes 6, 7, default ratio=1)
-            {"lane": 6, "label": "RepA1", "bands": [_band(1, 1.5, 66.0, 38.0, 36.0)]},
-            {"lane": 7, "label": "RepA2", "bands": [_band(1, 1.5, 66.0, 42.0, 40.0)]},
+            {"lane": 6, "label": "RepA1", "bands": [_band(1, 1.5, 66.0, 38.0)]},
+            {"lane": 7, "label": "RepA2", "bands": [_band(1, 1.5, 66.0, 42.0)]},
             # Linear dilution series (lanes 8, 9, 10 at ratios 1, 2, 3 -> equiv ~ 0.6, 1.2, 1.8 -> conc ~ 0.6)
-            {"lane": 8, "label": "Dil1", "bands": [_band(1, 1.5, 66.0, 24.0, 23.0)]},
-            {"lane": 9, "label": "Dil2", "bands": [_band(1, 1.5, 66.0, 48.0, 46.0)]},
-            {"lane": 10, "label": "Dil3", "bands": [_band(1, 1.5, 66.0, 72.0, 69.0)]},
+            {"lane": 8, "label": "Dil1", "bands": [_band(1, 1.5, 66.0, 24.0)]},
+            {"lane": 9, "label": "Dil2", "bands": [_band(1, 1.5, 66.0, 48.0)]},
+            {"lane": 10, "label": "Dil3", "bands": [_band(1, 1.5, 66.0, 72.0)]},
             # Multi-band lane (lane 11): band 1 at 120 kDa, band 2 at 66.5 kDa
             {"lane": 11, "label": "Multi", "bands": [
-                _band(1, 0.8, 120.0, 50.0, 48.0, strongest=True),
-                _band(2, 1.5, 66.5, 32.0, 30.0, strongest=False),
+                _band(1, 0.8, 120.0, 50.0, strongest=True),
+                _band(2, 1.5, 66.5, 32.0, strongest=False),
             ]},
             # Out-of-range lane (lane 12: area 120 > vmax 79.7)
-            {"lane": 12, "label": "OOR", "bands": [_band(1, 1.5, 66.0, 120.0, 115.0)]},
+            {"lane": 12, "label": "OOR", "bands": [_band(1, 1.5, 66.0, 120.0)]},
             # Non-linear dilution series (lanes 13, 14, 15 at ratios 1, 2, 4 -> equiv ~ 0.6, 0.8, 1.0 -> big intercept)
-            {"lane": 13, "label": "NL1", "bands": [_band(1, 1.5, 66.0, 24.0, 23.0)]},
-            {"lane": 14, "label": "NL2", "bands": [_band(1, 1.5, 66.0, 32.0, 30.5)]},
-            {"lane": 15, "label": "NL4", "bands": [_band(1, 1.5, 66.0, 40.0, 38.0)]},
+            {"lane": 13, "label": "NL1", "bands": [_band(1, 1.5, 66.0, 24.0)]},
+            {"lane": 14, "label": "NL2", "bands": [_band(1, 1.5, 66.0, 32.0)]},
+            {"lane": 15, "label": "NL4", "bands": [_band(1, 1.5, 66.0, 40.0)]},
             # Low out-of-range lane (lane 16: area 5.0 < vmin 10.2)
-            {"lane": 16, "label": "LowOOR", "bands": [_band(1, 1.5, 66.0, 5.0, 4.8)]},
+            {"lane": 16, "label": "LowOOR", "bands": [_band(1, 1.5, 66.0, 5.0)]},
         ],
     }
 
 
-def _curve(dens, *, fit="linear", baseline="flank"):
+def _curve(dens, *, fit="linear"):
     std = densitometry.parse_std("1=0.25,2=0.5,3=1.0,4=2.0")
-    return densitometry.build_curve(dens, std, unit="mg/mL", baseline=baseline, fit=fit)
+    return densitometry.build_curve(dens, std, unit="mg/mL", baseline="flank", fit=fit)
 
 
 def _assert_raises_msg(fn, needle, desc):
@@ -240,6 +239,16 @@ def check_sample_band_and_drop_sample():
         lambda: densitometry.quantify(dens, curve, [densitometry.parse_sample("Rep=6,7")], drop_sample={99}),
         "不在任何 --sample 中", "unknown --drop-sample"
     )
+
+    # ep-30o: flank is the only baseline — a curve carrying "global" / "both" is refused.
+    for bad in ("global", "both"):
+        bad_curve = dict(curve, baseline=bad)
+        _assert_raises_msg(
+            lambda c=bad_curve: densitometry.quantify(
+                dens, c, [densitometry.parse_sample("S=5")]),
+            "flank", "curve baseline %r" % (bad,)
+        )
+    assert curve["baseline"] == "flank", curve["baseline"]
     return 1
 
 
@@ -389,7 +398,7 @@ def check_accept_extrapolation():
     p_curve = _curve(dens, fit="power")
     bad_dens = dict(dens)
     bad_dens["lanes"] = list(dens["lanes"]) + [
-        {"lane": 17, "label": "NegArea", "bands": [_band(1, 1.5, 66.0, -2.0, -2.0)]},
+        {"lane": 17, "label": "NegArea", "bands": [_band(1, 1.5, 66.0, -2.0)]},
     ]
     _assert_raises_msg(
         lambda: densitometry.quantify(
@@ -432,12 +441,11 @@ def check_power_nls_and_legacy_log10():
     accepts samples between blank (0) and lowest positive standard as in-range without
     `--accept-extrapolation`, and remains backward-compatible with legacy `space: "log10"` curves."""
     def _mk_lane(no, label, area):
-        b = _band(1, 3.0, 55.0, area, area)
+        b = _band(1, 3.0, 55.0, area)
         b["window_flank"] = [2.0, 4.0]
-        b["window_global"] = [2.0, 4.0]
         return {
             "lane": no, "label": label, "marker": False, "trimmed": False,
-            "area_flank": area, "area_global": area, "bands": [b],
+            "area_flank": area, "bands": [b],
         }
 
     # Blank standard (lane 1, slightly negative noise area clamped to 0 in fit),
@@ -448,7 +456,7 @@ def check_power_nls_and_legacy_log10():
         "lanes": [
             {
                 "lane": 1, "label": "Blank", "marker": False, "trimmed": False,
-                "area_flank": 0.0, "area_global": 0.0, "bands": [],
+                "area_flank": 0.0, "bands": [],
                 "profile": {
                     "y_cm": [0.0, 1.0, 2.0, 3.0, 4.0, 5.0],
                     "gray": [200.0, 200.0, 200.0, 200.5, 200.0, 200.0],
@@ -541,12 +549,12 @@ def check_power_nls_and_legacy_log10():
              "bands": []},
             {"lane": 2, "name": "Std 0.5", "marker": False, "trimmed": False,
              "bands": [{"index": 1, "mw_kda": 66.0, "strongest": True,
-                        "area_flank": 2.0, "area_global": 2.0,
-                        "window_flank": [1.2, 1.8], "window_global": [1.2, 1.8]}]},
+                        "area_flank": 2.0,
+                        "window_flank": [1.2, 1.8]}]},
             {"lane": 3, "name": "Std 1.5", "marker": False, "trimmed": False,
              "bands": [{"index": 1, "mw_kda": 66.0, "strongest": True,
-                        "area_flank": 5.0, "area_global": 5.0,
-                        "window_flank": [1.2, 1.8], "window_global": [1.2, 1.8]}]},
+                        "area_flank": 5.0,
+                        "window_flank": [1.2, 1.8]}]},
             _mk_lane(4, "Sample", 3.0),
         ],
     }
@@ -574,16 +582,16 @@ def check_power_nls_and_legacy_log10():
              "bands": []},
             {"lane": 2, "name": "S1", "marker": False, "trimmed": False,
              "bands": [{"index": 1, "mw_kda": 66.0, "strongest": True,
-                        "area_flank": 39.685, "area_global": 39.685,
-                        "window_flank": [1.2, 1.8], "window_global": [1.2, 1.8]}]},
+                        "area_flank": 39.685,
+                        "window_flank": [1.2, 1.8]}]},
             {"lane": 3, "name": "S2", "marker": False, "trimmed": False,
              "bands": [{"index": 1, "mw_kda": 66.0, "strongest": True,
-                        "area_flank": 62.648, "area_global": 62.648,
-                        "window_flank": [1.2, 1.8], "window_global": [1.2, 1.8]}]},
+                        "area_flank": 62.648,
+                        "window_flank": [1.2, 1.8]}]},
             {"lane": 4, "name": "S3", "marker": False, "trimmed": False,
              "bands": [{"index": 1, "mw_kda": 66.0, "strongest": True,
-                        "area_flank": 71.992, "area_global": 71.992,
-                        "window_flank": [1.2, 1.8], "window_global": [1.2, 1.8]}]},
+                        "area_flank": 71.992,
+                        "window_flank": [1.2, 1.8]}]},
         ],
     }
     c_fb = densitometry.build_curve(
