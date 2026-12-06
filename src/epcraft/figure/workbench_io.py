@@ -741,9 +741,17 @@ def plan_import(document, model, data):
         if n.get("name") and n.get("kind", {}).get("type") == "text":
             by_name.setdefault(n["name"], n)
     renamed = []
+    marker_lane = int(model.get("marker_lane") or 0)
     for j, name in enumerate(names, 1):
         node = by_name.get("label lane %d" % j)
-        text = figure.UNNAMED if name is None else name
+        if name is None and j == marker_lane:
+            # Marker 道默认不标泳道名：没有标签对象就别建占位 "?"；有对象而这次显式清空
+            # （name = null 且 name_given）就写成空串，随后的 sync 会把它删掉
+            if node is None:
+                continue
+            text = ""
+        else:
+            text = figure.UNNAMED if name is None else name
         if node is not None and vc_file.text_info(node)["text"] != text:
             ops.append({"op": "set_text", "id": node["id"], "text": text})
             renamed.append("%d=%s" % (j, name if name is not None else "?"))

@@ -379,7 +379,9 @@ def _assemble(gel, lanes, marker_rows_cm, lane_names, marker_labels, marker_lane
     bands, notes, conf = fit_bands(marker_rows_cm, entries, marker_lane, how, gate)
 
     m = dict(meta or {})
-    marker_angle = float((m.get("label_angle") or {}).get("marker", 0.0) or 0.0)
+    # 与 figure.DEFAULT_MARKER_LABEL_ANGLE 同值（本模块在管线里排 figure 之前，不能 import 它）
+    marker_angle = (m.get("label_angle") or {}).get("marker")
+    marker_angle = 0.0 if marker_angle is None else float(marker_angle)
 
     def _label_meta(e):
         """一条 marker 标签的元数据。角度 0 不写（旧文档 sync 后逐字节不变 → 幂等）。"""

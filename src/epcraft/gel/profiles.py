@@ -680,7 +680,8 @@ def analyze(model, png, lane_names, overrides=None, raw=None, transformed_png=No
             "noise": round(noise, 3),
             "profile": prof,
             "bands": [dict(x, strongest=x.get("strongest", False)) for x in bands]}))
-        if name is None:
+        if name is None and not marker:
+            # Marker 道的名字是可选的（默认不标泳道名），不算「还没起名」
             notes.append("泳道 %d 还没有名字" % i)
     return {
         "version": 2,

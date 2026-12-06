@@ -1269,12 +1269,17 @@ def cmd_lane_label(args):
         # 显式改名时同步更新 Figure 上已有的 `label lane n` 文字对象，避免下游
         # plan_sync / export 优先读到旧的占位 "?" 把 ep-meta.lane_names 覆盖回去。
         match, by_name, _old = doc_edit._labels(ctx["document"], model)
+        marker_lane = int(model.get("marker_lane") or 0)
         for j in sorted(explicit_lanes):
             i = match[j - 1] if j - 1 < len(match) else None
             node = by_name.get("label lane %d" % (i + 1)) if i is not None else None
             if node is None:
                 continue
-            text = figure.UNNAMED if names[j - 1] is None else str(names[j - 1]).strip()
+            if names[j - 1] is None and j == marker_lane:
+                # Marker 道默认不标泳道名：显式清空 = 回到「没有标签」，不要写出占位 "?"
+                text = ""
+            else:
+                text = figure.UNNAMED if names[j - 1] is None else str(names[j - 1]).strip()
             if vc_file.text_info(node)["text"] != text:
                 ops.append({"op": "set_text", "id": node["id"], "text": text})
     patch = {"lane_names": [_named(v) for v in names], "trim_lanes": trim}
@@ -1295,7 +1300,10 @@ def cmd_lane_label(args):
 
 
 def _named(value):
-    """ep-meta 的 lane_names：没名字 = None（Figure 上新建标签时写成占位 "?"），不是空串。"""
+    """ep-meta 的 lane_names：没名字 = None，不是空串。
+
+    Figure 上新建标签时样品道写成占位 "?"；Marker 道例外（默认不标泳道名，None 就是不画）。
+    """
     return None if value is None else str(value).strip()
 
 

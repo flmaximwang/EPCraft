@@ -298,14 +298,24 @@ def profiles_layout(args, meta):
 
 
 def label_angles(args, meta):
-    """ep-meta 的 label_angle{lanes, marker} → 两个角度（度）；命令行给了就用新的。"""
+    """ep-meta 的 label_angle{lane, marker} → 两个角度（度）；命令行给了就用新的。
+
+    缺省值取 figure 的常量（泳道名默认 90°，分子量标签 0°）。显式 0.0 必须原样保留，
+    所以只在值为 None（命令没给 / ep-meta 里没有）时才回落到默认值。
+    """
     from ..gfx.text_layout import window_deg
     saved = meta.get("label_angle") or {}
     lane = getattr(args, "label_angle", None)
     marker = getattr(args, "marker_label_angle", None)
-    lane = float(lane if lane is not None else saved.get("lane", 0.0) or 0.0)
-    marker = float(marker if marker is not None else saved.get("marker", 0.0) or 0.0)
-    return {"lane": window_deg(lane), "marker": window_deg(marker)}
+    if lane is None:
+        lane = saved.get("lane")
+    if lane is None:
+        lane = figure.DEFAULT_LANE_LABEL_ANGLE
+    if marker is None:
+        marker = saved.get("marker")
+    if marker is None:
+        marker = figure.DEFAULT_MARKER_LABEL_ANGLE
+    return {"lane": window_deg(float(lane)), "marker": window_deg(float(marker))}
 
 
 def dpi(args, meta, default=300):

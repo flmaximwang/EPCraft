@@ -31,7 +31,7 @@ render 在梯子道的剖面上取显著度**前 N 名**的局部极小（梯子
 
 | 键 | 含义 |
 |---|---|
-| `labels` | **从左到右**，每条泳道一项：**字符串**，或 `{"text", "angle"}`（名字成为 Figure 上 `label lane n` 的初始文字；`angle` 只改这一条的角度）。`""` = 空白泳道：不画标签、MW 终端表不列。没列到的泳道（`labels` 比泳道少）也当 `""` |
+| `labels` | **从左到右**，每条泳道一项：**字符串**，或 `{"text", "angle"}`（名字成为 Figure 上 `label lane n` 的初始文字；`angle` 只改这一条的角度，省略用 `--label-angle`，默认 **90°** 逆时针）。`""` = 空白泳道：不画标签、MW 终端表不列。没列到的泳道（`labels` 比泳道少）也当 `""`。**Marker 泳道默认填 `""`**：梯子道默认不标泳道名，未命名也不会出 `?`、不会触发「还没有名字」的提示；要 `M` 就把那条写成 `"M"`（或 `{"text": "M"}`） |
 | `marker_lanes` | **候选梯子泳道**（1 起，按优先顺序，如 `[1, 2, 3]`）。第一次 `transform marker-band-detect`（`03 - Transformation` 上还没有 band 线时）依次试：第一条的剖面过了置信闸门就赢（闸门不过，例如胶边损坏、道里只有纹理，就换下一条）；全不过则取断崖比值最好的那条道，照常出结果、整体标低置信（§10a）。候选串记进 `ep-meta.marker_lanes`；检出过之后的重检只认 `ep-meta.marker_lane`，不再猜道（换道用 `--lane N`）。**标定只用那一条**（不是多管加权） |
 
 ## 2. 胶体预设与成品尺寸
@@ -126,8 +126,8 @@ Crop 的比例：pt / 原图像素 `s = width_cm·PT / 框宽px`，所以框画�
 线宽 0.5 pt。`ep-meta` 里存：skill 版本、照片路径、胶体预设、marker 预设、dpi、Profiles 版式、render 时的泳道名、
 marker 标签表、**上一次的泳道中心**（给标签匹配用）、上一次的 band 线（给 sync 的改动摘要用）、种子信息、
 `marker_confidence`（自动检出 marker 的置信信息，完整字段见 §10a）、"marker_lane"（最近一次被判定为 marker 的那条泳道号，`band` 线一条不剩时 sync 靠它来回读 `marker_lane`）、
-`label_angle`（新建标签的默认角：`{"lane", "marker"}`）、`lane_angles`（每条泳道的标签角度，按泳道顺序）。
-角度 0 不写这两个键（没有旋转的文档与旧版逐字节一致）。还有 `crop`（Crop 画板对应的裁切）：
+`label_angle`（新建标签的默认角：`{"lane", "marker"}`，缺省分别是 **90°** 与 **0°**）、`lane_angles`（每条泳道的标签角度，按泳道顺序；`null`/缺席 = 跟全局 `label_angle.lane`）。
+两道口径：**显式 0 是合法角度**，读到 `label_angle.lane = 0` 或 `lane_angles[i] = 0` 就是水平，不许当「没设」回落到 90；`label_angle` 与 `lane_angles` 里的键只在**真的偏离默认**时写（全道都跟默认 90° 时不写 `lane_angles`），旧文档 sync 后逐字节不变。还有 `crop`（Crop 画板对应的裁切）：
 
 ```json
 "crop": {"photo_size": [4032, 3024],                 // 自动定向后的原图像素
@@ -144,7 +144,7 @@ marker 标签表、**上一次的泳道中心**（给标签匹配用）、上一
 
 | 对象 | agent 写 | agent 从不改 |
 |---|---|---|
-| `label lane n` | 按**墨迹框**落位：框的底边离胶顶 4 pt、框的中线对准泳道中心（角度 90° 时字就竖在泳道上方，框宽 = 大写字高）；新泳道新建（文字 `?`，角度取 `lane_angles`/`label_angle`）；泳道没了就删；泳道增删时按**从左往右的序号**搬名字（第 i 格 ↔ 第 i 格，不看位置） | 文字、字体、字号、颜色、对齐、**角度**（sync 读到什么就用什么，从不改写） |
+| `label lane n` | 按**墨迹框**落位：框的底边离胶顶 4 pt、框的中线对准泳道中心（默认角度 90° 时字就竖在泳道上方，框宽 = 大写字高）；新样品泳道新建（文字 `?`，角度取 `lane_angles`/`label_angle`）；**未命名的 marker 道不建**（`lane_names[ml-1]` 是 `null`/`""` 且没有现成标签对象时，Figure 上没有 `label lane <ml>`，连 `?` 都不出）；泳道没了就删；泳道增删时按**从左往右的序号**搬名字（第 i 格 ↔ 第 i 格，不看位置） | 文字、字体、字号、颜色、对齐、**角度**（sync 读到什么就用什么，从不改写） |
 | `label band <MW>` | 框的竖直中心对准它的 band 线（挤的时候上下让开），内侧竖边离胶 4 pt；band 线删了就删 | 文字、字体、字号、颜色、**角度** |
 | `labels` 里其它名字的文字 | — | 一切 |
 | `gel seg k`、Figure / Profiles 画板大小 | 一切（由泳道线 + 保留泳道算） | — |
@@ -315,13 +315,14 @@ marker 标签表、**上一次的泳道中心**（给标签匹配用）、上一
   底部不外推、整张拉直图完全不透明）合成一张矩形 `"transformed gel"`；`04 - Figure` 的每个 `gel seg k` 都只是对 `"transformed gel"` 做简单矩形 `clip` 剪切，边界平齐、条带扶正、没有底边锯齿。详见 spec `five-canvas-quad-rectification.md`。
   不拉伸、不上下位移、不调色（重采样只做几何，不做灰度变换）。
 - **泳道名**：`label lane n` 用**原泳道号**（留下的第 8 道还是 `label lane 8`），Arial 8 pt；
-  **按墨迹框摆**：框的底边在胶顶上方 4 pt、框的中线对准泳道中心。角度 0° 时就是「水平居中、基线离胶顶 4 pt」；
-  角度 90° 时框宽 = 大写字高，字从胶顶上方 4 pt 起往上竖排。
+  **按墨迹框摆**：框的底边在胶顶上方 4 pt、框的中线对准泳道中心。默认角度 90°：框宽 = 大写字高，
+  字从胶顶上方 4 pt 起往上竖排；显式 0° 时就是「水平居中、基线离胶顶 4 pt」（与旧版一致）。
 - **marker 标签**：Arial 8 pt；**按墨迹框摆**：框的竖直中心对准 band 线，框的内侧竖边离胶边 4 pt（marker 泳道中心在
   Figure 胶面左半 → 标签在胶左侧、右对齐，否则在右侧、左对齐）。角度 0° 时与旧版逐点一致。
   挨得近的（250/150/100、40/35）用一维最小位移排字**上下让开、保持顺序**，不叠字（让开量按框高算，竖排时框高 = 字长）。
   marker 泳道被 trim 时不画 marker 标签（只标定）。
-- **角度**：度，逆时针；90 = 从下往上读，−90 = 从上往下读（与 matplotlib 的 `rotation` 同向）。角度写在点文字的
+- **角度**：度，逆时针；90 = 从下往上读，−90 = 从上往下读（与 matplotlib 的 `rotation` 同向）。泳道名默认 **90°**，
+  marker 标签默认 **0°**；显式写 0 就是水平，不会被当成「没设」。角度写在点文字的
   `xf` 矩阵里（绕锚点转，见 vectorcraft.md §1），框用同一个矩阵算，所以任意角度都能正确落位、量页边。
 - **页面规则**：每边留白 = `max(0.43 cm, 文字框越界 + 0.17 cm)`，按**当前**标签的文字、字号与角度量
   （名字改长或转成竖排，页就跟着变宽/变高）。
@@ -352,7 +353,7 @@ epcraft pipeline fig.vectorcraft --entry=transform-to-profile # 派生 Profiles 
 epcraft pipeline fig.vectorcraft --entry=export               # 只重导 PNG
 
 epcraft canvas crop-to-lanes fig.vectorcraft [--dpi 300] [--port 7797]
-epcraft lanes lane-label fig.vectorcraft [--lanes lanes.json] [--trim-lanes 1,14-15] [--label-angle 0] [--port 7797]
+epcraft lanes lane-label fig.vectorcraft [--lanes lanes.json] [--trim-lanes 1,14-15] [--label-angle 90] [--port 7797]
 epcraft canvas lanes-to-transform fig.vectorcraft [--port 7797]
 epcraft transform marker-band-detect fig.vectorcraft [--markers src/epcraft/data/markers.json --preset 3] [--lane N] [--top-margin CM] [--bottom-margin CM] [--port 7797]
 epcraft transform sample-band-detect fig.vectorcraft [--reset-peaks [N ...]] [--top-margin CM] [--bottom-margin CM] [--port 7797]
@@ -472,7 +473,7 @@ epcraft pipeline fig.vectorcraft --entry=transform-to-figure
 
 ```bash
 epcraft lanes lane-label fig.vectorcraft [--lanes lanes.json] [--trim-lanes 1,8-15] \
-        [--shift-labels K] [--label N=TEXT …] [--label-angle 0] [--port 7797]
+        [--shift-labels K] [--label N=TEXT …] [--label-angle 90] [--port 7797]
 epcraft transform marker-band-detect fig.vectorcraft [--markers … --preset …] [--lane N] [--port 7797]
 ```
 
@@ -486,7 +487,7 @@ epcraft transform marker-band-detect fig.vectorcraft [--markers … --preset …
 | `--trim-lanes`（`--keep` / `--trim` 已移除） | 清空 `trimmed` 层，每条要拿掉的泳道画一条 trim 短线（位置样式同 crop-to-lanes）；集合没变 = 0 个操作 |
 | `marker-band-detect --lane N`（旧的 `--marker-lane N` 已移除） | `marker bands` 层每条线 `reshape` 到泳道 N（两端 = 泳道边 ± 0.15 cm，y = 原中点 y）：标定换到这条梯子 |
 | `--shift-labels K` | 现在每道的名字整体右移 K 格（负 = 左移），先于下面两项 |
-| `--lanes` / `--label N=TEXT` | 有 `label lane n` 对象的 `text.setText`（样式与角度不动）；没有的写进 ep-meta `lane_names`，随后的派生阶段按 `lane_angles` 新建 —— 新标签与其它标签同角度 |
+| `--lanes` / `--label N=TEXT` | 有 `label lane n` 对象的 `text.setText`（样式与角度不动）；没有的写进 ep-meta `lane_names`，随后的派生阶段按 `lane_angles`（缺省 `label_angle.lane` = 90°）新建 —— 新标签与其它标签同角度。marker 道不写名字时不会建标签，也不会出 `?` |
 
 标签对象的号是上一次派生的泳道号：按 `prev_centres_cm` 用 `match_lanes` 对到现在的泳道（与 plan_sync 一样）；
 上次派生之后才新加的泳道没有对应 → 报「泳道 n 是上次 sync 之后新加的 —— 先 sync 一次再改它的名字」。越界、全部 trim → 报错，什么都不改。
@@ -577,8 +578,9 @@ epcraft import fig.vectorcraft --canvas lanes --input lanes.json [--port 7797]
 
 `crop detect` / `crop probe`（`canvas img-to-crop` 与 `pipeline` 也收）的其它开关（全是 stage 1；出图后也可以在 Crop 画板上调框再 `--entry=crop-to-lanes`）：`--gel-cm`、`--gel-lanes`、`--trim-top-cm` / `--trim-bottom-cm`、`--angle` / `--no-rotate`、
 `--longest`（分析缩略图长边，默认 700）、`--cue dark|chroma|union`、`--ink-thr`、`--rect`。显式给过的开关记进 `ep-meta.crop.stage1`，之后省略就沿用。
-标签角度：`--label-angle`（泳道名默认值）、`--marker-label-angle`（marker 标签默认值），或 `lanes.json` / `markers.json`
-里每项的 `angle`（度，逆时针；90 = 从下往上读）。派生阶段不需要角度参数：它从文档读。
+标签角度：`--label-angle`（泳道名默认值 **90°**，从下往上读）、`--marker-label-angle`（marker 标签默认值 **0°**），
+或 `lanes.json` / `markers.json` 里每项的 `angle`（度，逆时针；90 = 从下往上读；显式 0 = 水平，不会被当成缺省）。
+派生阶段不需要角度参数：它从文档读。
 已有同名 `fig.vectorcraft` 时 `canvas init-canvas` 拒绝覆盖（不建 `.bak`）；`canvas img-to-crop` 要求文档已在标签页里打开，
 会先把标签页里的未存改动存盘再写入。各阶段发现没有实质变化时不写盘（重复跑同一个阶段是 0 个改动）。
 

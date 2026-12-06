@@ -253,9 +253,14 @@ def peak_auto(raw, marker_lane):
 
 
 def ask_names(model):
-    """打印还没有名字（标签是 "?"）的泳道号，提示 agent 去问用户。"""
+    """打印还没有名字（标签是 "?"）的泳道号，提示 agent 去问用户。
+
+    Marker 道默认不标泳道名，未命名不算「还差个名字」，不在这里催。
+    """
+    ml = model.get("marker_lane")
     missing = [i for i, n in enumerate(model["meta"].get("lane_names") or [], 1)
-               if n is None and i <= len(model["lanes"]) and not model["lanes"][i - 1]["trimmed"]]
+               if n is None and i <= len(model["lanes"]) and not model["lanes"][i - 1]["trimmed"]
+               and i != ml]
     if missing:
         print("[?] 泳道 %s 还没有名字（标签是 \"?\"）—— 问用户，再改那几个标签的文字" % missing)
 

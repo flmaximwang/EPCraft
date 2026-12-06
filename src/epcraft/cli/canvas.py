@@ -101,8 +101,10 @@ def add_commands(sub, probe=None):
     pn.add_argument("--lanes", help="泳道名配置 JSON")
     pn.add_argument("--trim-lanes", help="不进 Figure 的泳道号，如 1,15")
     pn.add_argument("--profiles", choices=("stack", "strips"), default=None, help="Profiles 版式")
-    pn.add_argument("--label-angle", type=float, default=None, help="泳道名角度（度）")
-    pn.add_argument("--marker-label-angle", type=float, default=None, help="marker 标签角度（度）")
+    pn.add_argument("--label-angle", type=float, default=None,
+                    help="泳道名角度（逆时针度，默认 90 = 从下往上读）")
+    pn.add_argument("--marker-label-angle", type=float, default=None,
+                    help="marker 标签角度（逆时针度，默认 0）")
     pn.add_argument("--lane", type=int, dest="lane", metavar="N", help="marker 泳道号（marker-band-detect 用）")
     pn.add_argument("--reset-peaks", nargs="*", type=int, default=None, metavar="N",
                     help="sample-band-detect：清掉这些道的样品带 override（给空 = 全部）")
@@ -145,8 +147,10 @@ def add_commands(sub, probe=None):
     p.add_argument("--trim-lanes", help="不进 Figure 的泳道号，如 1,14-15")
     p.add_argument("--profiles", choices=("stack", "strips"), default=None,
                    help="Profiles 版式（缺省用 ep-meta.profiles_layout，默认 stack）")
-    p.add_argument("--label-angle", type=float, default=None, help="泳道名角度（度）")
-    p.add_argument("--marker-label-angle", type=float, default=None, help="marker 标签角度（度）")
+    p.add_argument("--label-angle", type=float, default=None,
+                   help="泳道名角度（逆时针度，默认 90 = 从下往上读）")
+    p.add_argument("--marker-label-angle", type=float, default=None,
+                   help="marker 标签角度（逆时针度，默认 0）")
     p = _doc_stage(cvs, "lanes-to-transform", "对 02 - Lanes 分段单应拉直并生成 03 - Transformation",
                    stages.cmd_lanes_to_transform, dpi=False)
     p.add_argument("--target-heights-cm", default=None, metavar="Y1,…,YK",
@@ -222,8 +226,10 @@ def add_commands(sub, probe=None):
     p.add_argument("--label", action="append", metavar="N=TEXT", help="单改一条泳道名，可重复：--label 9=M")
     p.add_argument("--shift-labels", type=int, default=0, metavar="K",
                    help="泳道名整体右移 K 格（负数左移）；先移，再套 --lanes / --labels / --label")
-    p.add_argument("--label-angle", type=float, default=None, help="泳道名角度（度）")
-    p.add_argument("--marker-label-angle", type=float, default=None, help="marker 标签角度（度）")
+    p.add_argument("--label-angle", type=float, default=None,
+                   help="泳道名角度（逆时针度，默认 90 = 从下往上读）")
+    p.add_argument("--marker-label-angle", type=float, default=None,
+                   help="marker 标签角度（逆时针度，默认 0）")
     _port(p)
     p.set_defaults(func=stages.cmd_lane_label)
 

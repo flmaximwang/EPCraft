@@ -43,6 +43,10 @@ PAD_CM = 0.17            # 文字越界之外再留的白（旧口径 margin × 
 SPLICE_GAP_CM = 0.15     # 不连续的保留段之间留白（拼缝披露，gel-prior §6b；与 --splice-gap-cm 默认一致）
 LANE_SIZE, LANE_GAP_PT = 8.0, 4.0
 MARKER_SIZE, MARKER_GAP_PT = 8.0, 4.0
+# 标签的默认角度（度，逆时针）：泳道名默认 90°（从下往上读，与 text_layout / vc.file 的约定一致），
+# 分子量标签（label band <MW>）留在水平 0°。显式 0.0 是合法值，读取时必须用 `is not None` 判断。
+DEFAULT_LANE_LABEL_ANGLE = 90.0
+DEFAULT_MARKER_LABEL_ANGLE = 0.0
 CAP = TEXT_CAP           # Arial 大写字高 / 字号（text_layout.CAP 的别名，测试与排字用）
 BOARD_GAP = wlayout.BOARD_GAP   # 画板之间的间隔（pt，与 layout.BOARD_GAP 统一为 36.0）
 GREY = (0.6, 0.6, 0.6)
@@ -275,19 +279,28 @@ def targets(model, report, gel_key, gel_px, wb, labels=None, layout=None, measur
     meta = model["meta"]
     names = meta.get("lane_names") or []
     defaults = meta.get("label_angle") or {}
-    lane_default = float(defaults.get("lane", 0.0) or 0.0)
-    marker_default = float(defaults.get("marker", 0.0) or 0.0)
+    # 显式 0.0 是合法角度，不能被 `or` 当成「没设」；只在键缺失/为 None 时用默认值
+    lane_default = defaults.get("lane")
+    lane_default = float(DEFAULT_LANE_LABEL_ANGLE if lane_default is None else lane_default)
+    marker_default = defaults.get("marker")
+    marker_default = float(DEFAULT_MARKER_LABEL_ANGLE if marker_default is None else marker_default)
     lane_angles = meta.get("lane_angles") or []
+    ml = model["marker_lane"]
     lane_items = []                                      # {name, text, size, angle, x_cm, box}
     for i in kept:
         nm = "label lane %d" % i
         cur = labels.get(nm)
+        if cur is not None and cur["text"] == "":
+            continue                                     # 被显式清空的标签 = 没有名字（sync 顺手删掉空对象）
         if cur is not None:
             text, size = cur["text"], cur["size"]
         else:
             default = names[i - 1] if i - 1 < len(names) else None
             if default == "":
                 continue                                 # 空道：不写名字（与 lanes.json 的 "" 同义）
+            if default is None and i == ml:
+                # Marker 道默认不标泳道名：用户显式起名（或文档里已有该标签）才画，否则连 "?" 都不出
+                continue
             text, size = (UNNAMED if default is None else default), LANE_SIZE
         # ep-meta 用 None 表示「这条泳道没有单独的角度，跟全局」；0 是显式角度，不能当成空值
         stored_angle = lane_angles[i - 1] if i - 1 < len(lane_angles) else None
@@ -297,7 +310,6 @@ def targets(model, report, gel_key, gel_px, wb, labels=None, layout=None, measur
                            "justify": "Center",
                            "box": box_offsets(measure_fn(text, size)[0], size, angle, "Center")})
 
-    ml = model["marker_lane"]
     marker_items = []                                    # {name, text, size, angle, y_cm, rgb}
     if not lanes[ml - 1]["trimmed"]:
         by_mw = {b["mw"]: b["y_cm"] for b in model["bands"]}
@@ -653,7 +665,8 @@ def _meta_angles(model, tg):
     meta = model["meta"]
     specs = {sp["name"]: sp for sp in tg["specs"] if sp["layer"] == "labels"}
     old = meta.get("lane_angles") or []
-    default_lane = float((meta.get("label_angle") or {}).get("lane", 0.0) or 0.0)
+    default_lane = (meta.get("label_angle") or {}).get("lane")
+    default_lane = float(DEFAULT_LANE_LABEL_ANGLE if default_lane is None else default_lane)
     default_norm = window_deg(default_lane)
     idx = [int(k.split()[-1]) for k in specs if k.startswith("label lane ")]
     n = max(idx + [len(old)])

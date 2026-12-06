@@ -572,6 +572,16 @@ class _FakeVC:
         vc_file.lay_children(lay).append(copy)
         return {"ids": [copy["id"]]}
 
+    def _c_object_rotate(self, p):
+        """`object.rotate`：绕 origin 转 angle 度（新建带角度的标签会走这条，例如默认 90° 的泳道名）。"""
+        ox, oy = (float(v) for v in p["origin"])
+        # 绕 (ox, oy) 转 = T(ox,oy) ∘ R ∘ T(-ox,-oy)：先平移到原点、旋转、再移回去
+        rot = sync_exec._compose(vc_file.rot_xf(ox, oy, float(p["angle"])), (1.0, 0.0, 0.0, 1.0, -ox, -oy))
+        for nid in p["ids"]:
+            node = self._find(nid)
+            node["kind"]["xf"] = list(sync_exec._compose(rot, node["kind"]["xf"]))
+        return None
+
     def _c_object_clippingMask_make(self, p):
         """`object.clippingMask.make`：矩形路径 + 图片 → 一个 clip 组（Figure 的胶段就是这个）。"""
         content, mask = [n for _lay, n in vc_file.walk(self.doc["top"]["document"])
