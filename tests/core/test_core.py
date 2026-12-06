@@ -1787,8 +1787,8 @@ def run():
     # 122) 样品带刻度（ep-xfu.2，spec §4.2/§4.4 + five-canvas §2）：render 的刻度都在 sample bands 图层
     #      （紧挨 analysis 上面、解锁、不打印）、名字 peak n.k（k = 道内自上而下）、绿色 0.5 pt、位置在
     #      03 - Transformation 的拉直图上、仍以道中心 ±0.08 cm；marker 道没有刻度；analysis 层 = tag n
-    #      + t-tag n（03 上的泳道号）+ 每道两条 edge n.k 起止边辅助线（没有 window 层了）。
-    #      add_workbench 的 peaks 入口同样按新图层与新名字写。
+    #      + t-tag n（03 上的泳道号）+ 每道每个锚点一条 edge n.k 参考线（这个 2 锚点 fixture 就是
+    #      首 / 末两条；没有 window 层了）。add_workbench 的 peaks 入口同样按新图层与新名字写。
     L5 = {l["name"]: l for l in d5["layers"]}
     lay_names5 = [l["name"] for l in d5["layers"]]
     assert lay_names5.index("sample bands") == lay_names5.index("analysis") + 1, lay_names5

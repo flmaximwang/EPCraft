@@ -22,7 +22,7 @@ BOARDS = ("Crop", "Lanes", "Transformation", "Figure", "Profiles")
 | # | Artboard Name | Purpose |
 |---|---|---|
 | `01` | `Crop` | Raw gel photo preview (`photo`) + editable 4-corner crop frame (`crop`) |
-| `02` | `Lanes` | Cropped gel (`gel`) + shared separator polylines (`lanes`) + top/bottom boundary guides (`edge n.1`, `edge n.2`) + lane numbers (`tag n`) + `trimmed` marks |
+| `02` | `Lanes` | Cropped gel (`gel`) + shared separator polylines (`lanes`) + per-anchor boundary guides (`edge n.1` … `edge n.K`) + lane numbers (`tag n`) + `trimmed` marks |
 | `03` | `Transformation` | Rectified full-gel image (`transformed`) aligned to flat horizontal `[0, Y_bot]` + `marker bands` (`band <MW>`) + `sample bands` (`peak n.k`) + rectified lane tags |
 | `04` | `Figure` | Publication-ready kept-lane strips (`gel seg k`, rectangular clips from `03 - Transformation`) + `labels` (`label lane n`, `label band <MW>`) |
 | `05` | `Profiles` | Per-lane intensity profiles (`stack` or `strips`), MW calibration ticks, and band markers |
@@ -50,7 +50,7 @@ Any stage that resizes an artboard (`img-to-crop`, `crop-to-lanes`, `lanes-to-tr
 | `gel` | `02 - Lanes` & `04 - Figure` | `True / True / True` | `"gel"` on `02 - Lanes`; `"gel seg k"` rectangular clip groups on `04 - Figure` | No |
 | `lanes` | `02 - Lanes` | `False / True / False` | $n+1$ shared open polylines `"lane"` (no `live` shape, $\ge 2$ anchors, $y$ strictly increasing) | Move / add / delete anchors & lines |
 | `trimmed` | `02 - Lanes` | `False / True / False` | Short horizontal `"trim"` marks above trimmed lanes | Draw / delete |
-| `analysis` | `02 - Lanes` & `03 - Transformation` | `False / True / True` | On `02 - Lanes`: `"tag n"`, `"edge n.1"` (top boundary connecting `L[0]→R[0]`), `"edge n.2"` (bottom boundary connecting `L[-1]→R[-1]`). On `03 - Transformation`: `"t-tag n"` lane numbers & optional faint lane dividers `"t-sep k"` | No (rebuilt on `lane-label` & `lanes-to-transform`) |
+| `analysis` | `02 - Lanes` & `03 - Transformation` | `False / True / True` | On `02 - Lanes`: `"tag n"`, `"edge n.k"` (one pale guide per anchor pair, joining the k-th anchors of the lane's two separators; `K = 2` is the old top/bottom pair). On `03 - Transformation`: `"t-tag n"` lane numbers & optional faint lane dividers `"t-sep k"` | No (rebuilt on `lane-label` & `lanes-to-transform`) |
 | `transformed` | `03 - Transformation` | `False / True / True` | Single rectified PNG `"transformed gel"` ($W_{\text{out}} \times H_{\text{out}}$) | No (rebuilt on `lanes-to-transform`) |
 | `marker bands` | `03 - Transformation` | `False / True / False` | Horizontal `"band <MW>"` lines spanning the rectified Marker lane | Move / delete / rename |
 | `sample bands` | `03 - Transformation` | `False / True / False` | Horizontal `"peak n.k"` ticks in rectified sample lanes | Move / add / delete |
@@ -193,12 +193,12 @@ Clean break — old `workbench` stage/subcommand names are replaced (no compatib
 - `epcraft canvas init-canvas DOC [--dpi]` — creates the 5 empty artboards in the 4-vertical + 1-right layout + all layers + empty `ep-meta`.
 - `epcraft canvas img-to-crop IMAGE --doc DOC ...` — places photo preview on `01 - Crop`.
 - `epcraft crop detect DOC ...` / `epcraft crop probe ...` — detects / edits crop frame on `01 - Crop`.
-- `epcraft canvas crop-to-lanes DOC ...` — crops gel face to `02 - Lanes`, seeds $n+1$ anchor polylines (`lanes`), `tag n` and `edge n.1`/`edge n.2` (`analysis`).
-- `epcraft lanes lane-position DOC [--mode auto|manual] [--positions ...] [--move ...] [--line ...]` — edits separators on `02 - Lanes` and refreshes `edge n.1`/`edge n.2`.
-- `epcraft lanes lane-label DOC [--lanes ...] [--trim-lanes ...] [--label-angle ...] [--shift-labels ...] [--label ...]` — updates lane names, `trimmed` marks, `tag n`, and `edge n.1`/`edge n.2` on `02 - Lanes`.
+- `epcraft canvas crop-to-lanes DOC ...` — crops gel face to `02 - Lanes`, seeds $n+1$ anchor polylines (`lanes`), `tag n` and `edge n.k` (`analysis`).
+- `epcraft lanes lane-position DOC [--mode auto|manual] [--positions ...] [--move ...] [--line ...]` — edits separators on `02 - Lanes` and refreshes `edge n.k`.
+- `epcraft lanes lane-label DOC [--lanes ...] [--trim-lanes ...] [--label-angle ...] [--shift-labels ...] [--label ...]` — updates lane names, `trimmed` marks, `tag n`, and `edge n.k` on `02 - Lanes`.
 - `epcraft canvas lanes-to-transform DOC [--dpi] [--port]` —
   1. Reads live `02 - Lanes` geometry (`lanes`, `trimmed`, `gel` PNG) and validates separators.
-  2. Refreshes `analysis` layer on `02 - Lanes` (`tag n`, `edge n.1`, `edge n.2` connecting first/last anchors of every lane's separators) so the pre-transform top and bottom boundaries are always visually up to date.
+  2. Refreshes `analysis` layer on `02 - Lanes` (`tag n`, `edge n.k` joining the k-th anchor pairs of every lane's separators — every anchor gets a guide, and `K = 2` is the old top/bottom pair) so the pre-transform boundaries are always visually up to date.
   3. Runs piecewise-quad 3×3 homography rectification (`warp.rectify_gel_rgb`) producing a single deterministic PNG `"transformed gel"` ($W_{\text{out}} \times H_{\text{out}}$) and writes it to `03 - Transformation` (`transformed` layer), along with `"t-tag n"` in `analysis`.
   4. Persists `transform` metadata in `ep-meta` (`ref_span_cm: [Y_top, Y_bot]`, `lane_widths_cm`, `out_size_cm: [W_out, H_out]`, `warped_lanes`, `blob_key`).
   5. Idempotent: if `blob_key` and `analysis` guides match, emits 0 ops.
@@ -226,7 +226,7 @@ Clean break — old `workbench` stage/subcommand names are replaced (no compatib
    - Degenerate / concave quad raises `WorkbenchError`.
 2. **Five-canvas layout & transitions (`tests/cli/test_pipeline.py`, `tests/cli/test_workflow.py`, `tests/core/test_core.py`):**
    - `init-canvas` creates `("Crop", "Lanes", "Transformation", "Figure", "Profiles")` in 4-vertical + 1-right layout with zero overlap.
-   - `lanes-to-transform` updates `edge n.1`/`edge n.2` on `02 - Lanes` AND writes `"transformed gel"` on `03 - Transformation`; second run is a 0-op no-op.
+   - `lanes-to-transform` updates `edge n.k` on `02 - Lanes` AND writes `"transformed gel"` on `03 - Transformation`; second run is a 0-op no-op.
    - `marker-band-detect` and `sample-band-detect` place horizontal lines on `03 - Transformation`.
    - `transform-to-figure` clips directly from `"transformed gel"` without calling `profiles.analyze()`.
    - `transform-to-profile` writes `05 - Profiles` and `<stem>.mw.json` with `area_factor` and `warped` flags; `dens measure` passes mass conservation and disclosure checks.

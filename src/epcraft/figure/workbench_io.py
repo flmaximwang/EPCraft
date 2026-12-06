@@ -20,7 +20,8 @@
      "sample_bands": [{"lane": n, "y_cm"}]}          # 有 sample bands 图层时才出现
 
 **没有全局积分窗**（version 2 起，spec `curved-lane-rectification.md` §2.2）：每条泳道的分析范围由它
-左右折线的**首 / 末锚点**自己给出 —— 顶边 = 左 / 右首锚点的连线，底边 = 末锚点连线。折线保留**全部**
+左右折线的**所有锚点**自己给出 —— 两侧锚点数相同则逐对连接（2 点即顶边 = 首锚点连线、底边 = 末锚点连线）；
+不同则按归一化纵向站位并集补点，任何锚点都不落单。折线保留**全部**
 锚点：2 个锚点 = 一条直边（矩形 / 梯形），3 个及以上 = 曲边（凝胶 smile / 边缘卷曲）；两侧锚点数
 可以不同（各按 y 递增取值，再按归一化纵向进度配对）。
 
@@ -598,7 +599,7 @@ def plan_import(document, model, data):
     """(ops, 新 ep-meta, 摘要行, 警告行)。纯函数；planning 完之后才允许碰文档。"""
     ops, lines, warns = list(workbench.legacy_window_ops(document)), [], []
     if ops:
-        lines.append("旧版本的 window 图层（两条橙色横线）已退休：一道的起止边现在就是它两条分隔线的首 / 末锚点")
+        lines.append("旧版本的 window 图层（两条橙色横线）已退休：一道的参考线现在就是它两条分隔线对应锚点的连线")
     # 分隔线相交 = 没法画成泳道：导出的数据先自检一次，错误的话在产生任何 op 之前就抛（什么都不改）
     seps = _lane_separators(data["lanes"])
     crossings = workbench._separator_crossings(seps)

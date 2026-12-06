@@ -1770,6 +1770,61 @@ def check_edge_specs_and_fresh_plan_sync():
     _assert_plan_idempotent(doc, model, g["report"], what="刚 render 的文档")
 
 
+def _model_rect_three():
+    """Golden rectangle with a midpoint inserted into every side: 3 anchors, still straight."""
+    m = _model_rect()
+    H = float(m["gel"]["height_cm"])
+    lanes = []
+    for ln in m["lanes"]:
+        sides = []
+        for key in ("left_points", "right_points"):
+            pts = [[float(x), float(y)] for x, y in ln[key]]
+            if len(pts) == 2:
+                pts.insert(1, [(pts[0][0] + pts[1][0]) / 2.0, H / 2.0])
+            sides.append(pts)
+        lanes.append(_lane(sides[0], sides[1], trimmed=ln.get("trimmed", False)))
+    m["lanes"] = lanes
+    return _tops(m)
+
+
+def check_multi_anchor_edge_specs_and_plan_sync():
+    """ep-e42: every anchor gets an `edge i.k` guide, and a fresh 3-anchor document re-plans empty.
+
+    With the window layer gone the guides are the only place the user sees where each slice
+    boundary is; only the first / last anchors used to be joined, which left the middle of a
+    curved (K >= 3) lane without a guide."""
+    g = _golden()
+    png = base64.b64decode(g["png1_b64"])
+    model = _model_rect_three()
+    n = len(model["lanes"])
+    assert all(len(_pts(ln, "left")) == 3 and len(_pts(ln, "right")) == 3
+               for ln in model["lanes"]), [len(_pts(ln, "left")) for ln in model["lanes"]]
+
+    specs = workbench.edge_specs(model, 0.0, 0.0)
+    assert len(specs) == 3 * n, len(specs)
+    assert [sp["name"] for sp in specs] == \
+        ["edge %d.%d" % (i, k) for i in range(1, n + 1) for k in (1, 2, 3)], specs
+
+    doc, _d = _fig_for(model, g["report"], png)
+    lay = vc_file.layer_by_name(doc, "analysis")
+    assert lay is not None, "Figure 文档没有 analysis 图层"
+    lines = [x for x in vc_file.lay_children(lay) if x["kind"].get("type") == "path"]
+    assert len(lines) == 3 * n, [x.get("name") for x in lines]
+    by_name = {x.get("name"): vc_file.line_ends(x) for x in lines}
+    wb_gel = [x for x in vc_file.lay_children(vc_file.layer_by_name(doc, "gel"))
+              if x["kind"].get("type") == "image" and x.get("name") == "gel"][0]
+    gx, gy = wb_gel["kind"]["xf"][4], wb_gel["kind"]["xf"][5]
+    for i, ln in enumerate(model["lanes"], 1):
+        for k in range(3):
+            got = by_name["edge %d.%d" % (i, k + 1)]
+            lp, rp = _pts(ln, "left")[k], _pts(ln, "right")[k]
+            want = ((gx + lp[0] * PT, gy + lp[1] * PT),
+                    (gx + rp[0] * PT, gy + rp[1] * PT))
+            for gp, wp in zip(got, want):
+                assert _near(gp[0], wp[0]) and _near(gp[1], wp[1]), (i, k, got, want)
+    _assert_plan_idempotent(doc, model, g["report"], what="3 锚点文档")
+
+
 CHECKS = (
     check_rect_readback_is_unchanged,
     check_slant_readback_keeps_both_ends,
@@ -1799,6 +1854,7 @@ CHECKS = (
     check_third_anchor_reads_back_warped,
     check_folded_separator_is_refused,
     check_edge_specs_and_fresh_plan_sync,
+    check_multi_anchor_edge_specs_and_plan_sync,
 )
 
 

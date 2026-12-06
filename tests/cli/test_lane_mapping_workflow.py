@@ -957,3 +957,187 @@ def run():
 
 if __name__ == "__main__":
     print("test_lane_mapping_workflow %d 项通过" % run())
+
+
+# ---------------------------------------------------------------- ep-e42: 每锚点 edge 参考线
+
+def _edge_map(document_json):
+    """`analysis` 层所有 `edge i.k` → (左端点, 右端点)，按名字索引。"""
+    out = {}
+    for node in _layer_children(document_json, "analysis"):
+        name = node.get("name") or ""
+        if not name.startswith("edge "):
+            continue
+        assert node["kind"]["type"] == "path", node
+        a, b = vc_file.line_ends(node)
+        out[name] = (a, b)
+    return out
+
+
+def _assert_edge_guides_cover_all_anchors(document_json, k_expected):
+    """每道 K 条 `edge i.k`，第 k 条精确连接左右分隔线的第 k 个锚点（pt 坐标，容差 0.02）。"""
+    seps = _seps(document_json)
+    lanes = len(seps) - 1
+    edges = _edge_map(document_json)
+    assert sorted(edges) == sorted("edge %d.%d" % (i, k)
+                                   for i in range(1, lanes + 1)
+                                   for k in range(1, k_expected + 1)), sorted(edges)
+    for i in range(1, lanes + 1):
+        left, right = seps[i - 1], seps[i]
+        assert len(left) == len(right) == k_expected, (i, len(left), len(right))
+        for k in range(k_expected):
+            a, b = edges["edge %d.%d" % (i, k + 1)]
+            assert abs(a[0] - left[k][0]) < 0.02 and abs(a[1] - left[k][1]) < 0.02, \
+                (i, k, a, left[k])
+            assert abs(b[0] - right[k][0]) < 0.02 and abs(b[1] - right[k][1]) < 0.02, \
+                (i, k, b, right[k])
+
+
+def test_new_document_edge_guides_cover_every_anchor():
+    """新建 K=3 文档：每道 3 条 edge，中间锚点不再缺席。"""
+    with tempfile.TemporaryDirectory() as directory:
+        root = Path(directory)
+        doc, _photo, _preset, _tabs = _scene(root)
+        top, _blobs = vc_file.read(doc)
+        document_json = top["document"]
+        seps = _seps(document_json)
+        assert len(seps) == len(LANES) + 1
+        assert all(len(sep) == 3 for sep in seps), [len(sep) for sep in seps]
+        _assert_edge_guides_cover_all_anchors(document_json, 3)
+
+
+def test_lane_position_rewrites_edge_guides_for_every_anchor_idempotently():
+    with tempfile.TemporaryDirectory() as directory:
+        root = Path(directory)
+        doc, _photo, _preset, _tabs = _scene(root)
+        top, _blobs = vc_file.read(doc)
+        transform_before = _transform_state(top["document"])
+
+        out = _run_cli("lanes", "lane-position", doc, "--mode", "manual",
+                       "--anchor-count", "5")
+        assert "K = 5" in out, out
+        top, _blobs = vc_file.read(doc)
+        document_json = top["document"]
+        assert all(len(sep) == 5 for sep in _seps(document_json))
+        _assert_edge_guides_cover_all_anchors(document_json, 5)
+        assert _transform_state(document_json) == transform_before
+
+        once = doc.read_bytes()
+        again = _run_cli("lanes", "lane-position", doc, "--mode", "manual",
+                        "--anchor-count", "5")
+        assert "0 个改动" in again, again
+        assert doc.read_bytes() == once, "同参数重跑必须逐字节不变"
+
+
+def test_add_target_extends_edge_guides_and_rerun_is_idempotent():
+    with tempfile.TemporaryDirectory() as directory:
+        root = Path(directory)
+        doc, _photo, preset, _tabs = _scene(root)
+        top, _blobs = vc_file.read(doc)
+        transform_before = _transform_state(top["document"])
+
+        out = _run_cli("lanes", "add-target", doc, "--y", "2.5")
+        assert "K = 3 → 4" in out, out
+        top, _blobs = vc_file.read(doc)
+        document_json = top["document"]
+        assert all(len(sep) == 4 for sep in _seps(document_json))
+        _assert_edge_guides_cover_all_anchors(document_json, 4)
+        assert _transform_state(document_json) == transform_before
+
+        once = doc.read_bytes()
+        again = _run_cli("canvas", "crop-to-lanes", doc, "--gel-size", preset)
+        assert "0 个改动" in again, again
+        assert doc.read_bytes() == once, "幂等重跑不应写文件"
+
+
+def test_snap_anchors_rewrites_edge_guides_after_moving_one_anchor():
+    with tempfile.TemporaryDirectory() as directory:
+        root = Path(directory)
+        doc, _photo, _preset, _tabs = _scene(root)
+        top, blobs = vc_file.read(doc)
+        document_json = top["document"]
+        _drag_target(document_json, 2, 0.3)          # 目标 2 下移 0.3 cm
+        vc_file.write({"top": top, "blobs": blobs}, str(doc))
+        top, _blobs = vc_file.read(doc)
+        transform_before = _transform_state(top["document"])
+
+        out = _run_cli("lanes", "snap-anchors", doc, "--targets", "2")
+        assert "第 2 行" in out, out
+        top, _blobs = vc_file.read(doc)
+        document_json = top["document"]
+        seps = _seps(document_json)
+        assert all(len(sep) == 3 for sep in seps)
+        _assert_edge_guides_cover_all_anchors(document_json, 3)
+        assert _transform_state(document_json) == transform_before
+
+        once = doc.read_bytes()
+        again = _run_cli("lanes", "snap-anchors", doc, "--targets", "2")
+        assert "0 个改动" in again, again
+        assert doc.read_bytes() == once, "幂等重跑不应写文件"
+
+
+def test_rebuild_lane_anchors_writes_edge_guides_for_the_new_anchors():
+    """旧工程 2 锚点 → crop-to-lanes --rebuild-lane-anchors 重采样成 3 锚点，edge 同步为 3 条。"""
+    with tempfile.TemporaryDirectory() as directory:
+        root = Path(directory)
+        doc, _photo, preset, _tabs = _scene(root)
+        legacy = root / "legacy.vectorcraft"
+        _make_legacy(doc, legacy)
+        top, _blobs = vc_file.read(legacy)
+        assert all(len(sep) == 2 for sep in _seps(top["document"]))
+        transform_before = _transform_state(top["document"])
+
+        _run_cli("canvas", "crop-to-lanes", legacy, "--gel-size", preset,
+                 "--rebuild-lane-anchors")
+        top, _blobs = vc_file.read(legacy)
+        document_json = top["document"]
+        assert all(len(sep) == 3 for sep in _seps(document_json))
+        _assert_edge_guides_cover_all_anchors(document_json, 3)
+        assert _transform_state(document_json) == transform_before
+
+        once = legacy.read_bytes()
+        again = _run_cli("canvas", "crop-to-lanes", legacy, "--gel-size", preset)
+        assert "0 个改动" in again, again
+        assert legacy.read_bytes() == once, "迁移后普通重跑必须逐字节不变"
+
+
+def test_asymmetric_anchors_leave_no_anchor_without_an_edge_guide():
+    """旧工程左 3 右 2（无 lane_mapping）：按站位并集出 3 条，3 个锚点全部连出参考线。"""
+    with tempfile.TemporaryDirectory() as directory:
+        root = Path(directory)
+        doc, _photo, _preset, _tabs = _scene(root)
+        legacy = root / "legacy.vectorcraft"
+        _make_legacy(doc, legacy)                    # 所有分隔线压回 2 锚点、删 lane_mapping
+        top, blobs = vc_file.read(legacy)
+        document_json = top["document"]
+        sep = vc_file.lay_children(vc_file.layer_by_name(document_json, "lanes"))[1]
+        anchors = sep["kind"]["path"]["subpaths"][0]["anchors"]
+        (x0, y0), (x1, y1) = anchors[0]["p"], anchors[-1]["p"]
+        mid = {"p": [float(x0), (float(y0) + float(y1)) / 2.0], "in": [0.0, 0.0], "out": [0.0, 0.0]}
+        anchors.insert(1, mid)                       # 中间那条分隔线 3 锚点，其它仍是 2
+        vc_file.write({"top": top, "blobs": blobs}, str(legacy))
+
+        out = _run_cli("lanes", "lane-position", legacy, "--mode", "manual")
+        assert "0 个改动" not in out, out
+        top, _blobs = vc_file.read(legacy)
+        document_json = top["document"]
+        seps = _seps(document_json)
+        assert len(seps[1]) == 3 and len(seps[0]) == 2 and len(seps[2]) == 2, \
+            [len(s) for s in seps]
+        edges = _edge_map(document_json)
+        # 左 2 右 3 的第一道、左 3 右 2 的第二道都出 3 条；第三道 2/2 出 2 条
+        assert len([n for n in edges if n.startswith("edge 1.")]) == 3, sorted(edges)
+        assert len([n for n in edges if n.startswith("edge 2.")]) == 3, sorted(edges)
+        assert len([n for n in edges if n.startswith("edge 3.")]) == 2, sorted(edges)
+        for i in (1, 2):
+            sides = set()
+            for name, (a, b) in edges.items():
+                if name.startswith("edge %d." % i):
+                    sides.add((round(a[0], 3), round(a[1], 3)))
+                    sides.add((round(b[0], 3), round(b[1], 3)))
+            for anchor in seps[i - 1]:
+                want = (round(anchor[0], 3), round(anchor[1], 3))
+                assert want in sides, (i, "左锚点落单", want, sides)
+            for anchor in seps[i]:
+                want = (round(anchor[0], 3), round(anchor[1], 3))
+                assert want in sides, (i, "右锚点落单", want, sides)

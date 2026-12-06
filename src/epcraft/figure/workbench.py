@@ -13,10 +13,10 @@
                                                              （0 条线时取 ep-meta 记的那个）
      "meta":   {...}}                                        ep-meta 文字对象里的运行元数据
 
-**没有全局积分窗**（2026-12 起，spec `curved-lane-rectification.md` §2）：每条泳道的起止边由它左右
-两条分隔线的**首 / 末锚点**直接给出 —— 顶边 = left_points[0] → right_points[0]，底边 = 末锚点连线。
-用户想改某一道的分析范围就把那条分隔线的首 / 末锚点拖到新位置；相邻泳道共用的分隔线被拖动时，
-两边一起变（这正是胶面真实变形的样子）。`left_cm` / `right_cm` 只是 left/right_points[0] 的 x
+**没有全局积分窗**（2026-12 起，spec `curved-lane-rectification.md` §2）：每条泳道的 analysis 参考线由它
+左右两条分隔线的**所有锚点**给出 —— 两侧锚点数相同则逐对连接（2 点即顶边 left_points[0] → right_points[0]、
+底边末锚点连线）；不同则按归一化纵向站位并集补点，任何锚点都不落单。用户想改某一道的分析范围就把那条
+分隔线的锚点拖到新位置；相邻泳道共用的分隔线被拖动时，两边一起变（这正是胶面真实变形的样子）。`left_cm` / `right_cm` 只是 left/right_points[0] 的 x
 （版式、拼缝、标签都按胶顶那一行排），保留它们是为了让只关心顶行的调用方不必解包折线。
 
 `left_points` / `right_points` 都是 **≥ 2 个锚点的开放折线**（y 严格递增），两侧锚点数**不必相等**。
@@ -48,6 +48,7 @@ import re
 
 from ..gel import lane_mapping
 from ..gel import profiles
+from ..gel import warp
 from ..vc import file as vc_file
 from ..gel import wells as well_grid
 from ..config import as_entry
@@ -61,7 +62,7 @@ PT = vc_file.PT_PER_CM
 LAYERS = [
     ("gel", True, True, True, 0),
     ("transformed", False, True, True, 1),        # Transformation 画板：拉直后的整胶 PNG "transformed gel"
-    ("analysis", False, True, True, 5),           # 泳道号 tag n / t-tag n 与起止边 edge n.*
+    ("analysis", False, True, True, 5),           # 泳道号 tag n / t-tag n 与锚点参考线 edge n.*
     ("sample bands", False, True, False, 5),      # 样品带刻度 peak n.k：用户可删 / 拖 / 补（spec §7.5）
     ("lanes", False, True, False, 2),             # n+1 条纯锚点折线（无 live；y 递增；相邻泳道共用）
     ("trimmed", False, True, False, 6),
@@ -467,7 +468,7 @@ RETIRED_WINDOW = "window（旧，已废弃）"     # 改名后下次 sync 就找
 def legacy_window_ops(document):
     """旧文档的 `window` 层（两条橙色横线）→ 一条 retire 操作。
 
-    没有全局 window 之后，一道的起止边就是它两条分隔线的首 / 末锚点连起来的那一段
+    没有全局 window 之后，一道的参考线就是它两条分隔线对应锚点连起来的那一段
     （`edge_specs`），旧横线只会误导。第一次 sync / import 把线删掉、图层改名并隐藏；
     改名后 `legacy_window_ops` 再也找不到 `window`，所以这一步是幂等的。"""
     lay = vc_file.layer_by_name(document, LEGACY_WINDOW)
@@ -477,15 +478,30 @@ def legacy_window_ops(document):
              "kids": [n["id"] for n in vc_file.lay_children(lay)]}]
 
 
-def edge_specs(model, gx, gy, layer="analysis"):
-    """每道顶 / 底起止边的浅色辅助线规格（pt）。
+def edge_pairs(left, right):
+    """一道左右分隔线上成对的锚点（cm）：第 k 对就是第 k 条参考线的两端。
 
-    没有全局 `window` 层之后，这四条线就是用户看清「这一道从哪开始、到哪结束」的东西（spec §2.3）。
-    Workbench 的 render / lane-label 与 Figure 的 analysis 层都从这里取，几何只此一份。"""
+    两侧锚点数相同时（`target_rows` 模式与等锚点曲边泳道）按序号逐对连接，K = 2 即旧版的
+    「首 / 末锚点」；不同时（旧式非对称曲边泳道）按归一化纵向站位的并集取点 —— 与
+    `gel/warp.py` 的 `station_union` / `eval_side` 同口径，左右两侧每一个锚点的站位都在并集里，
+    因此没有锚点会落单。"""
+    if len(left) == len(right):
+        return list(zip(left, right))
+    return [(warp.eval_side(left, t), warp.eval_side(right, t))
+            for t in warp.station_union(left, right)]
+
+
+def edge_specs(model, gx, gy, layer="analysis"):
+    """每道**每一个锚点**的浅色横向参考线规格（pt）。
+
+    没有全局 `window` 层之后，这些线就是用户看清「这一道从哪开始、到哪结束、各切片边界在哪」的
+    东西（spec §2.3）。左右分隔线锚点数相同则逐对连接（K = 2 时即首 / 末锚点）；锚点数不同则按
+    归一化纵向站位并集补点，保证每个锚点都有参考线。Workbench 的 render / lane-label 与 Figure 的
+    analysis 层都从这里取，几何只此一份。"""
     out = []
     for i, ln in enumerate(model["lanes"], 1):
         left, right = side_points(ln, "left"), side_points(ln, "right")
-        for k, (a, b) in enumerate(((left[0], right[0]), (left[-1], right[-1])), 1):
+        for k, (a, b) in enumerate(edge_pairs(left, right), 1):
             out.append({"kind": "line", "layer": layer, "name": "edge %d.%d" % (i, k),
                         "a": [gx + a[0] * PT, gy + a[1] * PT],
                         "b": [gx + b[0] * PT, gy + b[1] * PT],

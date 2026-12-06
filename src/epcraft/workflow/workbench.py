@@ -402,7 +402,8 @@ def _migrate_lane_mapping(path, port, meta, patch, anchor_count):
 
     只动 `lanes` 图层的分隔线与 ep-meta（配置 patch + lane_mapping）；胶面图、拉直图、检带结果、
     版本字段一个都不碰，所以旧产物仍在（下游版本校验会提示过期，由 lanes-to-transform 重做）。
-    同时在 02 - Lanes 上同步 `lane targets` / 画板重排 / `lane target labels` 并转 guide。
+    同时在 02 - Lanes 上同步所有锚点的 `edge ` 参考线、`lane targets` / 画板重排 /
+    `lane target labels` 并转 guide。
     失败时什么都不写（校验先于落盘）。
     """
     patch = {key: value for key, value in patch.items()
@@ -425,8 +426,11 @@ def _migrate_lane_mapping(path, port, meta, patch, anchor_count):
     merged = dict(meta, **patch)
     merged["lane_mapping"] = mapping
     model = {"gel": {"width_cm": geo["width_cm"], "height_cm": geo["height_cm"]}, "meta": merged}
+    lanes = _lanes_from_seps(new_seps)
     gx, gy = geo["origin"]
     ops = _separator_ops(document, new_seps, gx, gy)
+    ops += _replace_prefix_ops(ctx, "analysis",
+                               wb.edge_specs(dict(model, lanes=lanes), gx, gy), ("edge ",))
     ops += _meta_ops(ctx, merged)
     ops += _lanes_reflow_ops(document, model, rows)
     ops += lane_targets.sync_target_ops(document, model, rows, gx=gx, gy=gy)
@@ -700,8 +704,9 @@ def _target_draft(document, model, explicit):
 def cmd_snap_anchors(args):
     """`epcraft lanes snap-anchors DOC --targets SPEC [--target-heights-cm …]`。
 
-    只把 `--targets` 点名的**第 j 个源锚点**沿修改前的原折线贴到目标行 `y_j`：其它锚点、
-    `trimmed` / `analysis`、`03 - Transformation` 与 `ep-meta.transform` 一个都不动。
+    只把 `--targets` 点名的**第 j 个源锚点**沿修改前的原折线贴到目标行 `y_j`：其它锚点 /
+    分隔线形状、`trimmed`、`03 - Transformation` 与 `ep-meta.transform` 一个都不动；
+    `analysis` 层只按新锚点刷新 `edge ` 参考线（`tag ` / `t-tag ` 不碰）。
     校验全部先于落盘（源 y 严格递增、胶面边界、切片宽度、相交、四边形非退化）。
     """
     path = wdoc.require_path(args.doc, "lanes snap-anchors")
@@ -754,6 +759,8 @@ def cmd_snap_anchors(args):
     ops = _lanes_reflow_ops(document, next_model, rows)
     ops += lane_targets.standardize_ops(document, next_model, draft)
     ops += _separator_ops(document, new_seps, gx, gy)
+    ops += _replace_prefix_ops(ctx, "analysis",
+                               wb.edge_specs(next_model, gx, gy), ("edge ",))
     patch = {"prev_centres_cm": [round((ln["left_cm"] + ln["right_cm"]) / 2.0, 4) for ln in lanes],
              "lane_geometry": {"edges": [[round(sep[0][0], 4), round(sep[-1][0], 4)]
                                          for sep in new_seps]}}
@@ -776,7 +783,9 @@ def cmd_snap_anchors(args):
 
 
 def cmd_add_target(args):
-    """`epcraft lanes add-target DOC [--y Y[,Y2…]]`：插入新目标行而不重采样已有源锚点。"""
+    """`epcraft lanes add-target DOC [--y Y[,Y2…]]`：插入新目标行而不重采样已有源锚点。
+
+    新增锚点后同步重采样分隔线、目标行与 `analysis` 层的 `edge ` 参考线（所有锚点）。"""
     path = wdoc.require_path(args.doc, "lanes add-target")
     port = int(getattr(args, "port", vc_control.DEFAULT_PORT))
     ctx = live(path, port)
@@ -838,6 +847,8 @@ def cmd_add_target(args):
     ops += lane_targets.sync_target_ops(document, next_model, rows, gx=gx, gy=gy,
                                         prune_extra=True)
     ops += _separator_ops(document, new_seps, gx, gy)
+    ops += _replace_prefix_ops(ctx, "analysis",
+                               wb.edge_specs(next_model, gx, gy), ("edge ",))
     patch = {"prev_centres_cm": [round((ln["left_cm"] + ln["right_cm"]) / 2.0, 4) for ln in lanes],
              "lane_geometry": {"edges": [[round(sep[0][0], 4), round(sep[-1][0], 4)]
                                          for sep in new_seps]},
@@ -1026,12 +1037,14 @@ def _k_sep(sep, k, xt=None, xb=None):
 
 
 def cmd_lane_position(args):
-    """`epcraft lanes lane-position DOC [--mode auto|manual] [--anchor-count K]`：只重建 lanes 图层。
+    """`epcraft lanes lane-position DOC [--mode auto|manual] [--anchor-count K]`：重建 lanes 图层。
 
     分隔线是**纯锚点折线**：`--move` 平移整条折线的全部锚点（保住用户已经拖弯的形状）；
     `--positions` / `--line` / `--mode auto` 是明确要求「摆成直的」，会把对应分隔线重建为直线。
-    给了 `--anchor-count` 或文档已有 `lane_mapping` 时，同时在 `02 - Lanes` 上同步目标行
-    参考线 / 标签并转 guide；纯旧工程、没给 `--anchor-count` 时保持原样（不悄悄启用映射）。
+    无论是否启用目标行映射，都会按新锚点刷新 `02 - Lanes` 的 `analysis` 层 `edge ` 参考线
+    （每道每个锚点一条，`tag ` / `t-tag ` 不碰）。给了 `--anchor-count` 或文档已有
+    `lane_mapping` 时，同时同步目标行参考线 / 标签并转 guide；纯旧工程、没给 `--anchor-count`
+    时保持映射原样（不悄悄启用映射）。
     """
     path = wdoc.require_path(args.doc, "lanes lane-position")
     port = int(getattr(args, "port", vc_control.DEFAULT_PORT))
@@ -1108,15 +1121,18 @@ def cmd_lane_position(args):
     lanes = _lanes_from_seps(seps)
     for lane, old in zip(lanes, model["lanes"]):
         lane["trimmed"] = bool(old.get("trimmed"))
+    next_model = dict(model, lanes=lanes)
     patch = {"prev_centres_cm": [round((ln["left_cm"] + ln["right_cm"]) / 2.0, 4) for ln in lanes],
              "lane_geometry": {"edges": [[round(sep[0][0], 4), round(sep[-1][0], 4)] for sep in seps]}}
     if mapping is not None:
         patch["lane_mapping"] = mapping
     ops = _separator_ops(document, seps, gx, gy)
+    ops += _replace_prefix_ops(ctx, "analysis",
+                               wb.edge_specs(next_model, gx, gy), ("edge ",))
     ops += meta_patch(ctx, patch)
-    render_model = model
+    render_model = next_model
     if mapping is not None:
-        render_model = dict(model, meta=dict(meta, lane_mapping=mapping))
+        render_model = dict(next_model, meta=dict(meta, lane_mapping=mapping))
         ops += _lanes_reflow_ops(document, render_model, rows)
         ops += lane_targets.sync_target_ops(document, render_model, rows, gx=gx, gy=gy)
     did_commit = bool(ops)
@@ -1152,7 +1168,7 @@ def _tag_specs(model, gx, gy):
         out.append({"kind": "text", "layer": "analysis", "name": "tag %d" % i, "text": str(i),
                     "size": 6.0, "x": gx + wb.lane_centre_at(ln, y_top) * PT, "y": gy - 4,
                     "justify": "Center", "rgb": (0.35, 0.35, 0.35)})
-    out += wb.edge_specs(model, gx, gy)          # 每道顶 / 底起止边（没有 window 层了，spec §2.3）
+    out += wb.edge_specs(model, gx, gy)          # 每道每个锚点的参考线（没有 window 层了，spec §2.3）
     return out
 
 

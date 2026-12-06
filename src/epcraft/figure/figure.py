@@ -448,7 +448,7 @@ def targets(model, report, gel_key, gel_px, wb, labels=None, layout=None, measur
     for i, c in enumerate(cs, 1):
         specs.append({"kind": "text", "layer": "analysis", "name": "tag %d" % i, "text": str(i), "size": 6.0,
                       "x": wgx + c * PT, "y": wgy - 4, "justify": "Center", "rgb": (0.35, 0.35, 0.35)})
-    specs.extend(workbench.edge_specs(model, wgx, wgy))      # 每道顶 / 底起止边（02 - Lanes）
+    specs.extend(workbench.edge_specs(model, wgx, wgy))      # 每道每个锚点的参考线（02 - Lanes）
     if trans is not None:
         tx, ty = trans["gel_x"], trans["gel_y"]
         specs.extend(trans_specs(trans["x_intervals"], tx, ty))
