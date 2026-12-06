@@ -1,0 +1,9 @@
+{
+    "name": "custom",
+    "free_crop": true,
+    "width_cm": 8.6,
+    "height_cm": null,
+    "lane_count": 15,
+    "lane_pitch_cm": 0.52,
+    "_说明": "自由尺寸胶体预设（--gel-size custom 即用它）。free_crop=true 表示**不锁死**胶面高宽比：01 - Crop 里可自由拖 / 转 / 调宽高，crop-to-lanes、crop detect、export/import --canvas crop 都按用户实际拉出的 Crop 矩形宽高裁切与建模；height_cm 可省略或为 null（这里就是 null），由 Crop 框的实际高宽比推出胶面高。仍是必需键：name / lane_count；width_cm 与 lane_pitch_cm 至少给一个（缺一个时按 lane_count 自动推导：pitch = width_cm / lane_count，或 width_cm = lane_count × pitch）。自由预设**跳过**固定预设的 10% 泳道不变式（lane_count × lane_pitch_cm ≈ width_cm）：这里的 15 × 0.52 = 7.8 cm 与 8.6 cm 差 9.3%，是因为 15 道只占约 7.8 cm、两侧各留 ~0.4–0.6 cm 边距——对自由尺寸来说这是合法输入。可选 trim_top_cm / trim_bottom_cm / anchor（默认 bottom）。想锁回固定尺寸时，复制本文件、删掉 free_crop、补上数值 height_cm 即可。"
+}

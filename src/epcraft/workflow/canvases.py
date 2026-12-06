@@ -87,10 +87,15 @@ def cmd_img_to_crop(args):
     if lane_count < 1:
         raise ValueError("--gel-lanes 要正整数")
     width = lane_count * preset["lane_pitch_cm"] if detect_args.gel_lanes is not None else preset["width_cm"]
-    height = preset["height_cm"] - preset.get("trim_top_cm", 0) - preset.get("trim_bottom_cm", 0)
-    if width <= 0 or height <= 0:
+    if preset.get("height_cm") is None:
+        height = None                    # 自由尺寸预设：高由 Crop 框的实际比例定
+    else:
+        height = preset["height_cm"] - preset.get("trim_top_cm", 0) - preset.get("trim_bottom_cm", 0)
+    if width <= 0 or (height is not None and height <= 0):
         raise ValueError("可见胶面宽高必须为正数")
-    gel = dict(wconfig.gel_of(preset, lane_count), width_cm=width, height_cm=height)
+    gel = dict(wconfig.gel_of(preset, lane_count), width_cm=width)
+    if height is not None:
+        gel["height_cm"] = height
     photo_sha1 = crop_geom.photo_sha1(image)
     size0 = list(identify(image))
     crop = dict(old.get("crop") or {})
@@ -122,9 +127,10 @@ def cmd_img_to_crop(args):
     wdoc.set_meta(builder, meta)
     wdoc.commit_document(client, builder, path)
 
-    print("照片 %s 已放到 Crop 画板（%d dpi；%d 道 × %.3f cm，胶面 %.2f×%.2f cm）"
+    h_txt = "自由高" if height is None else "%.2f cm" % height
+    print("照片 %s 已放到 Crop 画板（%d dpi；%d 道 × %.3f cm，胶面 %.2f×%s）"
           % (os.path.basename(image), dpi, lane_count, float(preset["lane_pitch_cm"]),
-             float(preset["width_cm"]), float(preset["height_cm"])))
+             float(width), h_txt))
     print("下一步：`epcraft crop detect %s`（自动放框），或在 VectorCraft 里手工摆 Crop 框然后"
           "跑 `epcraft canvas crop-to-lanes %s`" % (path, path))
     return 0

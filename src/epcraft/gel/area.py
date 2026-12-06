@@ -194,11 +194,18 @@ def compute(info, preset, angle, gel_lanes=None, pitch_px=None):
         src_scale = "width"
 
     # ---- 2) 定形：高 = (height_cm − trims) × px_per_cm，anchor 决定哪条边不动
-    height_cm = float(preset["height_cm"])
+    # 自由尺寸预设（free_crop + height_cm=None）：胶面高直接取探测框的实际高度。
+    fixed_h = preset.get("height_cm")
+    free_h = bool(preset.get("free_crop")) and fixed_h is None
+    height_cm = box_h / px_per_cm if free_h else float(fixed_h)
     tt = float(preset.get("trim_top_cm") or 0.0)
     tb = float(preset.get("trim_bottom_cm") or 0.0)
     anchor = preset.get("anchor") or "bottom"
     face_h_cm = height_cm - tt - tb
+    if free_h and face_h_cm <= 0:
+        raise RuntimeError(
+            "自由尺寸预设的胶面高必须为正数：探测框高 %.3f cm − trim %.3f cm ≤ 0"
+            % (height_cm, tt + tb))
     face_h_px = face_h_cm * px_per_cm
     x0, yd0, x1, yd1 = box
     if anchor == "top":
@@ -213,7 +220,7 @@ def compute(info, preset, angle, gel_lanes=None, pitch_px=None):
         y0 = y1 - face_h_px
 
     # ---- 3) 交叉核对：高度（探测框未定形前）、尺度（泳道间距）、出画布。只警告，不改图。
-    checks = [cross_check_height(box_h / px_per_cm, height_cm)]
+    checks = [] if free_h else [cross_check_height(box_h / px_per_cm, height_cm)]
     if pitch_px is None:
         pitch_px = estimate_pitch_px(info, angle)
     elif pitch_px is False:
@@ -230,7 +237,7 @@ def compute(info, preset, angle, gel_lanes=None, pitch_px=None):
         "height_cm": face_h_cm,
         "lane_pitch_cm": pitch_cm,
         "canvas": (W1, H1),
-        "source": {"px_per_cm": src_scale, "height_cm": "preset",
+        "source": {"px_per_cm": src_scale, "height_cm": "detect" if free_h else "preset",
                    "box": "rect" if info.get("override") else "detect"},
         "checks": checks,
     }

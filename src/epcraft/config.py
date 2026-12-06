@@ -73,40 +73,102 @@ def load_markers(path, preset=None):
 
 GEL_REQUIRED = ("name", "width_cm", "height_cm", "lane_count", "lane_pitch_cm")
 GEL_ANCHORS = ("bottom", "top", "center")
+# --gel-size 也接受内置预设名（不是本地文件时按名解析到 data/ 里）。
+GEL_PRESETS = {
+    "custom": "gel_size_custom.json",
+    "mini-gel": "gel_size.json",
+}
+
+
+def _gel_preset_path(path):
+    """把内置预设名解析成 data/ 里的 JSON；本地文件原样返回。"""
+    if os.path.isfile(path):
+        return path
+    name = str(path).strip()
+    if name in GEL_PRESETS:
+        from . import data_dir
+        return str(data_dir() / GEL_PRESETS[name])
+    return path
+
+
+def _positive_number(cfg, path, key):
+    """free_crop 预设的可选数值：缺省 / null / 空串 → None；其余必须为正数。"""
+    v = cfg.get(key)
+    if v is None or v == "":
+        return None
+    try:
+        v = float(v)
+    except (TypeError, ValueError):
+        raise RuntimeError("%s 的 %s 必须是数字" % (path, key))
+    if v <= 0:
+        raise RuntimeError("%s 的 %s 必须是正数" % (path, key))
+    return v
 
 
 def load_gel_size(path):
     """胶体物理尺寸预设 JSON（字段见 docs/specs/ep-craft-gel-prior.md §3）。
 
-    必需：name / width_cm / height_cm / lane_count / lane_pitch_cm。
-    加载时校验不变式 lane_count × lane_pitch_cm ≈ width_cm（容差 10%）。
+    便捷名：`custom` / `mini-gel` 解析到内置 data/ 预设；其他值当本地文件。
+    固定预设（free_crop 缺省 / False）必需：name / width_cm / height_cm /
+    lane_count / lane_pitch_cm，并校验不变式 lane_count × lane_pitch_cm ≈ width_cm
+    （容差 10%）。自由预设（free_crop: true）只要求 name、lane_count（正整数），
+    外加 width_cm / lane_pitch_cm 至少一个（缺的那个按 lane_count 推导）；
+    height_cm 可省略或为 null，且跳过 10% 泳道不变式。
     可选：trim_top_cm / trim_bottom_cm / anchor（bottom|top|center，默认 bottom）/
-          _source / _说明。
+          free_crop / _source / _说明。
     """
+    path = _gel_preset_path(path)
     if not os.path.isfile(path):
-        raise RuntimeError("找不到胶体尺寸文件：%s（用 --gel-size 指到 data/gel_size.json）" % path)
+        raise RuntimeError(
+            "找不到胶体尺寸文件：%s（用 --gel-size 指到 JSON，或内置名 %s）"
+            % (path, " / ".join(sorted(GEL_PRESETS))))
     with open(path, encoding="utf-8") as f:
         cfg = json.load(f)
-    missing = [k for k in GEL_REQUIRED
-               if k not in cfg or cfg[k] is None or cfg[k] == ""]
-    if missing:
-        raise RuntimeError("%s 缺必需键：%s（必需 %s）"
-                           % (path, " / ".join(missing), " / ".join(GEL_REQUIRED)))
-    try:
-        width = float(cfg["width_cm"])
-        lane_count = int(cfg["lane_count"])
-        pitch = float(cfg["lane_pitch_cm"])
-    except (TypeError, ValueError):
-        raise RuntimeError("%s 的 width_cm / lane_count / lane_pitch_cm 必须是数字" % path)
-    if width <= 0 or lane_count <= 0 or pitch <= 0:
-        raise RuntimeError("%s 的 width_cm / lane_count / lane_pitch_cm 必须是正数" % path)
-    implied = lane_count * pitch
-    dev = abs(implied - width) / width
-    if dev > 0.10:
-        raise RuntimeError(
-            "%s 的泳道不变式不成立：lane_count × lane_pitch_cm = %d × %.3f = %.3f cm，"
-            "但 width_cm = %.3f cm（偏差 %.1f%%，容差 10%%）"
-            % (path, lane_count, pitch, implied, width, dev * 100.0))
+    free_crop = bool(cfg.get("free_crop", False))
+    if free_crop:
+        if not str(cfg.get("name") or "").strip():
+            raise RuntimeError("%s 缺必需键：name（自由尺寸预设也要有名字）" % path)
+        try:
+            lane_count = int(cfg["lane_count"])
+        except (KeyError, TypeError, ValueError):
+            raise RuntimeError("%s 的 lane_count 必须是正整数" % path)
+        if lane_count <= 0:
+            raise RuntimeError("%s 的 lane_count 必须是正整数" % path)
+        width = _positive_number(cfg, path, "width_cm")
+        pitch = _positive_number(cfg, path, "lane_pitch_cm")
+        if width is None and pitch is None:
+            raise RuntimeError("%s 的 width_cm / lane_pitch_cm 至少要给一个（另一个按 lane_count 推导）" % path)
+        if pitch is None:
+            pitch = round(width / lane_count, 4)
+        if width is None:
+            width = round(lane_count * pitch, 4)
+        height = _positive_number(cfg, path, "height_cm")
+        cfg["width_cm"] = width
+        cfg["lane_pitch_cm"] = pitch
+        cfg["lane_count"] = lane_count
+        cfg["height_cm"] = height
+        cfg["free_crop"] = True
+    else:
+        missing = [k for k in GEL_REQUIRED
+                   if k not in cfg or cfg[k] is None or cfg[k] == ""]
+        if missing:
+            raise RuntimeError("%s 缺必需键：%s（必需 %s）"
+                               % (path, " / ".join(missing), " / ".join(GEL_REQUIRED)))
+        try:
+            width = float(cfg["width_cm"])
+            lane_count = int(cfg["lane_count"])
+            pitch = float(cfg["lane_pitch_cm"])
+        except (TypeError, ValueError):
+            raise RuntimeError("%s 的 width_cm / lane_count / lane_pitch_cm 必须是数字" % path)
+        if width <= 0 or lane_count <= 0 or pitch <= 0:
+            raise RuntimeError("%s 的 width_cm / lane_count / lane_pitch_cm 必须是正数" % path)
+        implied = lane_count * pitch
+        dev = abs(implied - width) / width
+        if dev > 0.10:
+            raise RuntimeError(
+                "%s 的泳道不变式不成立：lane_count × lane_pitch_cm = %d × %.3f = %.3f cm，"
+                "但 width_cm = %.3f cm（偏差 %.1f%%，容差 10%%）"
+                % (path, lane_count, pitch, implied, width, dev * 100.0))
     anchor = cfg.get("anchor") or "bottom"
     if anchor not in GEL_ANCHORS:
         raise RuntimeError("%s 的 anchor=%r 非法（只接受 %s）"

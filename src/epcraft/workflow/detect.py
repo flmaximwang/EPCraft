@@ -54,7 +54,7 @@ def apply_to_builder(builder, result):
     gel = dict(wconfig.gel_of(preset, args.gel_lanes),
                width_cm=result["gel"]["width_cm"], height_cm=result["gel"]["height_cm"])
     fp = result["spec"]["frame_px"]
-    live_frame, _errors = crop_geom.read_frame(document, old, wconfig.face_aspect(gel))
+    live_frame, _errors = crop_geom.read_frame(document, old, wconfig.crop_face_aspect(gel, preset))
     same_frame = live_frame is not None and crop_geom.frame_delta(fp, live_frame, gel["width_cm"]) is None
     if not same_frame:
         node = frame_nodes(builder, document, fp, result["spec"]["photo_size"])
@@ -95,8 +95,12 @@ def cmd_crop_detect(args):
         return 0
     wdoc.commit_document(client, builder, path)
     fp = result["spec"]["frame_px"]
-    print("[i] Crop 框已放在原图 px (%.1f, %.1f)–(%.1f, %.1f)（%d dpi）：在 VectorCraft 里拖 / 转 / 等比缩放它，"
-          % (fp[0][0], fp[0][1], fp[2][0], fp[2][1], wconfig.dpi(result.get("args"), meta)))
+    if (result.get("preset") or {}).get("free_crop"):
+        action = "拖 / 转 / 调宽高都行（自由尺寸，长宽比随意），"
+    else:
+        action = "拖 / 转 / 等比缩放它，"
+    print("[i] Crop 框已放在原图 px (%.1f, %.1f)–(%.1f, %.1f)（%d dpi）：在 VectorCraft 里%s"
+          % (fp[0][0], fp[0][1], fp[2][0], fp[2][1], wconfig.dpi(result.get("args"), meta), action))
     print("    然后跑 `epcraft canvas crop-to-lanes %s`" % path)
     return 0
 

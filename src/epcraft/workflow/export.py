@@ -117,7 +117,12 @@ def _report(document, blobs, args=None, model=None, calibrated=True, sample_fres
 
 
 def _face_aspect(meta):
-    """ep-meta.gel → 胶面高宽比（没有 / 不合法 → None，交给 read_frame 只查矩形）。"""
+    """ep-meta.gel → 胶面高宽比（自由尺寸预设 / 没有 / 不合法 → None，交给 read_frame 只查矩形）。
+
+    自由尺寸预设（preset.free_crop）不锁比例：export --canvas crop / import --canvas crop
+    都接受用户拉出的任意合法矩形。"""
+    if ((meta or {}).get("preset") or {}).get("free_crop"):
+        return None
     gel = (meta or {}).get("gel") or {}
     try:
         width, height = float(gel["width_cm"]), float(gel["height_cm"])

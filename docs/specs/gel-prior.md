@@ -12,7 +12,7 @@ Today the detected box *is* the crop; the gel preset only gives scale (`width_cm
 
 ## 2. Decisions
 
-1. **The gel preset is mandatory.** The user must provide it; there is no "no prior" mode and no default preset. `render` and `probe` fail with a clear message if none is given. (`--gel-cm WxH` stops being a substitute; it may remain only as an override of width/height inside a given preset.)
+1. **The gel preset is mandatory.** The user must provide it (built-in name `mini-gel` / `custom`, or a JSON path); there is no "no prior" mode and no default preset. `render` and `probe` fail with a clear message if none is given. (`--gel-cm WxH` stops being a substitute; it may remain only as an override of width/height inside a given preset.)
 2. **The preset defines the gel area.** Detection locates the gel; the preset fixes its shape.
 3. **Pipeline is strictly sequential with frozen outputs:** gel area → lanes → bands. Each stage reads only the frozen output of the previous one.
 
@@ -25,14 +25,16 @@ Optional: `trim_top_cm`, `trim_bottom_cm`, `anchor` (`bottom` | `top` | `center`
 `lane_count` = lanes on the whole gel. `lane_pitch_cm` = centre-to-centre distance. Invariant checked on load: `lane_count × lane_pitch_cm ≈ width_cm` within 10 %, else error.
 Cropped photos: the user passes `--gel-lanes N` (visible lanes); width and expected lane count are then derived from `N × lane_pitch_cm`.
 
+**Free-size presets** (`"free_crop": true`, built-in `custom`): the invariant above is **not** checked. `height_cm` is optional (`null` = take the height actually drawn in the `Crop` frame); `width_cm` and `lane_pitch_cm` need at least one and the missing one is derived from `lane_count` (`width_cm / lane_count` or `lane_count × lane_pitch_cm`, rounded to 4 decimals). Anchor rules are unchanged. Built-in shortcut names are `custom` (`data/gel_size_custom.json`) and `mini-gel` (`data/gel_size.json`); any other value is still treated as a file path.
+
 ## 4. Stage 1 — gel area
 
 Input: photo, preset. Output (frozen): `gel_box` = rotated rectangle in photo pixels, `angle`, `px_per_cm`, `source` of each number.
 
 1. Detect box and tilt as today (`detect_gel`, `--rect` still skips detection). The box's top edge is the first row covering ≥ 90 % of the widest row, which is the slab top (well bottoms). Left, right and bottom keep the 50 % coverage rule. Reason: above the slab stands a row of irregular, often bent teeth, and a 50 % line falls somewhere inside them with no physical meaning. On the reference photo it produced 6.70 cm, while the slab measures 6.25–6.27 cm (amended 2026-10-20).
 2. Scale: `px_per_cm = detected_width_px / width_cm` (or, for cropped photos, from lane pitch).
-3. Shape: height = `(height_cm − trims) × px_per_cm`, anchored on `anchor` edge of the detected box (default bottom, the straightest and cleanest edge).
-4. Cross-check and report: detected vs preset height and, when ≥ 2 lanes are later found, scale from lane pitch vs scale from width. Height disagreement > 5 % → warning with both numbers. The detected top is now a physical edge, and the reference photo agrees within 1 %. Scale disagreement > 10 % → warning with both numbers. No silent correction beyond step 3.
+3. Shape: height = `(height_cm − trims) × px_per_cm`, anchored on `anchor` edge of the detected box (default bottom, the straightest and cleanest edge). With a free-size preset and no `height_cm`, the detected box's own height (`box_h / px_per_cm`, minus trims) is used, `source.height_cm = "detect"`, and the height cross-check is skipped.
+4. Cross-check and report (fixed-size presets only): detected vs preset height and, when ≥ 2 lanes are later found, scale from lane pitch vs scale from width. Height disagreement > 5 % → warning with both numbers. The detected top is now a physical edge, and the reference photo agrees within 1 %. Scale disagreement > 10 % → warning with both numbers. No silent correction beyond step 3.
 
 ## 5. Stage 2 — lanes (prior-driven, no band input)
 

@@ -134,7 +134,7 @@ def add_commands(sub, probe=None):
     p.set_defaults(func=stages.cmd_img_to_crop, longest=None, cue=None, no_rotate=None)
     p = _doc_stage(cvs, "crop-to-lanes", "按 Crop 框裁胶并种子化 02 - Lanes",
                    stages.cmd_crop_to_lanes)
-    p.add_argument("--gel-size", help="胶体预设 JSON（ep-meta 里没记预设时给）")
+    p.add_argument("--gel-size", help="胶体预设 JSON，或内置名 custom（自由尺寸）/ mini-gel（固定）；ep-meta 里没记预设时给")
     p.add_argument("--gel-cm", help="覆盖预设宽高，如 8.6x6.25")
     p.add_argument("--gel-lanes", type=int, default=None, help="照片只含 N 条泳道时给 N")
     p.add_argument("--anchor-count", type=int, default=None, metavar="K",
@@ -180,7 +180,7 @@ def add_commands(sub, probe=None):
     p.add_argument("--positions", help="manual 模式的 n+1 条分隔线（JSON 文件或内联 JSON）")
     p.add_argument("--move", action="append", metavar="IDX=DX", help="单条线微调：--move 4=+0.03")
     p.add_argument("--line", action="append", metavar="IDX=X_TOP,X_BOTTOM", help="单条线绝对替换")
-    p.add_argument("--gel-size", help="auto 模式重新种子时用的胶体预设（缺省用 ep-meta.preset）")
+    p.add_argument("--gel-size", help="auto 模式重新种子时用的胶体预设：JSON 路径，或内置名 custom / mini-gel（缺省用 ep-meta.preset）")
     p.add_argument("--anchor-count", type=int, default=None, metavar="K",
                    help="目标行映射的锚点数（≥2）：改 K 时沿现有分隔线按 y 等距重采样；"
                         "缺省沿用 ep-meta.lane_mapping")

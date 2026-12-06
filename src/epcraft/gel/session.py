@@ -39,7 +39,7 @@ def rect_arg(s):
 
 def add_detect_args(a):
     """stage 1 的参数（probe / render / img-to-crop 共用；sync 补 Crop 画板时也拿它的默认值）。"""
-    a.add_argument("--gel-size", help="胶体预设 JSON（必须给；如 data/gel_size.json）")
+    a.add_argument("--gel-size", help="胶体预设 JSON，或内置名 custom / mini-gel（必须给；custom = 自由尺寸，固定尺寸用 data/gel_size.json）")
     a.add_argument("--gel-cm", help="覆盖预设里的宽x高（cm），如 8.6x6.25；不能单独使用")
     a.add_argument("--gel-lanes", type=int, default=None,
                    help="照片是裁过的、只含 N 条泳道时给 N：改按 lane_pitch_cm 的泳道间距定标")
@@ -85,9 +85,14 @@ def _print_stage1(ga, preset, gel_lanes=None):
                % (int(gel_lanes), float(preset["lane_pitch_cm"]), ga["width_cm"], float(preset["width_cm"])))
     else:
         cal = "整块宽 %.2f cm" % ga["width_cm"]
-    print("[i] 胶面（stage 1）：定标 = %s → %.2f px/cm；高 %.2f cm = 预设 %.2f − trim 上/下 %.2f/%.2f，"
-          "anchor=%s（框来自 %s）" % (cal, ga["px_per_cm"], ga["height_cm"], float(preset["height_cm"]),
-                                      tt, tb, preset.get("anchor", "bottom"), ga["source"]["box"]))
+    if preset.get("height_cm") is None:
+        shape = ("高 %.2f cm = 探测框实际高（自由尺寸预设，trim 上/下 %.2f/%.2f）"
+                 % (ga["height_cm"], tt, tb))
+    else:
+        shape = ("高 %.2f cm = 预设 %.2f − trim 上/下 %.2f/%.2f"
+                 % (ga["height_cm"], float(preset["height_cm"]), tt, tb))
+    print("[i] 胶面（stage 1）：定标 = %s → %.2f px/cm；%s，anchor=%s（框来自 %s）"
+          % (cal, ga["px_per_cm"], shape, preset.get("anchor", "bottom"), ga["source"]["box"]))
     checks = [c for c in ga["checks"] if c["name"] != "scale"]   # scale 核对要老 stage 2 的间距，已不再有
     if checks:
         print("[i] checks: %s" % " · ".join("%s %s (%s)" % (c["name"], "ok" if c["ok"] else "WARN", c["detail"])

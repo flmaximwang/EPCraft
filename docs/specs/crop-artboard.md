@@ -9,7 +9,7 @@ Stage 1 (gel face: rectangle + rotation, `gel_area.compute` → `gel_photo.gel_f
 ## 2. Decisions (grilled 2026-10-23)
 
 1. **New artboard `Crop`** in `fig.vectorcraft`: the original photo with the crop frame drawn on it. The user drags/rotates/scales the frame, then says "I edited it"; `sync` re-crops in place.
-2. **Frame = one rectangle that keeps the preset aspect.** Move, rotate and *uniform* scale are allowed. Width sets the scale (px/cm); the aspect is fixed by the preset (`width_cm` : `height_cm − trims`). A frame stretched out of aspect is an error (nothing changes), like every other Workbench error.
+2. **Frame = one rectangle that keeps the preset aspect.** Move, rotate and *uniform* scale are allowed. Width sets the scale (px/cm); the aspect is fixed by the preset (`width_cm` : `height_cm − trims`). A frame stretched out of aspect is an error (nothing changes), like every other Workbench error. **Free-size presets** (`"free_crop": true`, built-in `custom`) are the exception: width and height are independent, the drawn frame's actual `h/w` sets the gel height, and `crop-to-lanes` records it in `ep-meta.gel.height_cm` (re-running is idempotent).
 3. **Workbench lines stay put in gel-face cm.** A re-crop changes the pixels under the lines, not the lines. Gel-face size in cm is unchanged (preset), so no line can fall off the face.
 4. **The photo is embedded as a preview** (JPEG, long side ≤ 2000 px). The re-crop itself always reads the **full-resolution photo** at `ep-meta.photo`.
 5. **Old documents get the artboard on their first sync** when the photo is still there and the current crop can be recovered (§7); otherwise one note, and sync carries on as before.
@@ -27,7 +27,7 @@ Placed **left of the Workbench**: `x = −(crop_w + BOARD_GAP)`, `y = 0` (Workbe
 | Layer | Artboard | Lock / print | Object | User may |
 |---|---|---|---|---|
 | `photo` | Crop | locked, non-printing | image `photo` (embedded JPEG preview) | no |
-| `crop` | Crop | unlocked, non-printing | rectangle `crop` (closed 4-anchor path with `live.shape:"rectangle"`), green `(0, 0.75, 0.25)`, 0.75 pt, no fill | **move, rotate, scale with Shift** |
+| `crop` | Crop | unlocked, non-printing | rectangle `crop` (closed 4-anchor path with `live.shape:"rectangle"`), green `(0, 0.75, 0.25)`, 0.75 pt, no fill | **move, rotate, scale** (fixed presets: uniform scale with Shift; free-size presets: drag width and height independently) |
 
 Both layers are appended after the existing ones in `workbench.LAYERS` (before `ep-meta` is fine too; order has no meaning across artboards).
 
@@ -89,7 +89,7 @@ Order inside `cmd_sync` (new steps in bold):
 
 1. connect, activate, `document.json` → `workbench.from_document`.
 2. **`crop.read_frame`** → errors join the Workbench error list (one message, nothing changed; header stays `Workbench 有 N 处要改（什么都没动）`, Crop items prefixed `Crop：`).
-3. **If the frame changed** (`frame_delta` not `None`): `ep-meta.photo` must exist and its `photo_sha1` must match, else error `照片 <path> 找不到 / 换过了 —— 把原照片放回去，或重新 render` (nothing changed). Re-crop with `crop_face` at the meta dpi → the new gel PNG is the one analysed (instead of the embedded one). Same pixel size as before (width_cm, height_cm, dpi unchanged).
+3. **If the frame changed** (`frame_delta` not `None`): `ep-meta.photo` must exist and its `photo_sha1` must match, else error `照片 <path> 找不到 / 换过了 —— 把原照片放回去，或重新 render` (nothing changed). Re-crop with `crop_face` at the meta dpi → the new gel PNG is the one analysed (instead of the embedded one). Same pixel size as before (width_cm, height_cm, dpi unchanged; free-size reframing goes through `crop-to-lanes`, which may change the height).
 4. analyse, `plan_sync` as today.
 5. **Prepend op `{"op": "relink", "ids": [Workbench gel image + every Figure gel-seg image], "png": <bytes>}`**. `sync_exec` writes the PNG to a temp file, runs `links.relink {ids, path, preserve:"transforms"}` then `links.embed {ids}` inside the same `ep-craft sync` undo group, deletes the temp file after the group. Any later op that creates a gel segment must use the **new** image key (re-read it after the embed, or create segments by `object.transform copy:true` of the Workbench image as today — verify which `plan_sync` does).
 6. `ep-meta.crop.frame_px` ← the new frame (written by the existing ep-meta update).
@@ -107,7 +107,7 @@ On sync, when `read_frame` returns `None`:
 
 ## 8. Not covered
 
-Brightness/contrast, perspective (keystone) correction, a frame with a non-preset aspect, changing `--gel-lanes` or the preset (still a re-render).
+Brightness/contrast, perspective (keystone) correction, a frame with a non-preset aspect on a fixed-size preset (free-size presets accept any aspect in `crop-to-lanes`), changing `--gel-lanes` or the preset (still a re-render).
 
 ## 9. Measured facts (add to `references/vectorcraft.md`)
 
@@ -118,4 +118,4 @@ Brightness/contrast, perspective (keystone) correction, a frame with a non-prese
 
 ## 10. Tests
 
-`tests` (no app): geometry round trip; `read_frame` on synthetic documents (moved, rotated, scaled, distorted, two rects, missing photo); `crop_face` byte-equal to the pre-refactor `gel_face` path; JPEG `add_image` + rectangle clone; `build_document` with a crop spec writes artboard 3 + layers; `plan_sync`/`sync_exec` with the fake port: re-crop emits relink → embed first in the group, unchanged frame emits nothing, old-doc backfill emits the creation sequence. Manual (app): §5 done-when; rotate the frame 1°, sync → gel straightened, one undo step, second sync 0 ops; an old document gains the artboard.
+`tests` (no app): geometry round trip; `read_frame` on synthetic documents (moved, rotated, scaled, distorted, two rects, missing photo); `crop_face` byte-equal to the pre-refactor `gel_face` path; JPEG `add_image` + rectangle clone; `build_document` with a crop spec writes artboard 3 + layers; `plan_sync`/`sync_exec` with the fake port: re-crop emits relink → embed first in the group, unchanged frame emits nothing, old-doc backfill emits the creation sequence. Free-size: `read_frame(..., None)` round-trips any aspect within 0.01 px and still rejects skewed/flipped frames; `crop-to-lanes` on a free-size document follows the drawn aspect, writes `ep-meta.gel.height_cm`, and a second run is 0 ops; after re-dragging the frame it re-crops and updates the height. Manual (app): §5 done-when; rotate the frame 1°, sync → gel straightened, one undo step, second sync 0 ops; an old document gains the artboard.

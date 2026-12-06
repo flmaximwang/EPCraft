@@ -76,13 +76,27 @@ def frame_angle(frame_px):
     return math.degrees(math.atan2(-(y1 - y0), x1 - x0))
 
 
-def stage1_from_frame(frame_px, size0, size1_fn, face_aspect):
+def frame_aspect(frame_px):
+    """矩形四角的实际高宽比 h / w（用户画出来的框，不是预设比例）。
+
+    w = (|TR−TL| + |BR−BL|) / 2，h = (|BR−TR| + |BL−TL|) / 2；w ≤ 0 视为退化框。"""
+    w = (math.hypot(frame_px[1][0] - frame_px[0][0], frame_px[1][1] - frame_px[0][1])
+         + math.hypot(frame_px[2][0] - frame_px[3][0], frame_px[2][1] - frame_px[3][1])) / 2.0
+    h = (math.hypot(frame_px[2][0] - frame_px[1][0], frame_px[2][1] - frame_px[1][1])
+         + math.hypot(frame_px[3][0] - frame_px[0][0], frame_px[3][1] - frame_px[0][1])) / 2.0
+    if w <= 0:
+        raise RuntimeError("Crop 框宽度为 0（退化矩形），无法计算高宽比")
+    return h / w
+
+
+def stage1_from_frame(frame_px, size0, size1_fn, face_aspect=None):
     """原图四角 → (angle, gel_box)。
 
     angle 取上边的视觉逆时针角，按 magick 的精度（"%.4f"）取整，让几何与 crop_face 真正转的角度一致；
     size1_fn(angle) → 旋转画布 (W1, H1)（生产用 load_dims_after，测试用闭式）。
-    框中心转进旋转画布；宽 = |TR − TL|，
-    高 = 宽 × face_aspect（**按预设比例，不看画出来的高**）。"""
+    框中心转进旋转画布；宽 = |TR − TL|，高 = 宽 × face_aspect（**按预设比例，不看画出来的高**）。
+    face_aspect 为 None（自由尺寸预设）时改用画出来的高：
+    h = (|BR − TR| + |BL − TL|) / 2，即完全照用户拉的矩形裁。"""
     ang = round(frame_angle(frame_px), 4)
     if ang == 0.0:
         ang = 0.0                                   # 去掉 −0.0
@@ -93,7 +107,11 @@ def stage1_from_frame(frame_px, size0, size1_fn, face_aspect):
     dx, dy = _rot(cx0 - W0 / 2.0, cy0 - H0 / 2.0, ang)
     cx, cy = dx + W1 / 2.0, dy + H1 / 2.0
     w = math.hypot(frame_px[1][0] - frame_px[0][0], frame_px[1][1] - frame_px[0][1])
-    h = w * face_aspect
+    if face_aspect is None:
+        h = (math.hypot(frame_px[2][0] - frame_px[1][0], frame_px[2][1] - frame_px[1][1])
+             + math.hypot(frame_px[3][0] - frame_px[0][0], frame_px[3][1] - frame_px[0][1])) / 2.0
+    else:
+        h = w * face_aspect
     return ang, (cx - w / 2.0, cy - h / 2.0, cx + w / 2.0, cy + h / 2.0)
 
 

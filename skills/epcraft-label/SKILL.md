@@ -29,7 +29,7 @@ Turn a phone photo of a gel into a labeled figure at true physical size. Detecti
 | `fig.png` | The Figure artboard, **exported by VectorCraft** at `--dpi` (pHYs set). Always matches what the user sees. |
 | `fig.mw.json` | Report v2: calibration points, every lane's raw `gray`/`baseline`/`ink` profile, called bands with MW. MW comes from two-point interpolation between neighbouring marker bands — no global fit. This is the handoff to `epcraft-quantify`. |
 
-- Not covered: perspective correction (shoot straight, or `--angle`), identifying what a band is, brightness/contrast edits, a crop frame with a non-preset aspect (crop position/angle/scale **are** editable on `Crop`), and **protein-mass quantification** — that is the separate `epcraft-quantify` skill (see Quantification handoff below). Labeling writes the three files above and nothing else.
+- Not covered: perspective correction (shoot straight, or `--angle`), identifying what a band is, brightness/contrast edits, a crop frame with a non-preset aspect on a fixed-size preset (`mini-gel`; `free_crop` presets such as `custom` accept any aspect), and **protein-mass quantification** — that is the separate `epcraft-quantify` skill (see Quantification handoff below). Labeling writes the three files above and nothing else.
 
 ## Files
 
@@ -38,7 +38,8 @@ Turn a phone photo of a gel into a labeled figure at true physical size. Detecti
 | `epcraft` | The shared installed console command (normal use). Install once with `uv tool install .` (or `-e .` while developing); commands grouped by canvas (`launch`, `pipeline`, `canvas`, `crop`, `lanes`, `transform`, `export`, `import`, `doctor`, `selftest`), with `profile` and `figure` reserved as empty groups. `epcraft-quantify` uses the same executable; there is no second install. |
 | `python3 -m epcraft` | Same CLI without the console script: from the repo root `PYTHONPATH=src python3 -m epcraft …`, or in the installed tool environment. There is no `scripts/` directory. |
 | `src/epcraft/data/markers.json` | Marker preset library: `--markers src/epcraft/data/markers.json --preset <number or keyword>` (an ambiguous choice lists all presets). Installed wheel: ask `epcraft.data_dir()`. |
-| `src/epcraft/data/gel_size.json` | Gel preset (`--gel-size`). `lane_count × lane_pitch_cm ≈ width_cm` (±10 %) is checked on load. |
+| `src/epcraft/data/gel_size.json` | Fixed-size gel preset (`--gel-size mini-gel` or its path). `lane_count × lane_pitch_cm ≈ width_cm` (±10 %) is checked on load. |
+| `src/epcraft/data/gel_size_custom.json` | Free-size gel preset (`--gel-size custom`, `"free_crop": true`): `height_cm` is `null` and follows the frame drawn on `Crop`; width and height can be dragged independently. |
 | `src/epcraft/templates/mini-gel-15lanes.{lanes,markers}.json` | Example configs; copy and edit. |
 | `references/photo-labeling-conventions.md` | Config fields, document structure and ownership, `02 - Lanes` reading rules, seeding and band calling, `fig.mw.json` v2, Figure/Profiles layout, the canvas stage semantics, the Lanes JSON exchange, the module map (§12), the label-text recipe. |
 | `references/special-cases-and-pitfalls.md` | Close band pairs, cropped photos, damaged gel edge, wells cut off, history. Read when a checkpoint fires. |
@@ -127,7 +128,7 @@ Detection is a **first guess the user corrects by hand** in VectorCraft. The age
 
 1. **Ask once, only for what's missing.** If the user's message already gives an item, don't ask for it. Further questions are prohibited except checkpoints or `?` printed by a stage:
    - **Marker preset** from `src/epcraft/data/markers.json`; offer the presets as options.
-   - **Gel preset**: a `name` in `src/epcraft/data/gel_size.json`, or the user's width × height and lane count. No preset = no run.
+   - **Gel preset**: built-in name `mini-gel` (fixed 8.6 × 6.25 cm) or `custom` (free size, height set by the `Crop` frame), any preset JSON, or the user's width × height and lane count. For a photo whose gel size is unknown, offer `custom` and let the user adjust the frame on `Crop`. No preset = no run.
    - **Which lanes to trim** from the figure (`--trim-lanes`, 1-based, e.g. `1,2,14-15`; omitted = keep all). Trimmed lanes are still analysed.
    - **Which wells hold ladders** (→ `lanes.json` `marker_lanes`, in order of preference; list every ladder well, so a damaged one can be skipped).
    - **What sample is in each lane** (left to right). Never research this; ask.

@@ -503,13 +503,23 @@ def cmd_crop_to_lanes(args):
     dpi = _dpi(args, meta)
     preset = wconfig.preset_of(args, meta)
     gel = meta.get("gel") or {}
-    for key in ("width_cm", "height_cm", "lane_count", "lane_pitch_cm"):
+    free_crop = bool(preset.get("free_crop"))
+    required = ("width_cm", "lane_count", "lane_pitch_cm")
+    if not free_crop:
+        required += ("height_cm",)
+    for key in required:
         if key not in gel:
             raise RuntimeError("ep-meta 的 gel 缺 %s —— 先跑 `epcraft canvas img-to-crop`" % key)
-    width_cm, height_cm = float(gel["width_cm"]), float(gel["height_cm"])
+    width_cm = float(gel["width_cm"])
     lane_count = int(gel["lane_count"])
     pitch = float(gel["lane_pitch_cm"])
-    face_aspect = height_cm / width_cm
+    if free_crop:
+        # 自由尺寸：胶面高由 Crop 框的实际高宽比定（读框之后才算），这里允许 gel.height_cm 缺失 / None
+        height_cm = None
+        face_aspect = None
+    else:
+        height_cm = float(gel["height_cm"])
+        face_aspect = height_cm / width_cm
 
     # 2) 泳道配置记忆（重建、迁移与「只更新配置」三条路径共用；不读照片 / Crop 框）
     lane_names, names_from_cfg = wconfig.lane_names(args, meta, lane_count)
@@ -553,7 +563,22 @@ def cmd_crop_to_lanes(args):
     if not size0 or len(size0) != 2:
         raise RuntimeError("ep-meta 的 crop 缺 photo_size —— 重跑 `epcraft canvas img-to-crop`")
     patch["crop"] = dict(crop, frame_px=[list(p) for p in frame])
-    seed = _seed_state(photo, frame, dpi, gel, preset)
+    if free_crop:
+        # 自由尺寸：胶面高 = Crop 框实际高宽比 × 宽；再对齐到胶面图的像素网格，让
+        # gel / seed / 裁出的 PNG 用同一个高度，二次运行不会被「像素取整」误判成框变了。
+        raw_h = round(width_cm * crop_geom.frame_aspect(frame), 4)
+        if raw_h <= 0:
+            raise RuntimeError("Crop 框换算出的胶面高 %.4f cm 非正数 —— 重新拉一个有效的框" % raw_h)
+        px0 = (int(round(width_cm / 2.54 * dpi)), int(round(raw_h / 2.54 * dpi)))
+        if px0[0] < 1 or px0[1] < 1:
+            raise RuntimeError("Crop 框按 %d dpi 裁出的胶面只有 %dx%d px（太小），请调大 dpi 或框" % ((dpi,) + px0))
+        height_cm = round(px0[1] * width_cm / float(px0[0]), 4)
+        gel_eff = dict(gel, width_cm=width_cm, height_cm=height_cm)
+        if meta.get("gel") != gel_eff:
+            patch["gel"] = dict(gel_eff)
+        seed = _seed_state(photo, frame, dpi, gel_eff, preset)
+    else:
+        seed = _seed_state(photo, frame, dpi, gel, preset)
     seed_ok = _seed_matches(seed, meta.get("workbench_seed"))
     patch["workbench_seed"] = seed
     if seed_ok:
@@ -582,7 +607,9 @@ def cmd_crop_to_lanes(args):
     if vc_file.png_size(png) != want_px:
         raise RuntimeError("裁出的胶面图 %dx%d px，期望 %dx%d（%d dpi）—— 检查 preset 宽高与 dpi"
                            % (vc_file.png_size(png) + want_px + (dpi,)))
-    height_cm = vc_file.png_size(png)[1] * width_cm / float(vc_file.png_size(png)[0])
+    if not free_crop:
+        height_cm = vc_file.png_size(png)[1] * width_cm / float(vc_file.png_size(png)[0])
+    # 自由尺寸的 height_cm 已对齐到同一像素网格（见上），不再用 PNG 反推，保证 seed / gel / model 一致。
     print("[i] 按 Crop 框重新裁切：转 %.3f°、%d×%d px（%d dpi）" % (ang, want_px[0], want_px[1], dpi))
     face = dict(preset, width_cm=width_cm)
     lanes, sd = _seed_geometry(png, face, lane_count, pitch, height_cm, anchor_count=want_k)

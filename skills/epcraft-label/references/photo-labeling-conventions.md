@@ -43,7 +43,7 @@ render 在梯子道的剖面上取显著度**前 N 名**的局部极小（梯子
 |---|---|---|
 | `name` | ✓ | 预设名，日志与 `ep-meta` 里都记 |
 | `width_cm` | ✓ | **定标**：胶面在每块画板上都是 `width_cm` 宽（pt = cm × 72/2.54），`fig.png` 里横跨 `width_cm/2.54 × dpi` 像素 |
-| `height_cm` | ✓ | **定形**：胶面高 = `height_cm − trim_top_cm − trim_bottom_cm`，按 `anchor` 贴探测框。口径 = **孔底到胶下缘**（不含孔间的齿；`mini-gel` = 6.25） |
+| `height_cm` | ✓ | **定形**：胶面高 = `height_cm − trim_top_cm − trim_bottom_cm`，按 `anchor` 贴探测框。口径 = **孔底到胶下缘**（不含孔间的齿；`mini-gel` = 6.25）。`free_crop` 预设可省 / `null`（取探测框实际高度） |
 | `lane_count` | ✓ | **整块胶**的泳道数 = 种子梳子的齿数（裁过的照片用 `--gel-lanes N` 改） |
 | `lane_pitch_cm` | ✓ | 孔距**先验**：well_grid 在它 ±20% 里搜间距；render 拿实测孔距与它核对（差 >10% 打 `[!] scale`）。`mini-gel` = **0.52**（2026-10-22 由 0.565 改来，见 special-cases §4） |
 | `trim_top_cm` / `trim_bottom_cm` | | 从胶面上/下缘再裁掉的长度，默认 0；命令行 `--trim-top-cm` / `--trim-bottom-cm` 覆盖。别裁到孔（§6） |
@@ -53,7 +53,12 @@ render 在梯子道的剖面上取显著度**前 N 名**的局部极小（梯子
 **不变式**：加载时校验 `lane_count × lane_pitch_cm ≈ width_cm`（容差 10%），不成立直接报错。
 `mini-gel`：15 × 0.52 = 7.8 cm vs 8.6 cm（差 9.3%，在容差内 —— 15 个孔只占约 7.8 cm，两侧各有 0.4–0.6 cm 没有孔）。
 
-`--gel-cm WxH` 只覆盖**已加载预设**里的宽高，不能单独用。
+**自由尺寸预设（`free_crop: true`）**：不查 10% 不变式；`height_cm` 可省或 `null`（= 由 Crop 框实际高度决定）；
+`width_cm` / `lane_pitch_cm` 至少给一个，缺的那个按 `lane_count` 推导（`width/lane_count` 或 `lane_count × pitch`，取 4 位小数）。
+内置 `custom`（`src/epcraft/data/gel_size_custom.json`：8.6 cm 宽、自由高、15 道、0.52 cm）。`--gel-size custom` /
+`--gel-size mini-gel` 是内置快捷名，解析到 `epcraft.data_dir()` 下的 JSON，等价于写文件路径。
+
+`--gel-cm WxH` 只覆盖**已加载预设**里的宽高，不能单独用（自由预设给了高就回到「按预设高定形」）。
 
 **照片裁过（只含 N 条泳道）→ `--gel-lanes N`**：定标改用 `N × lane_pitch_cm`，梳子也只有 N 齿。
 不声明就会拿裁后的画面当整块 8.6 cm 胶，尺寸整体错。
@@ -88,6 +93,10 @@ render 在梯子道的剖面上取显著度**前 N 名**的局部极小（梯子
 **这一级的框可以事后调**：render 把裁切框画在 `Crop` 画板的照片预览上（§4）。用户挪 / 转 / 按 Shift 等比缩放这个框，
 sync 就从 `ep-meta.photo` 的**原图**按新框重裁胶面图、原地换像素（§9a）；`02 - Lanes` 的线按胶面 cm 不动。
 框的宽定标（px/cm），高按预设比例（`width_cm : height_cm − trims`），不读画出来的高。亮度/对比度、透视矫正仍不管。
+
+**自由尺寸预设（`free_crop`，如 `custom`）**：宽、高可以**分别拖**（任意长宽比，不必按 Shift）。`crop detect` 按框的
+实际宽高定形；`crop-to-lanes` 按框推算 `height_cm = width_cm × 框高宽比` 并重裁胶面图、同步改写 `ep-meta.gel.height_cm`，
+二次运行 0 改动；`export/import --canvas crop` 也接受任意比例。`sync` 仍以文档里已有胶面图的像素尺寸为准。
 
 ## 4. 文档结构（`fig.vectorcraft`）
 
@@ -206,7 +215,7 @@ marker 标签表、**上一次的泳道中心**（给标签匹配用）、上一
 |---|---|
 | `crop` 图层应当恰好一个 4 角闭合形状（找到 N 个） | 删掉多的 / 撤销删除 |
 | 框不是矩形（某角偏 >0.5°，或对边差 >0.5%） | 撤销变形；只能挪、转、缩放 |
-| 框的长宽比 `h/w` 与预设差 >1%（`… vs …`） | 按住 Shift 等比缩放 |
+| 框的长宽比 `h/w` 与预设差 >1%（`… vs …`） | 按住 Shift 等比缩放（`free_crop` 预设没有这条） |
 | `photo` 图不见了，或被非等比缩放 | 只能重新 render |
 
 框有一部分出了照片**不算错**：`crop_face` 和 render 一样夹到画布里，打同样的 `[!] clipped` 警告

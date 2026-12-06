@@ -176,16 +176,25 @@ def preset_of(args, meta):
 
 
 def gel_of(preset, lane_count=None):
-    """预设 → ep-meta 的 gel 几何（spec §5.4 的 gel{width_cm,height_cm,lane_count,lane_pitch_cm}）。"""
-    return {"width_cm": float(preset["width_cm"]), "height_cm": float(preset["height_cm"]),
+    """预设 → ep-meta 的 gel 几何（spec §5.4 的 gel{width_cm,height_cm,lane_count,lane_pitch_cm}）。
+
+    自由尺寸预设（free_crop）的 height_cm 可以是 None（由 Crop 框实际高宽比定）。"""
+    height = preset.get("height_cm")
+    return {"width_cm": float(preset["width_cm"]),
+            "height_cm": float(height) if height is not None else None,
             "lane_count": int(lane_count if lane_count is not None else preset["lane_count"]),
             "lane_pitch_cm": float(preset["lane_pitch_cm"])}
 
 
 def preset_record(preset):
-    """预设 → 写进 ep-meta 的 preset（只留形状与 trim / anchor）。"""
-    return {k: preset[k] for k in ("width_cm", "height_cm", "lane_count", "lane_pitch_cm",
-                                   "trim_top_cm", "trim_bottom_cm", "anchor") if k in preset}
+    """预设 → 写进 ep-meta 的 preset（只留形状与 trim / anchor）。
+
+    `free_crop` 只在为真时写：固定预设的旧 ep-meta 保持逐字节兼容。"""
+    out = {k: preset[k] for k in ("width_cm", "height_cm", "lane_count", "lane_pitch_cm",
+                                  "trim_top_cm", "trim_bottom_cm", "anchor") if k in preset}
+    if preset.get("free_crop"):
+        out["free_crop"] = True
+    return out
 
 
 def stage1_record(args, preset):
@@ -338,6 +347,17 @@ def photo_of(meta):
 def face_aspect(gel):
     """gel{width_cm,height_cm} → 高宽比（Crop 框的比例校验用）。"""
     return float(gel["height_cm"]) / float(gel["width_cm"])
+
+
+def crop_face_aspect(gel, preset=None):
+    """Crop 框高宽比：自由尺寸预设返回 None（不锁比例），否则 face_aspect(gel)。
+
+    preset 可以是预设本身，也可以是 ep-meta（其 "preset" 里带 free_crop）。"""
+    p = preset if isinstance(preset, dict) else {}
+    inner = p.get("preset") if isinstance(p.get("preset"), dict) else {}
+    if p.get("free_crop") or inner.get("free_crop"):
+        return None
+    return face_aspect(gel)
 
 
 def preview_size(document):
