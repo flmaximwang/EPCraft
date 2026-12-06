@@ -6,7 +6,7 @@
 本模块只做第一级，不碰泳道、条带、坐标记录：
 
     info（detect_gel 的返回）
-      ├─ geometry.rotated_rect_bbox → 旋转后画布里的探测框
+      ├─ geometry.rotated_quad_bbox（有 quad_orig）/ rotated_rect_bbox（--rect）→ 旋转后画布里的探测框
       ├─ 定标：探测框宽 / 物理宽（整块 = preset width_cm；裁过的 = gel_lanes × lane_pitch_cm）
       ├─ 定形：高 = (height_cm − trims) × px_per_cm，按 anchor 取边（宽仍由探测框决定）
       └─ 交叉核对：高度、尺度、出画布 —— 只打 warning，不改图
@@ -19,7 +19,7 @@
 
 本模块只依赖 magick_io / geometry（底层）——不 import lane_fit / band_fit：stage 1 不能反向依赖 stage 2/3。
 """
-from ..gfx.geometry import load_dims_after, rotated_rect_bbox
+from ..gfx.geometry import load_dims_after, rotated_quad_bbox, rotated_rect_bbox
 from ..gfx.magick import read_ppm, to_gray
 
 TOL = 0.10          # 尺度交叉核对的容差（spec §4.4：>10% 才报）
@@ -156,7 +156,7 @@ def compute(info, preset, angle, gel_lanes=None, pitch_px=None):
                 给 False = 不在这里核对（render/probe 改用 well_grid 量出的孔距核对，更准）。
 
     返回 dict：
-      gel_box   : (x0, y0, x1, y1) 旋转后画布坐标（与 geometry.rotated_rect_bbox 同一套）。
+      gel_box   : (x0, y0, x1, y1) 旋转后画布坐标（与 geometry.rotated_quad_bbox 同一套）。
                   **已经按预设定高、按 anchor 取边、trim 也扣掉了**，调用方不要再裁。
       angle     : 本次实际用的角度
       px_per_cm : 旋转画布 px / cm（= gel_box 宽 / 可见宽_cm）
@@ -175,7 +175,14 @@ def compute(info, preset, angle, gel_lanes=None, pitch_px=None):
 
     W0, H0 = info["image"]
     (_, _), (W1, H1) = load_dims_after(path, angle)
-    box, _ = rotated_rect_bbox(info["rect_orig"], angle, (W0, H0), (W1, H1))
+    # 胶面是斜的：rotated_rect_bbox 转的是「外接框」，会把 W·cosθ + H·sinθ 的膨胀带进来
+    # （定标 px_per_cm 偏大、anchor=bottom 时 y0 顶出画布）。有 quad 就把 4 个角点转过去，
+    # angle == 胶体自身倾角时严格轴对齐。--rect 手画的框没有 quad，仍走外接框。
+    quad = info.get("quad_orig")
+    if quad and not info.get("override"):
+        box, _ = rotated_quad_bbox(quad, angle, (W0, H0), (W1, H1))
+    else:
+        box, _ = rotated_rect_bbox(info["rect_orig"], angle, (W0, H0), (W1, H1))
     box_w = box[2] - box[0]
     box_h = box[3] - box[1]
 

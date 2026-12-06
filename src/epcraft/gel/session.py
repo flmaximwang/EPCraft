@@ -106,7 +106,19 @@ def gel_face(image, preset, args, dpi):
     stage1 = {"angle", "gel_box", "size0", "size1"}：Crop 画板要的量（crop.frame_from_stage1 的参数），
     size0 = 自动定向后的原图 (W0, H0)，size1 = 旋转画布 (W1, H1)。裁切本身是 crop.crop_face。
     """
-    info = detect_gel(image, args.longest, args.cue, rect_arg(args.rect), args.ink_thr)
+    # 尺寸先验：只给「知道物理长宽」的预设用。free_crop + height_cm=None（Wave 4 自由尺寸）
+    # 没有可用的高宽比先验，传 None；否则按可见高/可见宽算（裁过的照片按 N × lane_pitch_cm）。
+    aspect = None
+    h_cm = preset.get("height_cm")
+    if h_cm is not None:
+        if args.gel_lanes:
+            vis_w = float(args.gel_lanes) * float(preset.get("lane_pitch_cm") or 0.0)
+        else:
+            vis_w = float(preset.get("width_cm") or 0.0)
+        if vis_w > 0:
+            # 先验描述的是照片里「整块物理胶板」的高宽比；trim_top/bottom_cm 是检出后再扣的
+            aspect = float(h_cm) / vis_w
+    info = detect_gel(image, args.longest, args.cue, rect_arg(args.rect), args.ink_thr, aspect=aspect)
     ang = args.angle if args.angle is not None else round(info["angle_vertical"], 3)
     if args.no_rotate:
         ang = 0.0
