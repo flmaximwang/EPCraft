@@ -266,6 +266,7 @@ def add_commands(sub, probe=None):
     p.add_argument("doc", help="fig.vectorcraft")
     p.add_argument("--markers", help="marker 配置或预设库 JSON")
     p.add_argument("--preset", help="预设编号或关键字")
+    p.add_argument("--lanes", help="泳道配置 JSON（marker_lanes 决定候选道顺序）")
     p.add_argument("--lane", type=int, metavar="N", help="用第 N 条泳道当 marker 道")
     _peak_margins(p)
     _port(p)

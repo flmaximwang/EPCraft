@@ -114,18 +114,18 @@ def _rank(scores):
                                          -int(s["picked"]), int(s["lane"])))
 
 
-def candidates(model, lane):
+def candidates(model, lane, force_candidates=False):
     """候选道号（取舍见模块 docstring）。
 
     `--lane N` 点名 → 只有 N。已经检出过（有 band 线，或 ep-meta 里有 marker_confidence）→ 只认
-    ep-meta.marker_lane。第一次检出 → ep-meta.marker_lanes 整串，ep-meta.marker_lane 排第一；
-    越界的道号丢掉。
+    ep-meta.marker_lane（除非调用方因显式 `--lanes` 覆盖而传 `force_candidates=True`）。
+    第一次检出 → ep-meta.marker_lanes 整串，ep-meta.marker_lane 排第一；越界的道号丢掉。
     """
     if lane is not None:
         return [int(lane)]
     first = int(model["marker_lane"])
     meta = model["meta"]
-    if model["bands"] or meta.get("marker_confidence"):
+    if not force_candidates and (model["bands"] or meta.get("marker_confidence")):
         return [first]
     out = []
     for k in [first] + [int(v) for v in (meta.get("marker_lanes") or [])]:
@@ -135,7 +135,7 @@ def candidates(model, lane):
 
 
 def plan(model, png, lane=None, document=None, transformed_png=None,
-         top_margin_cm=None, bottom_margin_cm=None):
+         top_margin_cm=None, bottom_margin_cm=None, force_candidates=False):
     """重检计划（不碰文档；给了 document 才顺手算出 band 线操作）：{lane, source, bands, old, ops, ...}。
 
     model           = Lanes / Workbench 模型；
@@ -152,7 +152,8 @@ def plan(model, png, lane=None, document=None, transformed_png=None,
         raise RuntimeError("ep-meta 里没有 marker 标签的 MW 槽（marker_labels 空、也没有 band 线）—— 重新 render")
     need = len(mws)
     scores = _lane_scores_many(model, png, lane, need, transformed_png=transformed_png,
-                               top_margin_cm=top_margin_cm, bottom_margin_cm=bottom_margin_cm)
+                               top_margin_cm=top_margin_cm, bottom_margin_cm=bottom_margin_cm,
+                               force_candidates=force_candidates)
     best, (bands, notes, conf), rejected = _select(scores, mws)
     old = [{"mw": float(b["mw"]), "y_cm": float(b["y_cm"])} for b in model["bands"]]
     ops = None
@@ -171,11 +172,11 @@ def plan(model, png, lane=None, document=None, transformed_png=None,
 
 
 def _lane_scores_many(model, png, lane, need, transformed_png=None,
-                      top_margin_cm=None, bottom_margin_cm=None):
+                      top_margin_cm=None, bottom_margin_cm=None, force_candidates=False):
     """候选道逐条重叫峰（候选顺序 = candidates()）。检峰边距显式透传给 pick_marker。"""
     return [_lane_scores(model, png, n, need, transformed_png=transformed_png,
                          top_margin_cm=top_margin_cm, bottom_margin_cm=bottom_margin_cm)
-            for n in candidates(model, lane)]
+            for n in candidates(model, lane, force_candidates=force_candidates)]
 
 
 def _select(scores, mws):

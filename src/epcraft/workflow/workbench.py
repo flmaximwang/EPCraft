@@ -1358,6 +1358,15 @@ def cmd_lane_label(args):
             if vc_file.text_info(node)["text"] != text:
                 ops.append({"op": "set_text", "id": node["id"], "text": text})
     patch = {"lane_names": [_named(v) for v in names], "trim_lanes": trim}
+    if getattr(args, "lanes", None) and not wconfig.is_no_marker(args, meta):
+        lcfg, _ = wconfig.load_cfg(args.lanes, "泳道配置")
+        if lcfg.get("marker_lanes"):
+            saved_mk = meta.get("marker_config")
+            mk_cfg = saved_mk if isinstance(saved_mk, dict) and saved_mk.get("path") else None
+            cand = wconfig.marker_lanes(args, meta, n, lanes_path=args.lanes, marker_cfg=mk_cfg)
+            patch["marker_lanes"] = list(cand)
+            if not model["bands"] and not meta.get("marker_confidence"):
+                patch["marker_lane"] = cand[0]
     if names_from_cfg or any(a is not None for a in angles):
         patch["lane_angles"] = angles
     if (getattr(args, "label_angle", None) is not None
@@ -1570,18 +1579,27 @@ def cmd_marker_band_detect(args):
     cfg = wconfig.marker_config(args, meta)
     from ..config import load_markers
     _mcfg, labels, mk_note = load_markers(cfg["path"], cfg["preset"])
-    cand = wconfig.marker_lanes(args, meta, n, lanes_path=getattr(args, "lanes", None), marker_cfg=cfg)
+    lanes_path = getattr(args, "lanes", None)
+    explicit_marker_lanes = []
+    if lanes_path:
+        lcfg, _ = wconfig.load_cfg(lanes_path, "泳道配置")
+        explicit_marker_lanes = [int(v) for v in (lcfg.get("marker_lanes") or []) if 1 <= int(v) <= n]
+    cand = wconfig.marker_lanes(args, meta, n, lanes_path=lanes_path, marker_cfg=cfg)
     mws, mnotes = wb.marker_mws(labels)
     if not mws:
         raise RuntimeError("marker 标签里没有 MW 数字 —— 检查 %s" % cfg["path"])
     explicit = getattr(args, "markers", None) is not None or getattr(args, "preset", None) is not None
     if explicit:
         model = _marker_model(model, labels)
-    if model.get("marker_lane") is None:
+    first_detect = model.get("marker_lane") is None or (not model["bands"] and not meta.get("marker_confidence"))
+    lanes_override = bool(explicit_marker_lanes and getattr(args, "lane", None) is None
+                          and (model.get("marker_lane") is None or int(model["marker_lane"]) not in explicit_marker_lanes))
+    if first_detect or lanes_override:
         model = dict(model, marker_lane=cand[0], meta=dict(model["meta"], marker_lanes=list(cand)))
     rk = marker_redetect.plan(model, ctx["png"], lane=getattr(args, "lane", None),
                               document=ctx["document"], transformed_png=t_png,
-                              top_margin_cm=top_cm, bottom_margin_cm=bottom_cm)
+                              top_margin_cm=top_cm, bottom_margin_cm=bottom_cm,
+                              force_candidates=lanes_override)
     for line in marker_redetect.format_plan(rk):
         print(line)
     for note in list(mnotes) + list(rk.get("notes") or []):

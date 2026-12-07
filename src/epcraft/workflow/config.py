@@ -255,9 +255,12 @@ def marker_config(args, meta):
 def marker_lanes(args, meta, lane_count, lanes_path=None, marker_cfg=None):
     """marker 候选道 → [int]（1 起，按优先顺序）。
 
-    `--lane N` 点名 → 只有它（越界报错）。否则取配置里的候选串：`--lanes` 文件的 `marker_lanes`
-    （按顺序）+ marker 配置的 `marker_lane`（追加在末尾，已在串里的不重复）—— 与旧 render 同一口径；
-    两处都没给 → 用 ep-meta.marker_lanes；都没有 → [1]。越界的道号丢掉。
+    优先级：
+    1. `--lane N` 点名 → 只有它（越界报错）；
+    2. 显式 `--lanes` 文件里给了非空 `marker_lanes` → 按顺序取它，再把 marker 配置的
+       `marker_lane` 追加在末尾兜底（不重复，与旧 render 同一口径）；
+    3. 否则沿用 `ep-meta.marker_lanes`（避免续跑或切 preset 时被 marker 配置的默认道覆盖）；
+    4. `ep-meta` 也没有时才用 marker 配置的 `marker_lane`；都没有 → `[1]`。越界的道号丢掉。
     """
     lane = getattr(args, "lane", None)
     if lane is not None:
@@ -269,13 +272,19 @@ def marker_lanes(args, meta, lane_count, lanes_path=None, marker_cfg=None):
     if lanes_path:
         cfg, _labels = load_cfg(lanes_path, "泳道配置")
         cand += [int(v) for v in (cfg.get("marker_lanes") or [])]
-    if marker_cfg is not None:
-        mcfg, _labels, _note = load_markers(marker_cfg["path"], marker_cfg["preset"])
-        if mcfg.get("marker_lane") is not None:
-            cand.append(int(mcfg["marker_lane"]))
-    if not cand:
+    if cand:
+        if marker_cfg is not None:
+            mcfg, _labels, _note = load_markers(marker_cfg["path"], marker_cfg["preset"])
+            if mcfg.get("marker_lane") is not None:
+                cand.append(int(mcfg["marker_lane"]))
+    else:
         saved = meta.get("marker_lanes")
-        cand = [int(v) for v in saved] if isinstance(saved, list) and saved else []
+        if isinstance(saved, list) and saved:
+            cand = [int(v) for v in saved]
+        elif marker_cfg is not None:
+            mcfg, _labels, _note = load_markers(marker_cfg["path"], marker_cfg["preset"])
+            if mcfg.get("marker_lane") is not None:
+                cand.append(int(mcfg["marker_lane"]))
     cand = [c for c in cand if 1 <= c <= lane_count]
     return list(dict.fromkeys(cand)) or [1]
 

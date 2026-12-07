@@ -223,10 +223,78 @@ def test_config_memory_flows_between_stages():
             assert status == 2 and "bogus" in errors, errors
 
 
+def test_entry_pipeline_honors_lanes_json_marker_lanes():
+    """从 crop-to-lanes 下游 `--entry` 续跑时：
+    1. 省略 `--lanes` 必须保留 ep-meta.marker_lanes，不能被 marker preset 的默认 marker_lane 覆盖；
+    2. 在 `lane-label` 或 `lanes-to-transform` 入口传入 `--lanes` 必须读 `marker_lanes`，
+       不能掉回 preset 默认道（如道 3）。"""
+    with tempfile.TemporaryDirectory() as directory:
+        root = Path(directory)
+        photo = root / "photo.png"
+        photo.write_bytes(gel_png(MARK_PASS, pad_cm=PAD_CM))
+        preset = root / "gel.json"
+        preset.write_text(json.dumps({"name": "synthetic", "width_cm": W_CM, "height_cm": H_CM,
+                                      "lane_count": len(LANES), "lane_pitch_cm": W_CM / len(LANES)}),
+                          encoding="utf-8")
+        # marker 预设故意把默认 marker_lane 设成 3（区别于 lanes.json 的 [1]）
+        markers = root / "markers_lane3.json"
+        base_mk = json.loads(Path(_marker_cfg(str(root / "base"))["path"]).read_text(encoding="utf-8"))
+        base_mk["marker_lane"] = 3
+        markers.write_text(json.dumps(base_mk, ensure_ascii=False), encoding="utf-8")
+        lanes = root / "lanes.json"
+        lanes.write_text(json.dumps({"labels": ["M", "Sample A", "Sample B"], "marker_lanes": [1]}),
+                         encoding="utf-8")
+        offsets = round(PAD_CM * PPC)
+        bbox = f"{offsets},{offsets},{offsets + round(W_CM * PPC)},{offsets + round(H_CM * PPC)}"
+
+        def _prep_doc(name):
+            doc = root / name
+            _run("canvas", "init-canvas", doc, "--dpi", DPI)
+            tabs = _Tabs()
+            tabs.open(doc)
+            return doc, tabs
+
+        # (a) crop-to-lanes 时没给 --lanes（落到 preset 默认道 3），随后从 --entry=lane-label 带 --lanes 跑到底
+        doc_a, tabs_a = _prep_doc("entry_label.vectorcraft")
+        with patch.object(control, "listening", return_value=True), patch.object(control, "Client", return_value=tabs_a):
+            _run("canvas", "img-to-crop", photo, "--doc", doc_a, "--gel-size", preset, "--dpi", DPI)
+            _run("crop", "detect", doc_a, "--rect", bbox, "--no-rotate")
+            _run("canvas", "crop-to-lanes", doc_a, "--markers", markers)
+            assert document.load_meta(tabs_a.document_json())["marker_lanes"] == [3]
+            _run("pipeline", doc_a, "--entry=lane-label", "--lanes", lanes)
+            meta_a = document.load_meta(tabs_a.document_json())
+            assert meta_a["marker_lane"] == 1, meta_a
+            assert meta_a["marker_lanes"][0] == 1, meta_a
+
+        # (b) crop-to-lanes 时没给 --lanes，直接从 --entry=lanes-to-transform 带 --lanes 跑到底（跳过 lane-label）
+        doc_b, tabs_b = _prep_doc("entry_transform.vectorcraft")
+        with patch.object(control, "listening", return_value=True), patch.object(control, "Client", return_value=tabs_b):
+            _run("canvas", "img-to-crop", photo, "--doc", doc_b, "--gel-size", preset, "--dpi", DPI)
+            _run("crop", "detect", doc_b, "--rect", bbox, "--no-rotate")
+            _run("canvas", "crop-to-lanes", doc_b, "--markers", markers)
+            _run("pipeline", doc_b, "--entry=lanes-to-transform", "--lanes", lanes)
+            meta_b = document.load_meta(tabs_b.document_json())
+            assert meta_b["marker_lane"] == 1, meta_b
+            assert meta_b["marker_lanes"][0] == 1, meta_b
+
+        # (c) crop-to-lanes 时给过 --lanes，后续 --entry=crop-to-lanes 不再传 --lanes：不得退回 preset 默认道 3
+        doc_c, tabs_c = _prep_doc("entry_memory.vectorcraft")
+        with patch.object(control, "listening", return_value=True), patch.object(control, "Client", return_value=tabs_c):
+            _run("canvas", "img-to-crop", photo, "--doc", doc_c, "--gel-size", preset, "--dpi", DPI)
+            _run("crop", "detect", doc_c, "--rect", bbox, "--no-rotate")
+            _run("canvas", "crop-to-lanes", doc_c, "--markers", markers, "--lanes", lanes)
+            assert document.load_meta(tabs_c.document_json())["marker_lanes"] == [1, 3]
+            _run("pipeline", doc_c, "--entry=crop-to-lanes")
+            meta_c = document.load_meta(tabs_c.document_json())
+            assert meta_c["marker_lane"] == 1, meta_c
+            assert meta_c["marker_lanes"] == [1, 3], meta_c
+
+
 def run():
     cases = (test_offline_pipeline_and_init, test_full_pipeline_repeat_and_resume,
              test_margin_preflight_fails_before_connecting,
-             test_config_memory_flows_between_stages)
+             test_config_memory_flows_between_stages,
+             test_entry_pipeline_honors_lanes_json_marker_lanes)
     for case in cases:
         case()
     print(f"test_pipeline {len(cases)}/{len(cases)} passed")
