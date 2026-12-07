@@ -30,6 +30,37 @@ def smooth(values, half_rows):
             for i in range(n)]
 
 
+def _walk_up(y, sm, i, y_up, min_ink):
+    """Walk up from row i while the smoothed ink stays above min_ink, clamped at y_up (§4.2).
+
+    → (a, stop): the last row that passed, and stop ∈ {"end", "mid", None} exactly like `_walk`.
+    """
+    a = i
+    while a > 0 and y[a - 1] >= y_up - FUZZ and sm[a - 1] > min_ink:
+        a -= 1
+    if a == 0:
+        stop = "end"
+    elif sm[a - 1] > min_ink:
+        stop = "mid"
+    else:
+        stop = None
+    return a, stop
+
+
+def _walk_down(y, sm, i, y_dn, min_ink):
+    """Walk down from row i while the smoothed ink stays above min_ink, clamped at y_dn (§4.2)."""
+    b = i
+    while b + 1 < len(sm) and y[b + 1] <= y_dn + FUZZ and sm[b + 1] > min_ink:
+        b += 1
+    if b == len(sm) - 1:
+        stop = "end"
+    elif sm[b + 1] > min_ink:
+        stop = "mid"
+    else:
+        stop = None
+    return b, stop
+
+
 def _walk(y, sm, i, y_up, y_dn, min_ink):
     """Walk outward from row i while the smoothed ink stays above min_ink (§4.2 step 3).
 
@@ -38,25 +69,8 @@ def _walk(y, sm, i, y_up, y_dn, min_ink):
     "mid" = the row just outside is still above min_ink but lies past the neighbour limit,
     None = the ink fell below min_ink.
     """
-    n = len(sm)
-    a = i
-    while a > 0 and y[a - 1] >= y_up - FUZZ and sm[a - 1] > min_ink:
-        a -= 1
-    b = i
-    while b + 1 < n and y[b + 1] <= y_dn + FUZZ and sm[b + 1] > min_ink:
-        b += 1
-    if a == 0:
-        up = "end"
-    elif sm[a - 1] > min_ink:
-        up = "mid"
-    else:
-        up = None
-    if b == n - 1:
-        dn = "end"
-    elif sm[b + 1] > min_ink:
-        dn = "mid"
-    else:
-        dn = None
+    a, up = _walk_up(y, sm, i, y_up, min_ink)
+    b, dn = _walk_down(y, sm, i, y_dn, min_ink)
     return a, b, up, dn
 
 
@@ -163,3 +177,42 @@ def _peak_in(y, ink, y0, y1):
     if b < a:
         return 0.0
     return max(ink[a:b + 1])
+
+
+def _valley_index(sm, i_a, i_b):
+    """Row index of the lowest smoothed ink in the closed span [i_a, i_b] (§4.2 clustering).
+
+    Ties (equal ink) break towards the span midpoint, so a flat valley floors on the divider a
+    reader would draw.  The span is inclusive and its bounds are swapped when needed.
+    """
+    lo, hi = (i_a, i_b) if i_a <= i_b else (i_b, i_a)
+    mid = (lo + hi) / 2.0
+    best = lo
+    best_key = (sm[lo], abs(lo - mid))
+    for j in range(lo + 1, hi + 1):
+        key = (sm[j], abs(j - mid))
+        if key < best_key:
+            best, best_key = j, key
+    return best
+
+
+def peak_clusters(y, band_ys, sm, min_ink):
+    """Partition sorted band positions into peak clusters → [[band index, ...], ...] (§4.2).
+
+    Two adjacent bands belong to the same cluster when the smoothed top-hat ink between them
+    never drops back to the baseline, i.e. `sm[valley] > min_ink`; otherwise the valley really is
+    background and each band keeps its own baseline.  A lone band is a cluster of one and is
+    measured exactly as before (full backward compatibility).
+    """
+    n = len(band_ys)
+    if n == 0:
+        return []
+    idx = [_nearest(y, v) for v in band_ys]
+    clusters = [[0]]
+    for k in range(1, n):
+        iv = _valley_index(sm, idx[k - 1], idx[k])
+        if sm[iv] > min_ink:
+            clusters[-1].append(k)
+        else:
+            clusters.append([k])
+    return clusters

@@ -116,7 +116,7 @@ def quantify(
 ### 6.2 `plot-quant`（`src/epcraft/plotting/quant.py`）
 
 - 在 `ratio` 与 `replicate` 两种模式下：
-  - 被 `--drop-sample` 剔除的成员维持空心橙框（`DROP_RGB`），图例 `dropped sample`；
+  - 被 `--drop-sample` 剔除的成员绘制为同绿色系叉号（`DROP_SAMPLE_RGB`），图例 `dropped sample`；
   - 未剔除且 `out_of_range: true` 且有数值的外推成员绘制为空心红框（`markerfacecolor="white"`, `markeredgecolor=OOR_RGB`, `markeredgewidth=1.8`，标签同色 `OOR_RGB`），图例新增 `extrapolated sample`；
   - 范围内有效成员维持实心蓝框（`SAMPLE_RGB`），图例 `sample`。
 - 面板页脚汇总行：当 `est.get("extrapolated")` 为 `True` 时，在最终浓度行末尾追加 ` · extrapolated`。

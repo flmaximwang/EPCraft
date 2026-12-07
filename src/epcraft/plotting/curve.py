@@ -27,7 +27,8 @@ from .. import densitometry
 
 from .render import (ANN_FONT, ANN_STEP, AXIS_FONT, CURVE_FRAME_RGB,
                     CURVE_LEGEND_FONT, CURVE_RIGHT_PAD, CURVE_SUB_FONT,
-                    CURVE_TICK_FONT, CURVE_TITLE_FONT, CurveAxes, DPI, DROP_RGB,
+                    CURVE_TICK_FONT, CURVE_TITLE_FONT, CurveAxes, DPI,
+                    DROP_POINT_RGB, DROP_SAMPLE_RGB,
                     ERROR_BAR_AXIS, ERR_BAR_MIN_PX, ERR_RGB, GUIDE_LABEL_MIN,
                     GUIDE_RGB, LEFT_PAD, LINE_RGB, LaneLabelWarning, MARK_FONT,
                     MUTED_RGB, OOR_RGB, POINT_R, POINT_RGB, POINT_STROKE_RGB,
@@ -214,12 +215,31 @@ def _quant_lanes(quant):
     return out
 
 
+def _band_key(band):
+    """A band selector → its canonical key: `None`, an `int`, or a `'2+3'` multi-band string.
+
+    `quant.json` stores a multi-band member's summed bands as `'2+3'`; the CLI's selected pairs
+    carry the same string, so both sides compare equal after this normalisation.
+    """
+    if band is None:
+        return None
+    if isinstance(band, str):
+        try:
+            return "+".join(str(index) for index in sorted(int(part) for part in band.split("+")))
+        except (TypeError, ValueError):
+            raise ValueError("带号必须是整数、2+3 这种多带和或 None（收到 %r）" % (band,))
+    try:
+        return int(band)
+    except (TypeError, ValueError):
+        raise ValueError("带号必须是整数、2+3 这种多带和或 None（收到 %r）" % (band,))
+
+
 def _selected_pairs(selected_bands):
     """Normalise `selected_bands` → a set of (lane, band) pairs; `None` means every band.
 
     The CLI passes the ``(lane, band)`` pairs whose local peaks were drawn on the band plot, so
     the curve picture can show exactly those samples.  A missing band index is `None` (a blank
-    standard lane has no band at all).
+    standard lane has no band at all); a multi-band member keeps its canonical `'2+3'` key.
     """
     if selected_bands is None:
         return None
@@ -239,16 +259,9 @@ def _selected_pairs(selected_bands):
             lane_no = int(lane)
         except (TypeError, ValueError):
             raise ValueError("selected_bands 的泳道号必须是整数（收到 %r）" % (lane,))
-        if band is None:
-            index = None
-        else:
-            if isinstance(band, bool):
-                raise ValueError("selected_bands 的带号必须是整数或 None（收到 %r）" % (band,))
-            try:
-                index = int(band)
-            except (TypeError, ValueError):
-                raise ValueError("selected_bands 的带号必须是整数或 None（收到 %r）" % (band,))
-        out.add((lane_no, index))
+        if isinstance(band, bool):
+            raise ValueError("selected_bands 的带号必须是整数、2+3 或 None（收到 %r）" % (band,))
+        out.add((lane_no, _band_key(band)))
     return out
 
 
@@ -266,8 +279,8 @@ def _select_quant(quants, selected):
                 key = None
             else:
                 try:
-                    key = int(idx)
-                except (TypeError, ValueError):
+                    key = _band_key(idx)
+                except ValueError:
                     key = None
             if (no, key) in selected:
                 keep.append(band)
@@ -821,28 +834,30 @@ def _draw_curve_main(fig, geo):
                               markeredgewidth=0.9, zorder=5)
             used_handle = used_handle or handle
         else:
-            handle, = ax.plot([p["volume"]], [p["mass"]], marker="o",
+            handle, = ax.plot([p["volume"]], [p["mass"]], marker="x",
                               markersize=POINT_R * 2 * 72 / DPI, linestyle="none",
-                              markerfacecolor="white", markeredgecolor=_mcolor(DROP_RGB),
-                              markeredgewidth=1.8, zorder=5)
+                              markerfacecolor="none", markeredgecolor=_mcolor(DROP_POINT_RGB),
+                              markeredgewidth=2.0, zorder=5)
             dropped_handle = dropped_handle or handle
 
     sample_handles = {}
     for s in geo["samples"]:
         if s.get("dropped"):
             kind = "dropped sample"
-            facecolor = "white"
-            edgecolor = _mcolor(DROP_RGB)
-            edgewidth = 1.8
+            marker = "x"
+            facecolor = "none"
+            edgecolor = _mcolor(DROP_SAMPLE_RGB)
+            edgewidth = 2.0
         else:
             series_name = _safe_ascii(s["series"], 24) if s.get("series") else ""
             base_kind = f"sample: {series_name}" if series_name else "sample"
             kind = ("extrapolated sample" if s["outside"] else
                     "unquantified sample" if s["out"] else base_kind)
+            marker = "s"
             facecolor = "white" if s["out"] else _mcolor(SAMPLE_RGB)
             edgecolor = _mcolor(OOR_RGB if s["out"] else SAMPLE_STROKE_RGB)
             edgewidth = 1.8 if s["out"] else 0.8
-        handle, = ax.plot([s["area"]], [s["mass"]], marker="s",
+        handle, = ax.plot([s["area"]], [s["mass"]], marker=marker,
                           markersize=SAMPLE_HALF * 2 * 72 / DPI, linestyle="none",
                           markerfacecolor=facecolor,
                           markeredgecolor=edgecolor,
@@ -873,7 +888,7 @@ def _draw_curve_main(fig, geo):
     for s, own in zip(geo["samples"], sample_boxes):
         tx, ty, align, box = _place_label(s["label"], MARK_FONT, s["x"], s["y"], boxes,
                                           font, geo["main_box"], skip=own)
-        label_rgb = DROP_RGB if s.get("dropped") else (OOR_RGB if s["out"] else SAMPLE_RGB)
+        label_rgb = DROP_SAMPLE_RGB if s.get("dropped") else (OOR_RGB if s["out"] else SAMPLE_RGB)
         _fig_text(fig, tx, ty, s["label"], MARK_FONT, label_rgb,
                   ha=align, font=font)
         boxes.append(box)

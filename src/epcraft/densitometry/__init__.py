@@ -18,6 +18,7 @@ the contracts and helpers they share:
     bands.py      §4.1 band math: smoothing, the ink walk, integration windows, the flank ramp
     lanes.py      §4.1 / R8 lane grammar (`--lanes`)
     json_io.py    the chain's JSON I/O plus the report v2 validation `measure` relies on
+    deconv.py     §4.5: pure-stdlib Levenberg-Marquardt multi-Gaussian peak deconvolution
     measure.py    §4.2-§4.4: report v2 → dens.json (areas on the flank baseline)
     curve.py      §2.6, §2.7, §2.9, §4.5: dens.json + `--std` → curve.json
     layout.py     display width and number formatters shared by the two terminal tables (§5)
@@ -43,12 +44,14 @@ formatters).  Patching `epcraft.densitometry.measure` still reaches the CLI, bec
 this module's attribute at call time.
 """
 
-from .bands import _flank_levels, _ramp_at, _ramp_dict, area_of, flank_ramp, smooth, walk_window
+from .bands import (_flank_levels, _ramp_at, _ramp_dict, area_of, flank_ramp, peak_clusters,
+                    smooth, walk_window)
 from .contracts import (BASELINES, CURVE_KIND, CURVE_SUFFIX, DOC_SUFFIX, FITS, FLANK_CM, FUZZ,
                         KIND, MAX_DY_SPREAD, MIN_INK, NO_SCATTER_NOTE, QUANT_KIND, QUANT_SUFFIX,
                         REPORT_KIND, REPORT_PATH_KEY, REPORT_SUFFIX, SKIP_NOTE, SMOOTH_CM, UNITS,
                         VERSION, WINDOW_TEXT)
 from .curve import _linfit, _profile_arrays, build_curve, format_curve, parse_std
+from .deconv import fit_gaussians
 from .json_io import load_json, load_report, report_path, write_json
 from .lanes import parse_lanes
 from .layout import _dwidth
@@ -60,9 +63,11 @@ __all__ = [
     "BASELINES", "CURVE_KIND", "CURVE_SUFFIX", "DOC_SUFFIX", "FITS", "FLANK_CM", "FUZZ", "KIND",
     "MAX_DY_SPREAD", "MIN_INK", "NO_SCATTER_NOTE", "QUANT_KIND", "QUANT_SUFFIX", "REPORT_KIND",
     "REPORT_PATH_KEY", "REPORT_SUFFIX", "SKIP_NOTE", "SMOOTH_CM", "UNITS", "VERSION", "WINDOW_TEXT",
-    "area_of", "build_curve", "flank_ramp", "format_curve", "format_quant", "format_quant_report",
+    "area_of", "build_curve", "fit_gaussians", "flank_ramp", "format_curve", "format_quant",
+    "format_quant_report",
     "load_json", "load_report", "measure", "parse_drop_sample", "parse_lanes", "parse_sample",
-    "parse_sample_band", "parse_std", "quantify", "report_path", "smooth", "walk_window",
+    "parse_sample_band", "parse_std", "peak_clusters", "quantify", "report_path", "smooth",
+    "walk_window",
     "write_json",
     "_dwidth", "_flank_levels", "_linfit", "_profile_arrays", "_ramp_at", "_ramp_dict",
 ]

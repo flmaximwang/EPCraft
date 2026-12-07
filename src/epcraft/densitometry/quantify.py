@@ -28,21 +28,49 @@ from .contracts import (
     VERSION,
     _SKIP_NOTE_RE,
 )
+from .curve import _parse_band_spec
 from .layout import _fmt_eq, _fmt_fixed, _fmt_sig, _fmt_trim, _fmt_value
 from .values import _area_of, _finite_number, _num, _runs
 
 
 # ------------------------------------------------------------------ parsers
 
-_MEMBER_RE = re.compile(r"^\s*([0-9]+)(?::([0-9]+))?(?:@([^\s@:]+))?\s*$")
+_MEMBER_RE = re.compile(r"^\s*([0-9]+)(?::([^@,\s]*))?(?:@([^\s@:]+))?\s*$")
+
+
+def _member_indices(band_spec):
+    """A `--sample` member's band spec → the 1-based indices it names (`[]` for `None`).
+
+    `None` means "pick the band" (strongest / `--sample-band` window / largest area); an `int` is
+    one band; a canonical `'2+3'` string — or a list/tuple of ints — is a multi-band sum.
+    """
+    if band_spec is None:
+        return []
+    try:
+        if isinstance(band_spec, (list, tuple)):
+            return [int(part) for part in band_spec]
+        if isinstance(band_spec, str):
+            return [int(part) for part in band_spec.split("+")]
+        return [int(band_spec)]
+    except (TypeError, ValueError):
+        raise RuntimeError("quantify：多带和的每一段都必须是正整数（收到 %r）" % (band_spec,))
+
+
+def _member_band_key(band_spec, bands):
+    """The `members[].band` value: a single band's index (`int`) or the canonical `'2+3'` sum."""
+    if band_spec is not None and isinstance(band_spec, (str, list, tuple)):
+        return "+".join(str(index) for index in sorted(_member_indices(band_spec)))
+    return bands[0].get("index")
 
 
 def parse_sample(text):
     """Parse `--sample NAME=LANE[:BAND][@RATIO],...` into `{"name": str, "members": [...]}`.
 
-    Within a series, `@RATIO` (`sample_standard_ratio > 0`) must be either omitted for every
-    member (defaulting to `1.0`) or given for every member; mixing is refused.  Duplicate lanes
-    in the same series are refused.
+    `:BAND` is one 1-based index (`:2`) or a multi-band sum (`:2+3`), stored canonically as
+    `'2+3'` only when it really sums several bands; the same grammar as `--std` (`*` is not a
+    sample selector).  Within a series, `@RATIO` (`sample_standard_ratio > 0`) must be either
+    omitted for every member (defaulting to `1.0`) or given for every member; mixing is refused.
+    Duplicate lanes in the same series are refused.
     """
     raw = "" if text is None else str(text).strip()
     if not raw or "=" not in raw:
@@ -63,7 +91,8 @@ def parse_sample(text):
             raise RuntimeError("--sample %s 里有空成员：%r" % (name, text))
         m = _MEMBER_RE.match(tok)
         if not m:
-            raise RuntimeError("--sample %s 的成员格式不对：%r（应为 LANE[:BAND][@RATIO]）" % (name, tok))
+            raise RuntimeError("--sample %s 的成员格式不对：%r（应为 LANE[:BAND][@RATIO]，"
+                               "多带写成 LANE:2+3）" % (name, tok))
         lane = int(m.group(1))
         if lane < 1:
             raise RuntimeError("--sample %s 的泳道号必须 ≥ 1：%r" % (name, tok))
@@ -73,9 +102,10 @@ def parse_sample(text):
 
         band = None
         if m.group(2) is not None:
-            band = int(m.group(2))
-            if band < 1:
-                raise RuntimeError("--sample %s 的带号必须 ≥ 1：%r" % (name, tok))
+            band = _parse_band_spec(m.group(2), "--sample %s" % name, tok)
+            if band == "*":
+                raise RuntimeError("--sample %s 不支持 *（那条是整条泳道；要合计多个带写成 "
+                                   "LANE:2+3）：%r" % (name, tok))
 
         ratio = None
         if m.group(3) is not None:
@@ -308,17 +338,31 @@ def _line_sd(area, equiv, fit, stats):
 # ------------------------------------------------------------------ band selection
 
 def _select_band(lane, band_index, sample_band, baseline):
-    """Pick the single target band dict in `lane` by explicit index, MW window, or max area."""
+    """Pick the target band dict(s) in `lane` by explicit index(es), MW window, or max area.
+
+    Always a list: one band for a single selector, one per summed index for a canonical
+    ``'2+3'`` spec.  A multi-band spec never falls back to the window: every named index must
+    exist in that lane, or the member is refused with the same voice as the single-band case.
+    """
     no = lane["lane"]
     bands = [b for b in lane["bands"] if isinstance(b, dict)]
     if not bands:
         raise RuntimeError("quantify：泳道 %d 没有检测到任何条带" % no)
 
     if band_index is not None:
-        for b in bands:
-            if b.get("index") == band_index:
-                return b
-        raise RuntimeError("quantify：泳道 %d 没有第 %d 号带" % (no, band_index))
+        wanted = _member_indices(band_index)
+        by_index = {}
+        for band in bands:
+            index = band.get("index")
+            if isinstance(index, int) and not isinstance(index, bool):
+                by_index.setdefault(index, band)
+        missing = [index for index in wanted if index not in by_index]
+        if missing:
+            if len(wanted) == 1:
+                raise RuntimeError("quantify：泳道 %d 没有第 %d 号带" % (no, missing[0]))
+            raise RuntimeError("quantify：泳道 %d 没有第 %s 号带（多带和 %r 的每个带都要在这条泳道里）"
+                               % (no, _runs(missing), band_index))
+        return [by_index[index] for index in wanted]
 
     if sample_band is not None:
         lo, hi = sample_band
@@ -332,10 +376,10 @@ def _select_band(lane, band_index, sample_band, baseline):
         if len(hits) > 1:
             raise RuntimeError("quantify：泳道 %d 在 %.1f–%.1f kDa 窗口内有 %d 条带（请用 LANE:BAND 指定）"
                                % (no, lo, hi, len(hits)))
-        return hits[0]
+        return [hits[0]]
 
     area_key = "area_" + baseline
-    return max(bands, key=lambda b: (float(b.get(area_key, 0.0)), -int(b.get("index", 0))))
+    return [max(bands, key=lambda b: (float(b.get(area_key, 0.0)), -int(b.get("index", 0))))]
 
 
 # ------------------------------------------------------------------ series estimators
@@ -509,10 +553,16 @@ def quantify(dens, curve, samples, *, drop_sample=(), sample_band=None, load_cv=
             no = spec["lane"]
             ratio = float(spec["ratio"])
             lane = by_lane[no]
-            band = _select_band(lane, spec["band"], sample_band, baseline)
-            index = band.get("index")
-            y_cm = band.get("y_cm")
-            area = _area_of(band, no, "第 %s 个带" % index, baseline)
+            bands = _select_band(lane, spec["band"], sample_band, baseline)
+            index = _member_band_key(spec["band"], bands)
+            # A multi-band member measures the SUM of its bands' flank areas (one peak's worth of
+            # signal split across them); the curve is then evaluated on that sum exactly as on a
+            # single band.  y_cm / mw_kda belong to one peak only, so a sum leaves them empty.
+            y_cm = bands[0].get("y_cm") if len(bands) == 1 else None
+            mw_kda = bands[0].get("mw_kda") if len(bands) == 1 else None
+            area = 0.0
+            for band in bands:
+                area += _area_of(band, no, "第 %s 个带" % band.get("index"), baseline)
             below = area < vmin - FUZZ
             above = area > vmax + FUZZ
             oor = bool(below or above)
@@ -537,7 +587,7 @@ def quantify(dens, curve, samples, *, drop_sample=(), sample_band=None, load_cv=
                 "lane": no,
                 "band": index,
                 "y_cm": None if y_cm is None else _num(y_cm, 4),
-                "mw_kda": band.get("mw_kda"),
+                "mw_kda": mw_kda,
                 "ratio": _num(ratio, 4),
                 "area": _num(area, 3),
                 "equiv": None if equiv is None else _num(equiv, 3),

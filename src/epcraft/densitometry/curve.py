@@ -9,8 +9,9 @@ ranges; requires mass > 0 and area > 0).  Nothing
 is extrapolated: the fit is fitted, printed with its residuals and refused when it is not
 monotonic — the plot is the judge (§2.6, and the `plot-bands` hint in the §4.5 error messages).
 
-Standard entries: `parse_std` owns the `LANE[[:INDEX]|[:*]]=MASS` grammar, `build_curve` owns the
-data.  Replicates (entries with the same mass) collapse into one point (n / sd / cv_pct / lanes /
+Standard entries: `parse_std` owns the `LANE[[:INDEX]|[:*]]=MASS` grammar (`:B1+B2` sums several
+bands of the same lane, stored canonically as `'2+3'`), `build_curve` owns the data.  Replicates
+(entries with the same mass) collapse into one point (n / sd / cv_pct / lanes /
 entries, §2.7), `drop` keeps a point with `used: false` so the plot can show it.  The stored
 fit_params are rounded to 4 dp (ruling R2), so `quantify` evaluates the STORED numbers (forward),
 never a refit.
@@ -24,15 +25,61 @@ from .contracts import BASELINES, CURVE_KIND, FITS, FLANK_CM, FUZZ, VERSION
 from .values import _area_of, _num, _num_or_none, _runs
 from .layout import _dwidth, _fmt_eq, _fmt_fixed, _fmt_signed, _fmt_trim, _pad_left, _pad_right
 
+def _parse_band_spec(text, label, token):
+    """One `LANE[:BAND]` band selector → `None` is the caller's job; here `1`, `'*'` or `'2+3'`.
+
+    `:1` is a single 1-based band index (an `int`, the stored form kept by every JSON schema);
+    `:2+3` is a multi-band sum, stored canonically as a `'+'`-joined string of SORTED distinct
+    positive indices (`3:3+2` and `3:2+3` both normalize to `'2+3'`); `:*` is the whole lane.
+    `label` names the option whose parser is calling (e.g. `--std`), `token` the offending entry.
+
+    Every malformed selector is one RuntimeError in that parser's voice: an empty selector or an
+    empty `+` part (`1+`, `+2`, `1++2`), a non-integer / `<= 0` index, `*` mixed with `+`, and a
+    repeated index.
+    """
+    raw = str(text).strip()
+    if not raw:
+        raise RuntimeError("%s 里 %r 的冒号后面是空的（写带序号、* 或 2+3）" % (label, token))
+    if raw == "*":
+        return "*"
+    if "+" not in raw:
+        if not re.fullmatch(r"[0-9]+", raw):
+            raise RuntimeError("%s 里带序号只能是 1、2 …、2+3 或 *：%r（那段是 %r）"
+                               % (label, raw, token))
+        value = int(raw)
+        if value < 1:
+            raise RuntimeError("%s 里带序号必须 ≥ 1：%r（那段是 %r）" % (label, raw, token))
+        return value
+    if "*" in raw:
+        raise RuntimeError("%s 里 * 不能和 + 混用：%r（整条泳道 * 与带序号和 2+3 二选一）"
+                           % (label, raw))
+    parts = raw.split("+")
+    indices = []
+    for part in parts:
+        if not re.fullmatch(r"[0-9]+", part):
+            raise RuntimeError("%s 里多带和的每一段都必须是正整数：%r（那段是 %r，"
+                               "写成 2+3 这种）" % (label, raw, token))
+        value = int(part)
+        if value < 1:
+            raise RuntimeError("%s 里带序号必须 ≥ 1：%r（那段是 %r）" % (label, raw, token))
+        indices.append(value)
+    if len(set(indices)) != len(indices):
+        raise RuntimeError("%s 里带序号不能重复：%r（那段是 %r；一个带不能加两次，2+2 不是两倍第 2 带）"
+                           % (label, raw, token))
+    return "+".join(str(value) for value in sorted(indices))
+
+
 def parse_std(text):
-    """'2=20,3:2=10,4:*=5' → [(2, None, 20.0), (3, 2, 10.0), (4, '*', 5.0)] (§2.9).
+    """'2=20,3:2=10,4:*=5,5:2+3=8' → [(2, None, 20.0), (3, 2, 10.0), (4, '*', 5.0), (5, '2+3', 8.0)].
 
     LANE[[:INDEX]|[:*]]=MASS, comma separated: no suffix = the lane's strongest band (`None`),
-    `:i` = the i-th band from the top (1-based `index`), `:*` = the whole-lane total.  MASS is 0
-    (a blank standard lane, §4.5) or a positive number (decimal or scientific) and whitespace
-    around a token is tolerated.  Every bad input is one RuntimeError naming `--std` and the
-    offending token: empty text, a token without `=`, a lane / index that is not a positive
-    integer, a negative or non-finite mass, and the same lane named twice.
+    `:i` = the i-th band from the top (1-based `index`, stored as `int`), `:i+j[+k…]` = the SUM of
+    those bands' flank areas (stored canonically as `'2+3'`), `:*` = the whole-lane total.  MASS
+    is 0 (a blank standard lane, §4.5) or a positive number (decimal or scientific) and
+    whitespace around a token is tolerated.  Every bad input is one RuntimeError naming `--std`
+    and the offending token: empty text, a token without `=`, a lane / index that is not a
+    positive integer, a repeated or malformed multi-band index, `*` mixed with `+`, a negative or
+    non-finite mass, and the same lane named twice.
     """
     raw_text = "" if text is None else str(text)
     if not raw_text.strip():
@@ -52,18 +99,7 @@ def parse_std(text):
         if lane < 1:
             raise RuntimeError("--std 里的泳道号必须 ≥ 1：%r（那段是 %r）" % (lane_text, token))
         if colon:
-            band_token = band_text.strip()
-            if not band_token:
-                raise RuntimeError("--std 里 %r 的冒号后面是空的（写带序号或 *）" % token)
-            if band_token == "*":
-                band = "*"
-            elif re.fullmatch(r"[0-9]+", band_token):
-                band = int(band_token)
-                if band < 1:
-                    raise RuntimeError("--std 里带序号必须 ≥ 1：%r（那段是 %r）" % (band_token, token))
-            else:
-                raise RuntimeError("--std 里带序号只能是 1、2 … 或 *：%r（那段是 %r）"
-                                   % (band_token, token))
+            band = _parse_band_spec(band_text, "--std", token)
         else:
             band = None
         try:
@@ -100,12 +136,15 @@ def _curve_lanes(dens):
         by_no[no] = lane
     return by_no
 
-def _std_band(lane, lane_no, band):
-    """One `--std` band selector → (1-based index, band dict): None = the lane's strongest band.
+def _band_indices(lane, lane_no, band):
+    """Resolve one `--std` band selector → the 1-based indices it names, in selector order.
 
-    A lane with no detected bands has no band to name.  `--std` either takes the whole lane with
-    `:*` or marks the lane blank with mass 0 and no band selector (§4.5); an explicit band index
-    on such a lane is refused with a message that says so.
+    None = the lane's `strongest` band (exactly one), an `int` = that band, a canonical `'2+3'`
+    string = the two (or more) summed bands.  Every requested index is validated against the
+    lane's `bands` here, so a missing index is refused once, with the offending lane and index.
+    A lane with no detected bands has no band to name: `--std` either takes the whole lane with
+    `:*` or marks it blank with mass 0 and no selector (§4.5); an explicit index on such a lane
+    is refused with a message that says so.
     """
     bands = lane.get("bands") or []
     if not isinstance(bands, list):
@@ -123,34 +162,75 @@ def _std_band(lane, lane_no, band):
         if index is None:
             raise RuntimeError("标准道泳道 %d 没有 strongest 带（--std 写成 %d:1=质量 指定第几个带）"
                                % (lane_no, lane_no))
+        return [index]
+    if isinstance(band, (list, tuple)):
+        try:
+            indices = [int(part) for part in band]
+        except (TypeError, ValueError):
+            raise RuntimeError("标准道泳道 %d 的多带和里有不是整数的带号：%r" % (lane_no, band))
+    elif isinstance(band, str):
+        try:
+            indices = [int(part) for part in band.split("+")]
+        except (TypeError, ValueError):
+            raise RuntimeError("标准道泳道 %d 的带选择不是整数或 2+3：%r" % (lane_no, band))
     else:
-        index = int(band)
+        try:
+            indices = [int(band)]
+        except (TypeError, ValueError):
+            raise RuntimeError("标准道泳道 %d 的带选择不是整数或 2+3：%r" % (lane_no, band))
+    for index in indices:
         if index < 1:
             raise RuntimeError("标准道泳道 %d 的带序号必须 ≥ 1（收到 %d）" % (lane_no, index))
         if index > len(bands):
-            raise RuntimeError("标准道泳道 %d 只有 %d 个带，--std 要的是第 %d 个"
-                               % (lane_no, len(bands), index))
-    band_dict = bands[index - 1]
+            raise RuntimeError("标准道泳道 %d 只有 %d 个带，--std 要的是第 %d 个%s"
+                               % (lane_no, len(bands), index,
+                                  "" if len(indices) == 1 else "（多带和 %r）" % band))
+    return indices
+
+
+def _std_band(lane, lane_no, band):
+    """One single-band `--std` selector → (1-based index, band dict).
+
+    `None` = the lane's strongest band.  Multi-band sums are resolved by `_band_indices` /
+    `_std_area`; this helper keeps the single-band view the blank-window code reads.
+    """
+    bands = lane.get("bands") or []
+    indices = _band_indices(lane, lane_no, band)
+    if len(indices) != 1:
+        raise RuntimeError("标准道泳道 %d 的带选择 %r 不是单个带" % (lane_no, band))
+    band_dict = bands[indices[0] - 1]
     if not isinstance(band_dict, dict):
-        raise RuntimeError("泳道 %d 的第 %d 个带不是对象" % (lane_no, index))
-    return index, band_dict
+        raise RuntimeError("泳道 %d 的第 %d 个带不是对象" % (lane_no, indices[0]))
+    return indices[0], band_dict
 
 
 def _std_area(lane, lane_no, band, baseline):
     """One `--std` entry → its area on the chosen baseline (§4.5 `entries` keeps `band` as typed).
 
-    `band` is None (the lane's strongest band, resolved here), "*" (the whole-lane total) or a
-    1-based index; the returned area is always a single band's `area_<baseline>` or, for "*", the
-    lane's `area_<baseline>` — never a sum computed here.  A blank standard lane (no detected
-    bands, mass 0) is integrated by `_blank_area` before this is called.
+    `band` is None (the lane's strongest band, resolved here), "*" (the whole-lane total), a
+    1-based index, or a multi-band sum (`'2+3'` string or a list/tuple of ints).  A single band
+    returns its own `area_<baseline>`; a multi-band sum returns the FULL-PRECISION sum of each
+    named band's `area_<baseline>` (every index validated against the lane first).  A blank
+    standard lane (no detected bands, mass 0) is integrated by `_blank_area` before this is called.
     """
     bands = lane.get("bands") or []
     if not isinstance(bands, list):
         raise RuntimeError("泳道 %d 的 bands 不是列表" % lane_no)
     if band == "*":
         return _area_of(lane, lane_no, "整条泳道", baseline)
-    index, band_dict = _std_band(lane, lane_no, band)
-    return _area_of(band_dict, lane_no, "第 %d 个带" % index, baseline)
+    indices = _band_indices(lane, lane_no, band)
+    if len(indices) == 1:
+        band_dict = bands[indices[0] - 1]
+        if not isinstance(band_dict, dict):
+            raise RuntimeError("泳道 %d 的第 %d 个带不是对象" % (lane_no, indices[0]))
+        return _area_of(band_dict, lane_no, "第 %d 个带" % indices[0], baseline)
+    total = 0.0
+    for index in indices:
+        band_dict = bands[index - 1]
+        if not isinstance(band_dict, dict):
+            raise RuntimeError("泳道 %d 的第 %d 个带不是对象" % (lane_no, index))
+        total += _area_of(band_dict, lane_no, "第 %d 个带" % index, baseline)
+    return total
 
 
 def _profile_arrays(lane, lane_no):
@@ -487,13 +567,14 @@ def build_curve(dens, std, unit="ug", fit="linear", baseline="flank", drop=(),
         for spec in specs:
             if spec["blank"] or spec["band"] == "*":
                 continue
-            index, src_band = _std_band(spec["lane_dict"], spec["lane"], spec["band"])
-            win = src_band.get("window_" + baseline)
-            try:
-                windows.append((float(win[0]), float(win[1])))
-            except (TypeError, ValueError, IndexError):
-                raise RuntimeError("curve：标准道泳道 %d 的带 %d 没有 window_%s（dens.json 由 measure "
-                                   "生成）" % (spec["lane"], index, baseline))
+            for index in _band_indices(spec["lane_dict"], spec["lane"], spec["band"]):
+                src_band = spec["lane_dict"]["bands"][index - 1]
+                win = src_band.get("window_" + baseline) if isinstance(src_band, dict) else None
+                try:
+                    windows.append((float(win[0]), float(win[1])))
+                except (TypeError, ValueError, IndexError):
+                    raise RuntimeError("curve：标准道泳道 %d 的带 %d 没有 window_%s（dens.json 由 "
+                                       "measure 生成）" % (spec["lane"], index, baseline))
         if not windows:
             raise RuntimeError("curve：空白标准道（泳道 %s）需要至少一个非空白的单带标准道提供窗口；"
                                "--std 里只有空白道或整道点" % _runs(blank_nos))

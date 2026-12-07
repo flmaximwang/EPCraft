@@ -41,10 +41,11 @@ The group is registered as `densitometry` with `aliases=["dens"]`, and both name
 
 ```
 epcraft densitometry measure REPORT [--out dens.json] [--flank-cm 0.15] [--min-ink 0.5]
+                                    [--split valley|gaussian]
                                     [--lanes 2-15] [--include-marker] [--include-trimmed]
 ```
 
-`--out` default: `<report stem>.dens.json` (`fig.mw.json` → `fig.dens.json`). Prints one line per lane: `泳道 9 S1：2 带，面积 12.4 / 8.1 gray·cm`; notes on stderr-free `[i] …` lines (same convention as `sync`).
+`--out` default: `<report stem>.dens.json` (`fig.mw.json` → `fig.dens.json`). `--split` controls how overlapping peak clusters are split (`valley` default: shared outer-flank baseline + real valley perpendicular drop; `gaussian`: pure-stdlib Levenberg–Marquardt multi-Gaussian deconvolution on the cluster's outer-flank ink trace, falling back to valley drop when `r² < 0.80` or non-convergent). Prints one line per lane: `泳道 9 S1：2 带，面积 12.4 gray·cm`; notes on stderr-free `[i] …` lines (same convention as `sync`).
 
 ### 3.2 `curve`
 
@@ -123,6 +124,7 @@ y0, y1 = walk_window(y, ink, y_band, y_up, y_dn, min_ink, smooth_cm)
 2. `i = argmin |y − y_band|`. If `sm[i] <= min_ink` → the band is invisible: `(y_band − w/2, y_band + w/2)` where `w = max(width_cm, 2·dy)`, no walk (caller adds a note).
 3. Walk up while `sm > min_ink` and `y >= y_up`; stop at the first row failing either. Same down (`y <= y_dn`). Return the row where the walk stopped on each side, exclusive of the stopped row.
 4. `y_up` / `y_dn`: the midpoint between this band's `y_cm` and the previous / next band in the same lane; the profile's first / last `y` when there is none. Edge reasons recorded in `notes` when a clamp actually bites.
+5. **Overlapping peak clusters (`ep-adl.1`, `ep-adl.2`)**: Adjacent bands whose intervening smoothed top-hat ink never falls to `<= min_ink` are grouped into one contiguous peak cluster. Isolated single-band clusters follow steps 1–4 unchanged. Multi-band clusters fit **one shared outer-flank linear baseline** (left of the leftmost band, right of the rightmost band), re-walk the outer edges on `ink_flank`, and split interior boundaries at the **actual smoothed-ink valley minimum** (conserving total cluster area; tags `cluster_baseline`, `split_valley_up`/`split_valley_down`; `cluster: {id, size, window, valley_ratio_up, valley_ratio_down}`). When `--split gaussian` is selected, each multi-band cluster is additionally fitted by pure-stdlib Levenberg–Marquardt multi-Gaussian deconvolution over `ink_flank`; when `r² >= 0.80` and convergent, each band's `area_flank` uses the Jacobian-weighted Gaussian component integral (`deconv_gaussian` tag + `deconv: {model, r2, amplitude, mu_cm, sigma_cm, area_valley}`), otherwise it falls back to valley drop (`deconv_fallback`).
 
 Every band is integrated once, on `ink_flank = flank_ramp − gray`. The report's top-hat `baseline` enters only through `flank_ramp`'s seed window and its fewer-than-2-rows fallback level.
 
@@ -181,7 +183,7 @@ flank_ramp(y, gray, y0, y1, y_up, y_dn, flank_cm, baseline) -> {"left": [y_c, g]
 ```
 
 - `fit_params` for `power` instead: `{"exponent": 1.05, "scale": 0.19, "r2": 0.997, "space": "log10", "n": 4}`; `scale = 10^c` so `mass = scale · volume^exponent`.
-- `entries` keeps the original `(lane, band)` per replicate so a later stage (or the user) can trace a point back. `band` is the 1-based `index`, `"*"` for a whole-lane total, or `null` for the lane's strongest band.
+- `entries` keeps the original `(lane, band)` per replicate so a later stage (or the user) can trace a point back. `band` is the 1-based `index`, a canonical `"+"`-joined sorted multi-band sum such as `"2+3"` (from `LANE:2+3` in `--std`, `--sample`, or `--group`), `"*"` for a whole-lane total, or `null` for the lane's strongest band.
 - `used: false` = dropped by `--drop`. Dropped points stay in the JSON and in the plot.
 - `--fit linear` needs ≥ 2 used points with distinct volumes; `--fit power` needs all `volume > 0` and `mass > 0`. Slope ≤ 0 (linear) or `exponent <= 0` (power) → `RuntimeError`("标准点不单调…"), with a hint to run `plot-bands`.
 - `mass 0` is the zero point of a linear fit and is legal only for a **blank standard lane**: a lane with no detected bands. It inherits the average `window_flank` of the measured single-band standards in the same `--std` list, is integrated on its own profile on the flank baseline, and carries `rel_pct: null` (no residual dot). A lane that does show bands may not take mass 0 (`RuntimeError`), and `--fit power` refuses the point outright (`log10(0)`).
@@ -224,7 +226,7 @@ Both build an MVG script in a `tempfile` file, call `magick -size WxH xc:white -
 - Label each band with `area` (`.1f`) and `MW` when present, plus a `LANE n: label` header, the lane's `area_flank`, the `clipped` / `flat_top` flags as `! clipped` / `flat top`, and the run parameters (`baseline flank`, `flank_cm`, `min_ink`) once in the margin.
 - Axes: cm ticks each 1 cm on the left of column 1, a `gray` axis under each panel labelled `0 … 255` with `dark →` direction, and the integration window edges drawn as thin vertical rules.
 
-`plot-curve`: log-free linear axes; x = `volume` (area), y = `mass`; standard points as filled circles with x-error bars (horizontal, along the area axis) when `n > 1` (sd), dropped points as hollow circles labelled `dropped`; the fitted line across `range.volume_min … volume_max` extended by 10 % either side; a residual strip under the main axes (x = volume, y = `rel_pct`, zero line, ±10 % guides); annotation block top-right with `fit`, `r2`, `n`, `baseline`, `unit`, the equation (`mass = a + b·volume` or `mass = c · volume^b`); sample markers from `quant` when given (filled squares, hollow for `out_of_range`, labelled with their lane).
+`plot-curve`: log-free linear axes; x = `volume` (area), y = `mass`; standard points as filled circles with x-error bars (horizontal, along the area axis) when `n > 1` (sd), dropped points as muted-blue crosses labelled `dropped`; the fitted line across `range.volume_min … volume_max` extended by 10 % either side; a residual strip under the main axes (x = volume, y = `rel_pct`, zero line, ±10 % guides); annotation block top-right with `fit`, `r2`, `n`, `baseline`, `unit`, the equation (`mass = a + b·volume` or `mass = c · volume^b`); sample markers from `quant` when given (filled squares, hollow for `out_of_range`, muted-green crosses for dropped samples, labelled with their lane).
 
 ## 5. Terminal output
 

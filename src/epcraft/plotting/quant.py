@@ -5,7 +5,7 @@ quant — plot-quant: sample series quantification & ratio-regression plot.
 
 Draws one panel per sample series in ``quant.json``:
 - For multi-ratio dilution series (``est.method == "ratio"``): ``C_equiv`` vs
-  ``sample_standard_ratio`` with per-member ``±equiv_sd`` error bars, hollow orange
+  ``sample_standard_ratio`` with per-member ``±equiv_sd`` error bars, muted-green cross
   markers for dropped lanes, the through-origin regression line ``C_equiv = conc * ratio``,
   and the fitted formula + final concentration with ``±`` errors.
 - For equal-volume replicates or single-lane series (``"mean"`` / ``"single"``):
@@ -28,7 +28,7 @@ from .render import (
     CURVE_TICK_FONT,
     CURVE_TITLE_FONT,
     DPI,
-    DROP_RGB,
+    DROP_SAMPLE_RGB,
     ERR_RGB,
     GUIDE_RGB,
     LEFT_PAD,
@@ -523,12 +523,12 @@ def _draw_quant_panel(fig, geo, panel):
                             capsize=3.6, capthick=1.4, zorder=4)
                 has_err = True
             if m["dropped"]:
-                h, = ax.plot([x_val], [y_val], marker="s",
+                h, = ax.plot([x_val], [y_val], marker="x",
                              markersize=SAMPLE_HALF * 2 * 72 / DPI, linestyle="none",
-                             markerfacecolor="white", markeredgecolor=_mcolor(DROP_RGB),
-                             markeredgewidth=1.8, zorder=5)
+                             markerfacecolor="none", markeredgecolor=_mcolor(DROP_SAMPLE_RGB),
+                             markeredgewidth=2.0, zorder=5)
                 dropped_handle = dropped_handle or h
-                lrgb = DROP_RGB
+                lrgb = DROP_SAMPLE_RGB
             elif m["out"]:
                 h, = ax.plot([x_val], [y_val], marker="s",
                              markersize=SAMPLE_HALF * 2 * 72 / DPI, linestyle="none",
@@ -580,12 +580,12 @@ def _draw_quant_panel(fig, geo, panel):
                             capsize=3.6, capthick=1.4, zorder=4)
                 has_err = True
             if m["dropped"]:
-                h, = ax.plot([i], [y_val], marker="s",
+                h, = ax.plot([i], [y_val], marker="x",
                              markersize=SAMPLE_HALF * 2 * 72 / DPI, linestyle="none",
-                             markerfacecolor="white", markeredgecolor=_mcolor(DROP_RGB),
-                             markeredgewidth=1.8, zorder=5)
+                             markerfacecolor="none", markeredgecolor=_mcolor(DROP_SAMPLE_RGB),
+                             markeredgewidth=2.0, zorder=5)
                 dropped_handle = dropped_handle or h
-                lrgb = DROP_RGB
+                lrgb = DROP_SAMPLE_RGB
             elif m["out"]:
                 h, = ax.plot([i], [y_val], marker="s",
                              markersize=SAMPLE_HALF * 2 * 72 / DPI, linestyle="none",

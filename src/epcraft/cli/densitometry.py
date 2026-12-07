@@ -80,10 +80,12 @@ def cmd_measure(args):
     _refuse_overwrite(out, (resolved, args.report))
     lanes = densitometry.parse_lanes(args.lanes, len(report["lanes"])) if args.lanes is not None else None
     dens = densitometry.measure(report, lanes=lanes, flank_cm=args.flank_cm, min_ink=args.min_ink,
-                                include_marker=args.include_marker, include_trimmed=args.include_trimmed)
+                                include_marker=args.include_marker, include_trimmed=args.include_trimmed,
+                                split=args.split)
     densitometry.write_json(dens, out)
-    print("[i] 报告 %s：量了 %d 条泳道，面积按 flank 基线（gray·cm）"
-          % (resolved, len(dens["lanes"])))
+    split_note = "" if args.split == "valley" else "，重叠峰分割 %s" % args.split
+    print("[i] 报告 %s：量了 %d 条泳道，面积按 flank 基线（gray·cm%s）"
+          % (resolved, len(dens["lanes"]), split_note))
     for lane in dens["lanes"]:
         print(_lane_line(lane))
     for note in dens["notes"]:
@@ -101,6 +103,9 @@ def _add_measure(actions):
                    help="rows taken beside a band for the flank level, cm (default %(default)s)")
     p.add_argument("--min-ink", type=float, default=densitometry.MIN_INK,
                    help="walk threshold in gray levels (default %(default)s)")
+    p.add_argument("--split", choices=("valley", "gaussian"), default="valley",
+                   help="how overlapping peak clusters are split: valley drop or multi-Gaussian "
+                        "deconvolution (default %(default)s)")
     p.add_argument("--lanes", help="lane numbers to measure, e.g. 1,2,8-10 (default: sample lanes)")
     p.add_argument("--include-marker", action="store_true", help="also measure the marker lane")
     p.add_argument("--include-trimmed", action="store_true", help="also measure trimmed lanes")
@@ -188,9 +193,9 @@ def _add_curve(actions):
     p = actions.add_parser("curve", help="Fit a standard curve from the standard lanes of a dens.json")
     p.add_argument("--dens", required=True, help="dens.json written by `measure`")
     p.add_argument("--std", required=True,
-                   help="standard lanes, e.g. 2=20,3:2=10,4:*=5 (lane[:band]=mass; default the "
-                        "lane's strongest band, :* the whole-lane total, mass 0 a blank standard "
-                        "lane — linear or power fit)")
+                   help="standard lanes, e.g. 2=20,3:2=10,4:2+3=5 (lane[:band]=mass; default the "
+                        "lane's strongest band, :i+j sums bands, :* the whole-lane total, mass 0 a "
+                        "blank standard lane — linear or power fit)")
     p.add_argument("--out", help="curve.json path (default: fig.dens.json → fig.curve.json)")
     p.add_argument("--fit", choices=list(densitometry.FITS), default="linear",
                    help="fit model (default %(default)s)")
@@ -201,7 +206,12 @@ def _add_curve(actions):
 
 
 def _parse_plot_group(text):
-    """Parse a named group of lane[:band][@concentration] entries."""
+    """Parse a named group of lane[:band][@concentration] entries.
+
+    `:band` is one index (`:2`) or a multi-band sum (`:2+3`).  A sum is kept as the canonical
+    `'2+3'` member here — `_expand_plot_members` splits it into one peak per band when the band
+    overlay is drawn, while the combined key stays available to `_selected_bands`.
+    """
     title, separator, raw_members = text.partition("=")
     title = title.strip()
     if not separator or not title or not title.isascii() or not title.isprintable():
@@ -209,12 +219,20 @@ def _parse_plot_group(text):
     members = []
     for token in raw_members.split(","):
         peak, at, value = token.strip().partition("@")
-        match = re.fullmatch(r"([1-9][0-9]*)(?::([1-9][0-9]*))?", peak.strip())
+        match = re.fullmatch(r"([1-9][0-9]*)(?::([1-9][0-9]*(?:\+[1-9][0-9]*)*))?", peak.strip())
         if not match:
-            raise ValueError("--group %r expects lane[:band][@concentration] entries, got %r"
-                             % (title, token))
+            raise ValueError("--group %r expects lane[:band][@concentration] entries, got %r "
+                             "(a multi-band sum is 2+3)" % (title, token))
         lane, band = match.groups()
-        member = (int(lane), int(band) if band else None)
+        if band is None:
+            member_band = None
+        else:
+            indices = [int(part) for part in band.split("+")]
+            if len(set(indices)) != len(indices):
+                raise ValueError("--group %r 的带号不能重复：%r" % (title, token))
+            member_band = indices[0] if len(indices) == 1 \
+                else "+".join(str(index) for index in sorted(indices))
+        member = (int(lane), member_band)
         if at:
             try:
                 concentration = float(value)
@@ -228,6 +246,24 @@ def _parse_plot_group(text):
     if any(len(member) != len(members[0]) for member in members):
         raise ValueError("--group %r requires a concentration for every member or none" % title)
     return title, members
+
+
+def _expand_plot_members(members):
+    """Split a group's `(lane, '2+3'[, conc])` members into one peak per band for the overlay.
+
+    The band picture draws one overlay trace per local peak, so a summed member becomes
+    `(lane, 2[, conc]), (lane, 3[, conc])`; the concentration is repeated verbatim (it is the
+    group's colour value, not a per-band measurement).
+    """
+    out = []
+    for member in members:
+        band = member[1]
+        if not isinstance(band, str) or "+" not in band:
+            out.append(member)
+            continue
+        for part in band.split("+"):
+            out.append((member[0], int(part)) + tuple(member[2:]))
+    return out
 
 
 def cmd_plot_bands(args):
@@ -248,6 +284,8 @@ def cmd_plot_bands(args):
             raise RuntimeError("--lanes 选了 %s，但这份 dens 里只有泳道 %s"
                                % (args.lanes, ", ".join(str(v) for v in available) or "（空）"))
     groups = [_parse_plot_group(text) for text in args.group] if args.group else None
+    if groups is not None:
+        groups = [(title, _expand_plot_members(members)) for title, members in groups]
     w, h = dens_plot.plot_bands(dens, out, baseline="flank", lanes=lanes,
                                 cols=args.cols, width=args.width, groups=groups)
     if groups is not None:
@@ -267,8 +305,9 @@ def _add_plot_bands(actions):
     selection = p.add_mutually_exclusive_group()
     selection.add_argument("--lanes", help="lane numbers to plot, e.g. 1,2,8-10 (default: all in the dens)")
     selection.add_argument("--group", action="append", metavar="NAME=LANE[:BAND][@CONC],…",
-                           help="overlay named peaks (repeatable); omit :band to select by area; "
-                           "supply @concentration for every peak in a group to color by concentration")
+                           help="overlay named peaks (repeatable); omit :band to select by area, "
+                           ":2+3 overlays each summed band; supply @concentration for every peak in "
+                           "a group to color by concentration")
     p.add_argument("--cols", type=int, default=2, help="columns in the grid (default %(default)s)")
     p.add_argument("--width", type=int, default=1120, help="image width in pixels (default %(default)s)")
     p.set_defaults(func=cmd_plot_bands)
@@ -390,7 +429,8 @@ def _standards_members(curve):
 
     Each used point's `entries` names the lanes and bands behind it, so the overlay shows exactly
     those standards; a dropped point (`used: false`) stays out.  `:*` entries are drawn as the
-    lane's strongest band — there is no local peak to overlay otherwise.
+    lane's strongest band — there is no local peak to overlay otherwise.  A summed entry
+    (`[lane, "2+3"]`) expands to one member per band, so both peaks carry the point's mass.
     """
     members, seen = [], set()
     for point in curve.get("points") or []:
@@ -408,15 +448,24 @@ def _standards_members(curve):
             except (TypeError, ValueError):
                 continue
             raw_band = entry[1]
-            try:
-                band = None if raw_band in (None, "*") else int(raw_band)
-            except (TypeError, ValueError):
-                continue
-            key = (lane, band)
-            if key in seen:
-                continue
-            seen.add(key)
-            members.append((lane, band, mass))
+            if raw_band in (None, "*"):
+                wanted = [None]
+            elif isinstance(raw_band, str) and "+" in raw_band:
+                try:
+                    wanted = [int(part) for part in raw_band.split("+")]
+                except (TypeError, ValueError):
+                    continue
+            else:
+                try:
+                    wanted = [int(raw_band)]
+                except (TypeError, ValueError):
+                    continue
+            for band in wanted:
+                key = (lane, band)
+                if key in seen:
+                    continue
+                seen.add(key)
+                members.append((lane, band, mass))
     return members
 
 
@@ -433,7 +482,8 @@ def _selected_bands(dens, groups):
     """The (lane, band) pairs the user groups drew, for `plot-curve`'s sample markers.
 
     `band is None` resolves to the same band `plot-bands` picks (largest flank area, ties to the
-    lower index) or to `None` for a blank standard lane, which has no band.
+    lower index) or to `None` for a blank standard lane, which has no band.  A summed member keeps
+    its canonical `'2+3'` key, matching `quant.json`'s `members[].band`.
     """
     key = "area_flank"
     by_no = {}
@@ -450,7 +500,7 @@ def _selected_bands(dens, groups):
                 continue                       # plot_bands already refused an unknown lane
             bands = [b for b in (lane.get("bands") or []) if isinstance(b, dict)]
             if band is not None:
-                pair = (lane_no, int(band))
+                pair = (lane_no, band if isinstance(band, str) else int(band))
             elif not bands:
                 pair = (lane_no, None)         # a blank standard lane has no band to mark
             else:
@@ -494,9 +544,11 @@ def cmd_plot(args):
     _refuse_overwrite(curve_out, sources)
     standards = (_standards_title(curve), _standards_members(curve))
     user_groups = [_parse_plot_group(text) for text in args.group] if args.group else []
+    # the overlay needs one trace per band; `_selected_bands` needs the combined (lane, "2+3") key
+    bands_groups = [(title, _expand_plot_members(members)) for title, members in user_groups]
     bands_w, bands_h = dens_plot.plot_bands(dens, bands_out, baseline="flank",
                                             cols=args.cols, width=args.width,
-                                            groups=[standards] + user_groups)
+                                            groups=[standards] + bands_groups)
     selected = None
     if user_groups and quant is not None:
         selected = _selected_bands(dens, user_groups)
@@ -518,7 +570,8 @@ def _add_plot(actions):
     p.add_argument("--quant", help="quant.json written by `quantify`: adds the sample squares")
     p.add_argument("--group", action="append", metavar="NAME=LANE[:BAND][@CONC],…",
                    help="extra overlay next to the automatic Standards group (repeatable); omit "
-                        ":band to select by area; a lane with no detected band is a blank standard")
+                        ":band to select by area, :2+3 overlays each summed band; a lane with no "
+                        "detected band is a blank standard")
     p.add_argument("--cols", type=int, default=2,
                    help="columns in the band grid (default %(default)s)")
     p.add_argument("--width", type=int, default=1120,
@@ -618,8 +671,9 @@ def _add_quantify(actions):
     p.add_argument("--curve", required=True, help="curve.json written by `curve`")
     p.add_argument("--out", help="quant.json path (default: fig.curve.json → fig.quant.json)")
     p.add_argument("--sample", action="append", required=True,
-                   metavar="NAME=LANE[:BAND][@RATIO],...",
-                   help="sample series to quantify (repeatable); @RATIO is sample_standard_ratio")
+                   metavar="NAME=LANE[:BAND|:B1+B2][@RATIO],...",
+                   help="sample series to quantify (repeatable); :B1+B2 sums those bands' areas, "
+                        "@RATIO is sample_standard_ratio")
     p.add_argument("--sample-band", metavar="LO,HI",
                    help="kDa window to pick the target band when :BAND is omitted, e.g. 55,80")
     p.add_argument("--drop-sample", action="append", default=[], metavar="LANES",

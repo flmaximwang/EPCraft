@@ -19,6 +19,7 @@ import sys
 import tempfile
 
 from epcraft import densitometry
+from epcraft.densitometry.bands import smooth
 from epcraft.gel import profiles
 
 
@@ -178,24 +179,50 @@ def check_sloping_background():
 # ---------------------------------------------------------------- 3) two Gaussians
 
 def check_two_gaussians():
-    """0.06 cm apart at σ = 0.06 (the spec's sizing): the two windows meet at the midpoint without
-    overlapping, each is clamped there, and each flank area keeps ≈ ⅔ — the missing third is the
-    neighbour's tail inside the flank, which also forces the flank fallback (R9 sizing)."""
+    """0.06 cm apart at σ = 0.06 (the spec's sizing): the pair is one peak CLUSTER (ep-adl.1) —
+    one shared outer-flank ramp, and the boundary is the actual minimum of the shared smoothed
+    ink, never the geometric midpoint.  At 1σ the ink keeps rising between the two band rows, so
+    that minimum is the first band row; the split row is exact and shared, so the two windows
+    neither overlap nor lose ink (the whole cluster window is conserved)."""
     rep = _synthetic_report([{"label": "S1", "bands": [(3.0, 30.0, 0.06), (3.06, 30.0, 0.06)]}])
     dens = densitometry.measure(rep)
     b1, b2 = _band_of(dens, 1, 1), _band_of(dens, 1, 2)
-    mid = (3.0 + 3.06) / 2.0
-    truth = _truth(30.0, 0.06)
-    for b in (b1, b2):
-        assert abs(_rel(b["area_flank"], truth) + 0.333) <= 0.02, \
-            ("close pair 每侧 flank 约 −33 %", b["area_flank"] / truth)
-    assert b1["window_flank"][1] <= mid + densitometry.FUZZ, b1["window_flank"]
-    assert b2["window_flank"][0] >= mid - densitometry.FUZZ, b2["window_flank"]
-    # the windows meet at the midpoint but never cross it (no double counting of a band)
-    assert b1["window_flank"][1] <= b2["window_flank"][0] + densitometry.FUZZ, (b1, b2)
-    assert "clamped_mid_down" in b1["notes"], b1["notes"]
-    assert "clamped_mid_up" in b2["notes"], b2["notes"]
-    assert any("的中点" in n for n in dens["notes"]), dens["notes"]
+    for band in (b1, b2):
+        assert band["cluster"]["size"] == 2, band["cluster"]
+        assert "cluster_baseline" in band["notes"], band["notes"]
+    assert "split_valley_down" in b1["notes"], b1["notes"]
+    assert "split_valley_up" in b2["notes"], b2["notes"]
+    assert b1["window_flank"][1] == b2["window_flank"][0], (b1["window_flank"], b2["window_flank"])
+    assert b1["cluster"]["window"] == b2["cluster"]["window"], (b1["cluster"], b2["cluster"])
+    assert any("峰簇" in n and "谷底" in n for n in dens["notes"]), dens["notes"]
+
+    # the shared row is the minimum of the shared corrected+smooth ink over the two band rows
+    prof, ramp = rep["lanes"][0]["profile"], b1["ramp"]
+    y, gray = prof["y_cm"], prof["gray"]
+
+    def _at(x):
+        (x0, g0), (x1, g1) = ramp["left"], ramp["right"]
+        if x <= x0:
+            return g0
+        if x >= x1:
+            return g1
+        return g0 + (g1 - g0) * (x - x0) / (x1 - x0)
+
+    half = max(1, int(round(densitometry.SMOOTH_CM / (y[1] - y[0]))))
+    sm = smooth([_at(x) - g for x, g in zip(y, gray)], half)
+    ia = min(range(len(y)), key=lambda i: abs(y[i] - 3.0))
+    ib = min(range(len(y)), key=lambda i: abs(y[i] - 3.06))
+    iv = min(range(ia, ib + 1), key=lambda i: sm[i])
+    assert b1["window_flank"][1] == y[iv], (b1["window_flank"], y[iv])
+
+    # strict conservation: the two splits add up to the whole cluster window
+    lo, hi = b1["cluster"]["window"]
+    total = b1["area_flank"] + b2["area_flank"]
+    area = sum(max(0.0, _at(x) - g) for x, g in zip(y, gray) if lo <= x <= hi) * (y[1] - y[0])
+    assert abs(total - area) < 1e-2, (total, area)
+    # the cluster window recovers both analytic areas except its tails (< 6 %)
+    truth = 2.0 * _truth(30.0, 0.06)
+    assert abs(total - truth) / truth < 0.06, (total, truth)
 
     # well separated: each flank area stays within 5 % of its own analytic value
     rep = _synthetic_report([{"label": "S1", "bands": [(2.6, 30.0, 0.03), (3.0, 30.0, 0.03)]}])

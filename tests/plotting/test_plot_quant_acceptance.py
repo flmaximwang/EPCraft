@@ -241,7 +241,7 @@ def _check_cli_and_errors():
 
 def _check_extrapolated_styling_and_footer():
     from epcraft import plotting as dens_plot
-    from epcraft.plotting.render import DROP_RGB, OOR_RGB, _mcolor
+    from epcraft.plotting.render import DROP_SAMPLE_RGB, OOR_RGB, _mcolor
     q = {
         "kind": densitometry.QUANT_KIND,
         "version": 1,
@@ -319,7 +319,7 @@ def _check_extrapolated_styling_and_footer():
         texts = "\n".join(_fig_texts(fig))
         assert texts.count("· extrapolated") == 2, f"expected 2 footer extrapolated markers: {texts}"
         oor_color = _mcolor(OOR_RGB)
-        drop_color = _mcolor(DROP_RGB)
+        drop_color = _mcolor(DROP_SAMPLE_RGB)
         for ax in fig.axes:
             leg_texts = [t.get_text() for t in ax.get_legend().get_texts()]
             assert "extrapolated sample" in leg_texts, leg_texts
@@ -329,12 +329,12 @@ def _check_extrapolated_styling_and_footer():
                 ln.get_markerfacecolor() == "white" and ln.get_markeredgecolor() == oor_color
                 for ln in markers
             ), "expected hollow red extrapolated sample marker"
-        # First panel also has a dropped OOR member -> must stay hollow orange DROP_RGB
-        ratio_markers = [ln for ln in fig.axes[0].lines if ln.get_marker() == "s"]
+        # First panel also has a dropped OOR member -> must stay orange cross DROP_SAMPLE_RGB
+        ratio_crosses = [ln for ln in fig.axes[0].lines if ln.get_marker() == "x"]
         assert any(
-            ln.get_markerfacecolor() == "white" and ln.get_markeredgecolor() == drop_color
-            for ln in ratio_markers
-        ), "dropped OOR member should stay hollow orange"
+            ln.get_markeredgecolor() == drop_color
+            for ln in ratio_crosses
+        ), "dropped OOR member should stay orange cross"
 
 
 def run():

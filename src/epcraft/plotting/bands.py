@@ -447,6 +447,9 @@ def _trace_for(lane, lane_no, band, idx, baseline, x_min, x_max, domain=None):
         "clipped": bool(band.get("clipped")),
         "flat_top": bool(band.get("flat_top")),
         "notes": notes, "baseline": baseline,
+        # §4.5: a band measured with split="gaussian" carries its fitted component; single-lane
+        # tiles overlay it, grouped overlays stay untouched.
+        "deconv": band.get("deconv") if isinstance(band.get("deconv"), dict) else None,
     }
 
 
@@ -773,6 +776,34 @@ def _style_trace_axes(ax, geo, show_y_label, show_x_label):
                       fontproperties=_font_prop(TRACE_AXIS_FONT, font), labelpad=5)
 
 
+def _draw_gaussian_component(ax, tr, color, x_range):
+    """Overlay one fitted Gaussian component on a single-lane trace (§4.5).
+
+    The trace's y values are the shared flank ramp minus gray — the very ink the fit was made
+    on — so the component is drawn directly in trace coordinates.  Its ±3.5σ span is clipped to
+    the panel's x range; a malformed user-edited ``deconv`` dict is skipped, never raised.
+    """
+    dec = tr.get("deconv")
+    if not isinstance(dec, dict) or dec.get("model") != "gaussian":
+        return
+    try:
+        amp = float(dec.get("amplitude"))
+        mu = float(dec.get("mu_cm"))
+        sd = float(dec.get("sigma_cm"))
+    except (TypeError, ValueError):
+        return
+    if not (amp > 0.0 and sd > 0.0) or not math.isfinite(mu):
+        return
+    lo = max(x_range[0], mu - 3.5 * sd)
+    hi = min(x_range[1], mu + 3.5 * sd)
+    if hi <= lo:
+        return
+    steps = max(24, min(200, int(round((hi - lo) / (sd / 10.0))) + 1))
+    gx = [lo + (hi - lo) * k / (steps - 1.0) for k in range(steps)]
+    gy = [amp * math.exp(-0.5 * ((x - mu) / sd) ** 2) for x in gx]
+    ax.plot(gx, gy, color=color, linewidth=1.15, linestyle=(0, (4, 2)), alpha=0.95, zorder=3.4)
+
+
 def _draw_band_plot(fig, geo, tile, plot, show_y_label, show_x_label):
     """Draw one tile's flank sub-panel.
 
@@ -793,6 +824,25 @@ def _draw_band_plot(fig, geo, tile, plot, show_y_label, show_x_label):
             bbox={"facecolor": "white", "edgecolor": "none", "alpha": 0.68, "pad": 1.0})
     ax.axhline(0.0, color=_mcolor(ZERO_RGB), linewidth=1.0, zorder=1.4)
     grouped = tile.get("kind") == "group"
+    if not grouped:
+        # Peak clusters share one outer-flank ramp and split at the real valley (ep-adl.1): mark
+        # the shared valley row with a faint vertical rule, once per boundary even though the two
+        # neighbouring bands both carry a split tag (window end of the left band, start of the right).
+        seen = set()
+        for tr in plot["traces"]:
+            bounds = []
+            if "split_valley_down" in tr["notes"]:
+                bounds.append(tr["window"][1])
+            if "split_valley_up" in tr["notes"]:
+                bounds.append(tr["window"][0])
+            for x in bounds:
+                key = round(x, 6)
+                if key in seen:
+                    continue
+                seen.add(key)
+                ax.vlines([x], geo["y_range"][0], geo["y_range"][1],
+                          color=_mcolor(MUTED_RGB), linewidth=0.8, linestyles=(0, (2, 3)),
+                          alpha=0.55, zorder=1.2)
     for tr in plot["traces"]:
         color = _mcolor(tr["color"])
         w0, w1 = tr["window"]
@@ -814,6 +864,8 @@ def _draw_band_plot(fig, geo, tile, plot, show_y_label, show_x_label):
                     zorder=2.9)
         ax.plot(xs, ys, color=color, linewidth=1.7, linestyle=tr["linestyle"],
                 solid_capstyle="round", zorder=3)
+        if not grouped:
+            _draw_gaussian_component(ax, tr, color, plot["x_range"])
         tick_h = max(0.35, 0.035 * (geo["y_range"][1] - geo["y_range"][0]))
         if grouped:
             ax.vlines([w0, w1], -tick_h, tick_h, color=_mcolor((38, 38, 38)),

@@ -873,13 +873,13 @@ def check_dropped_points_inside_padded_axes():
         assert main.get_xlim() == (0.1 - pad, 40.0 + pad)
         assert main.get_ylim()[1] > 1000.0
         for area in (0.1, 40.0):
-            hits = _marker_at(_markers(main), area, 1000.0, 1e-9, 1e-9, "circle")
+            hits = _marker_at(_markers(main), area, 1000.0, 1e-9, 1e-9, "cross")
             assert len(hits) == 1 and not hits[0]["filled"]
     return True
 
 
 def check_points_and_dropped():
-    """Standard points sit at (volume, mass); dropped ones are hollow and labelled."""
+    """Standard points sit at (volume, mass); dropped ones are drawn as crosses and labelled."""
     curve = _linear_curve()
     with tempfile.TemporaryDirectory() as td:
         (_w, _h), fig, _caught, _out = _render_file(td, "pts.png", curve)
@@ -893,11 +893,11 @@ def check_points_and_dropped():
             hits = _marker_at(markers, point["volume"], point["mass"], xtol, ytol)
             assert hits, "点 (%.2f, %.1f) 没有标记" % (point["volume"], point["mass"])
             if point["used"]:
-                assert any(m["filled"] for m in hits), \
-                    "使用的标准点 (%.2f, %.1f) 不是实心" % (point["volume"], point["mass"])
+                assert any(m["shape"] == "circle" and m["filled"] for m in hits), \
+                    "使用的标准点 (%.2f, %.1f) 不是实心圆" % (point["volume"], point["mass"])
             else:
-                assert any(not m["filled"] for m in hits), \
-                    "被 drop 的点 (%.2f, %.1f) 不是空心" % (point["volume"], point["mass"])
+                assert any(m["shape"] == "cross" and not m["filled"] for m in hits), \
+                    "被 drop 的点 (%.2f, %.1f) 不是叉号" % (point["volume"], point["mass"])
         assert "dropped" in [label for _, label in _legend_entries(fig)]
         assert all(text.get_text() != "dropped" for text in fig.texts)
         assert any(p["used"] is False for p in curve["points"]), "fixture 没有 dropped 点"
@@ -1056,8 +1056,9 @@ def check_native_marker_legend():
         assert all(labels), "图例有空白标签：%r" % labels
         assert len(labels) == len(set(labels)), "图例标签重复：%r" % labels
         circles = [c for c in cats if c["shape"] == "circle" and not c["sd"]]
+        crosses = [c for c in cats if c["shape"] == "cross" and not c["sd"]]
         assert any(c["filled"] for c in circles), "standard 图例不是实心圆"
-        assert any(not c["filled"] for c in circles), "dropped 图例不是空心圆"
+        assert any(c["label"] == "dropped" for c in crosses), "dropped 图例不是叉号"
         assert any(c["sd"] for c in cats), "有重复点却缺 SD 图例"
         assert not any(c["shape"] == "square" for c in cats), "没有 quant 却出现方块图例"
 
@@ -1065,8 +1066,9 @@ def check_native_marker_legend():
         _ret, fig, _caught, _out = _render_file(td, "plain.png", _single_point_curve())
         cats = _legend_categories(fig)
         circles = [c for c in cats if c["shape"] == "circle" and not c["sd"]]
+        crosses = [c for c in cats if c["shape"] == "cross" and not c["sd"]]
         assert any(c["filled"] for c in circles), "单调曲线缺 standard 图例"
-        assert not any(not c["filled"] for c in circles), "没有 dropped 却画了空心圆图例"
+        assert not crosses, "没有 dropped 却画了叉号图例"
         assert not any(c["sd"] for c in cats), "没有重复点却画了 SD 图例"
         assert not any(c["shape"] == "square" for c in cats), "没有 quant 却画了方块图例"
 
@@ -1521,6 +1523,45 @@ def check_extrapolated_sample_fit_bar():
     return True
 
 
+def check_dropped_sample_cross():
+    """Dropped standard & sample points use crosses in their respective color families."""
+    from epcraft.plotting.render import DROP_POINT_RGB, DROP_SAMPLE_RGB, _mcolor
+    curve = _linear_curve()
+    quant = {
+        "kind": "ep-craft-densitometry-quant",
+        "version": 2,
+        "unit": "ug",
+        "samples": [{
+            "name": "SampleA",
+            "members": [
+                {"lane": 9, "band": 1, "area": 6.0, "equiv": 21.25, "equiv_sd": 1.0,
+                 "out_of_range": False, "used": True},
+                {"lane": 10, "band": 1, "area": 9.0, "equiv": 32.5, "equiv_sd": 1.2,
+                 "out_of_range": False, "used": False},
+            ],
+        }],
+    }
+    with tempfile.TemporaryDirectory() as td:
+        _, fig, _, _ = _render_file(td, "drop-sample.png", curve, quant=quant)
+        main, _resid = _pair(fig)
+        markers = _markers(main)
+        drop_std_pt = next(p for p in curve["points"] if not p["used"])
+        drop_std = _marker_at(markers, drop_std_pt["volume"], drop_std_pt["mass"], 1e-6, 1e-6, "cross")
+        assert len(drop_std) == 1 and drop_std[0]["edge"] == _mcolor(DROP_POINT_RGB), \
+            "dropped standard 颜色不是 DROP_POINT_RGB：%r" % (drop_std,)
+        active = _marker_at(markers, 6.0, 21.25, 1e-6, 1e-6, "square")
+        assert len(active) == 1 and active[0]["filled"], "正常样品点不是实心方块"
+        dropped = _marker_at(markers, 9.0, 32.5, 1e-6, 1e-6, "cross")
+        assert len(dropped) == 1 and not dropped[0]["filled"], "被 drop 的样品点不是叉号"
+        assert dropped[0]["edge"] == _mcolor(DROP_SAMPLE_RGB), \
+            "dropped sample 颜色不是 DROP_SAMPLE_RGB：%r" % (dropped,)
+        assert drop_std[0]["edge"] != dropped[0]["edge"], "dropped standard 与 dropped sample 颜色未区分"
+        cats = _legend_categories(fig)
+        assert any(c["label"] == "dropped sample" and c["shape"] == "cross" for c in cats), \
+            "dropped sample 图例不是叉号：%r" % cats
+    return True
+
+
 CHECKS = (
     check_cli_parser,
     check_default_path_and_alias,
@@ -1536,6 +1577,7 @@ CHECKS = (
     check_geometry_and_frames,
     check_native_marker_legend,
     check_quant_markers,
+    check_dropped_sample_cross,
     check_sample_fit_bars,
     check_sample_fit_bars_absent,
     check_extrapolated_sample_fit_bar,
