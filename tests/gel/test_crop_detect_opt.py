@@ -220,6 +220,22 @@ def scenes(tmp_path_factory):
     p = os.path.join(td, "tall.png")
     _draw(p, (700, 900), _gel(150, 200, 549, 695))
     add("tall", p, (700, 900), 0.0, (150, 200, 549, 695))
+
+    # 紧凑构图 + 浅色胶 + 顶部齿缝（8%~14% 环带大半落进胶内，但齿缝透出灯箱白底把 p90 顶高）
+    ops = _gel(48, 120, 751, 560, value=195)
+    for x in range(60, 740, 48):
+        ops += _gel(x, 42, x + 22, 120, value=195)
+    p = os.path.join(td, "weak_teeth_compact.png")
+    _draw(p, size0, ops)
+    add("weak_teeth_compact", p, size0, 0.0, (48, 120, 751, 560))
+
+    # 密集/倒伏加样孔齿区：齿宽占 88%（超过 TOP_RATIO=0.82），但每行仍有多个孔缝镂空
+    ops = _gel(150, 150, 649, 514)
+    for x in range(150, 649, 36):
+        ops += _gel(x, 70, min(649, x + 31), 150)
+    p = os.path.join(td, "dense_teeth.png")
+    _draw(p, size0, ops)
+    add("dense_teeth", p, size0, 0.0, (150, 150, 649, 514))
     return out
 
 
@@ -357,10 +373,29 @@ def test_free_size_aspect_none(scenes, name, ratio):
     assert not [c for c in ga["checks"] if c["name"] == "height"], "自由尺寸不该打高度警告"
 
 
+def test_compact_weak_gel_with_teeth_falls_back_to_outer_bg(scenes):
+    sc = scenes["weak_teeth_compact"]
+    info = _info(sc)
+    assert info["bg_source"] == "outer", "齿缝透白把 p90 顶高时，仍应凭中位数差回落到外圈背景"
+    assert info["angle_vertical"] == 0.0
+    assert _iou(info["quad_orig"], sc["gt"]) >= 0.97, _iou(info["quad_orig"], sc["gt"])
+    _ga, clipped = _clipped(info)
+    assert clipped["ok"], clipped
+
+
+def test_dense_teeth_top_skips_gaps(scenes):
+    sc = scenes["dense_teeth"]
+    info = _info(sc)
+    assert info["angle_vertical"] == 0.0
+    assert abs(info["rect_orig"][1] - 150) <= 2, ("密集齿区覆盖率 > 82% 时顶边不应跑进齿里", info["rect_orig"])
+    assert _iou(info["quad_orig"], sc["gt"]) >= 0.98, _iou(info["quad_orig"], sc["gt"])
+
+
 # ---------------------------------------------------------------- 8) 量化基准
 
 BENCH = ["upright_notch", "tilt_p5", "tilt_n6", "tilt_p8", "teeth",
-         "compact84", "compact92", "gradient84", "blue", "weak"]
+         "compact84", "compact92", "gradient84", "blue", "weak",
+         "weak_teeth_compact", "dense_teeth"]
 
 
 def test_benchmark_angle_iou_clip_and_speed(scenes):

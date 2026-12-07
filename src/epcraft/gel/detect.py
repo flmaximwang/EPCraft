@@ -35,6 +35,8 @@ THIRD_ANGLE_TOL = 1.0     # 第三条边离这一对多远算离群
 TWO_EDGE_TOL = 1.5        # 只有两条有效边且分歧超过这个 → 不平均，选质量好的那条
 TOP_RATIO = 0.82          # 顶边：行覆盖率稳定达到主体中位数的 82% 才算胶板上缘
 TOP_RUN = 3               # 顶边：连续稳定这么多行才认（容忍抗锯齿 / 小切角）
+TOP_MAX_GAPS = 1          # 顶边：胶板上缘行内允许的 ≥2px 内部空洞上限（倒伏加样孔齿缝会有多处镂空）
+TOP_GAP_STEP = 3          # u 坐标相邻差 ≥3 才算 ≥2px 空洞（跳过旋转离散采样带来的 1px 空洞）
 
 
 # ---------------------------------------------------------------- 基础判据
@@ -159,8 +161,9 @@ def bg_plane(w, h, gray, inset=0.08, band=0.06, drop=25):
     紧凑构图（胶占画面 84%~92%）里 8%~14% 环带整圈落进胶内：照旧拟合会把**胶**当背景，胶内
     浅色区被判成背景、轮廓碎掉，甚至整张图被当成一块胶。两道防线：
       1) 拟合本身抗污染：分块取 80 分位当初值 + 「比平面暗 25 灰阶以上就丢」的残差门限；
-      2) 兜底：同时看最外圈 1%~6% 环带（那里一定还有背景），标准环带的亮部明显比外圈暗
-         （> 12 灰阶）时整片换成外圈拟合。
+      2) 兜底：同时看最外圈 1%~6% 环带（那里一定还有背景），标准环带的亮部（p90）或中位数
+         明显比外圈暗（p90 差 > 12 或中位数差 > 10 灰阶）时整片换成外圈拟合——后一条兜住
+         「紧构图 + 浅色胶 + 顶部齿缝透出灯箱」把 p90 顶高却仍有大半环带落在胶里的情况。
     """
     pts = _ring_points(w, h, gray, inset, band)
     if len(pts) < 20:
@@ -178,9 +181,10 @@ def bg_plane(w, h, gray, inset=0.08, band=0.06, drop=25):
     if len(outer) >= 40:
         ov = sorted(p[2] for p in outer)
         outer_bright = ov[min(len(ov) - 1, int(len(ov) * 0.9))]
+        outer_median = ov[len(ov) // 2]
         info["outer_bright"] = outer_bright
-        info["outer_median"] = ov[len(ov) // 2]
-        if ring_bright < outer_bright - 12:
+        info["outer_median"] = outer_median
+        if ring_bright < outer_bright - 12 or ring_median < outer_median - 10:
             coef = _fit_plane_robust(outer, w, h, drop)
             info["source"] = "outer"
     info["center"] = round(coef[0] + coef[1] * w / 2.0 + coef[2] * h / 2.0, 1)
@@ -518,12 +522,28 @@ def _quad_from_rect(rect, cx, cy, angle):
     return [inv(u0, v0), inv(u1, v0), inv(u1, v1), inv(u0, v1)]
 
 
+def _row_gaps(us, u_left, u_right):
+    """一行前景在 [u_left, u_right] 内的内部空洞数（相邻 u 间隔 ≥ TOP_GAP_STEP 计 1 个）。"""
+    su = sorted(u for u in us if u_left <= u <= u_right)
+    if len(su) < 2:
+        return 0
+    gaps = 0
+    prev = su[0]
+    for u in su[1:]:
+        if u - prev >= TOP_GAP_STEP:
+            gaps += 1
+        prev = u
+    return gaps
+
+
 def project_trim(pixels, w, h, angle, cov=0.5, top_ratio=TOP_RATIO):
     """把连通域投到绕 (w/2, h/2) 旋转后的正交 (u, v) 坐标系里投影修边。
 
     - 左右边：列投影，覆盖率 >= cov·max；底边：行投影 >= cov·max；
     - 顶边：不以硬阈值切齿。参考覆盖率取主体中段行的中位数，从上往下找**连续 TOP_RUN 行**
-      稳定达到 top_ratio·ref 的第一行 —— 跳过上样孔齿区，又容忍顶部小切角 / 浅色孔区；
+      稳定达到 top_ratio·ref 且行内内部空洞数 <= TOP_MAX_GAPS 的第一行 —— 既跳过倒伏密集的
+      上样孔齿区（覆盖率可达 85%~95% 但仍有多处齿缝镂空），又容忍顶角小缺口（缺口在侧边、
+      内部无空洞）；若找不到则回退到纯覆盖率判据；
     - 结果逆旋转回原图 → quad（4 角点，TL TR BR BL）+ 正交坐标里的 rect。
     """
     if not pixels:
@@ -531,7 +551,7 @@ def project_trim(pixels, w, h, angle, cov=0.5, top_ratio=TOP_RATIO):
     a = math.radians(angle)
     ca, sa = math.cos(a), math.sin(a)
     cx, cy = w / 2.0, h / 2.0
-    cols, rows = {}, {}
+    cols, rows, row_us = {}, {}, {}
     for p in pixels:
         x = p % w
         y = p // w
@@ -543,6 +563,11 @@ def project_trim(pixels, w, h, angle, cov=0.5, top_ratio=TOP_RATIO):
         v = int(math.floor(dx * sa + dy * ca + 0.5))
         cols[u] = cols.get(u, 0) + 1
         rows[v] = rows.get(v, 0) + 1
+        ru = row_us.get(v)
+        if ru is None:
+            row_us[v] = [u]
+        else:
+            ru.append(u)
     if not cols or not rows:
         return None
     cmax = max(cols.values())
@@ -559,13 +584,23 @@ def project_trim(pixels, w, h, angle, cov=0.5, top_ratio=TOP_RATIO):
     v_top = None
     run = 0
     for v in range(v_lo, v_hi + 1):
-        if rows.get(v, 0) >= top_ratio * ref:
+        if rows.get(v, 0) >= top_ratio * ref and _row_gaps(row_us.get(v, ()), u_left, u_right) <= TOP_MAX_GAPS:
             run += 1
             if run >= TOP_RUN:
                 v_top = v - (TOP_RUN - 1)
                 break
         else:
             run = 0
+    if v_top is None:
+        run = 0
+        for v in range(v_lo, v_hi + 1):
+            if rows.get(v, 0) >= top_ratio * ref:
+                run += 1
+                if run >= TOP_RUN:
+                    v_top = v - (TOP_RUN - 1)
+                    break
+            else:
+                run = 0
     if v_top is None:
         v_top = min(v for v in vs if rows[v] >= cov * rmax)
     v_bot = max(v for v in vs if rows[v] >= cov * rmax)
