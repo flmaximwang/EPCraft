@@ -214,6 +214,9 @@ def _seed_geometry(png, preset, lane_count, pitch_cm, height_cm=None, anchor_cou
     return lanes, sd
 
 
+_NO_MARKER_DROP = ("marker_config", "marker_lanes", "marker_confidence", "marker_mapping_version")
+
+
 def _workbench_model(preset, lanes, marker_lane, marker_labels, meta, trim, lane_names, height_cm):
     """建一个「只有几何」的 Workbench 模型（0 条 band 线、0 个刻度）。"""
     width_cm = float(preset["width_cm"])
@@ -221,12 +224,14 @@ def _workbench_model(preset, lanes, marker_lane, marker_labels, meta, trim, lane
         ln["trimmed"] = ln["trimmed"] if "trimmed" in ln else False
     m = dict(meta)
     m["lane_names"] = list(lane_names)
-    m["marker_lane"] = int(marker_lane)
-    m["marker_labels"] = [{"text": _entry_text(e), "mws": list(mw)} for e, mw in _label_mws(marker_labels)]
+    ml = None if marker_lane is None else int(marker_lane)
+    m["marker_lane"] = ml
+    m["marker_labels"] = ([{"text": _entry_text(e), "mws": list(mw)} for e, mw in _label_mws(marker_labels)]
+                          if marker_labels else [])
     m["prev_centres_cm"] = [round((ln["left_cm"] + ln["right_cm"]) / 2.0, 4) for ln in lanes]
     m.pop("marker_confidence", None)                      # 这一阶段还没检 band 线，置信交给 marker-band-detect
     return {"gel": {"width_cm": width_cm, "height_cm": height_cm},
-            "lanes": lanes, "bands": [], "marker_lane": int(marker_lane), "meta": m}
+            "lanes": lanes, "bands": [], "marker_lane": ml, "meta": m}
 
 
 def _entry_text(e):
@@ -397,7 +402,7 @@ def _sync_target_labels_and_guides(ctx, path, model, rows, prev_rows, did_commit
     return changed
 
 
-def _migrate_lane_mapping(path, port, meta, patch, anchor_count):
+def _migrate_lane_mapping(path, port, meta, patch, anchor_count, delete=()):
     """显式迁移 / 改 K：**就地**把已有分隔线重采样成 K 个源锚点，重建目标行数组。
 
     只动 `lanes` 图层的分隔线与 ep-meta（配置 patch + lane_mapping）；胶面图、拉直图、检带结果、
@@ -424,6 +429,8 @@ def _migrate_lane_mapping(path, port, meta, patch, anchor_count):
                                         geo["px_per_cm"])
     rows = list(mapping["target_y_cm"])
     merged = dict(meta, **patch)
+    for key in delete:
+        merged.pop(key, None)
     merged["lane_mapping"] = mapping
     model = {"gel": {"width_cm": geo["width_cm"], "height_cm": geo["height_cm"]}, "meta": merged}
     lanes = _lanes_from_seps(new_seps)
@@ -431,7 +438,7 @@ def _migrate_lane_mapping(path, port, meta, patch, anchor_count):
     ops = _separator_ops(document, new_seps, gx, gy)
     ops += _replace_prefix_ops(ctx, "analysis",
                                wb.edge_specs(dict(model, lanes=lanes), gx, gy), ("edge ",))
-    ops += _meta_ops(ctx, merged)
+    ops += _meta_ops(ctx, merged, delete=delete)
     ops += _lanes_reflow_ops(document, model, rows)
     ops += lane_targets.sync_target_ops(document, model, rows, gx=gx, gy=gy)
     did_commit = bool(ops)
@@ -525,17 +532,26 @@ def cmd_crop_to_lanes(args):
     lane_names, names_from_cfg = wconfig.lane_names(args, meta, lane_count)
     angles = wconfig.lane_angles(args, meta, lane_count, names_from_config=names_from_cfg)
     trim, trim_explicit = wconfig.trim_lanes(args, meta, lane_count)
-    mk = wconfig.marker_config(args, meta)
-    from ..config import load_markers
-    _mcfg, mk_labels, mk_note = load_markers(mk["path"], mk["preset"])
-    cand = wconfig.marker_lanes(args, meta, lane_count, lanes_path=getattr(args, "lanes", None), marker_cfg=mk)
+    no_marker = wconfig.is_no_marker(args, meta)
+    if no_marker:
+        mk, mk_labels, mk_note, cand = None, [], None, []
+        drop_keys = _NO_MARKER_DROP
+    else:
+        mk = wconfig.marker_config(args, meta)
+        from ..config import load_markers
+        _mcfg, mk_labels, mk_note = load_markers(mk["path"], mk["preset"])
+        cand = wconfig.marker_lanes(args, meta, lane_count, lanes_path=getattr(args, "lanes", None), marker_cfg=mk)
+        drop_keys = ("no_marker",) if meta.get("no_marker") else ()
     label_angles = wconfig.label_angles(args, meta)
     layout = wconfig.profiles_layout(args, meta)
     patch = {"dpi": dpi,
              "profiles_layout": layout, "label_angle": label_angles,
              "lane_angles": angles,
-             "trim_lanes": trim, "lane_names": [_named(name) for name in lane_names],
-             "marker_config": dict(mk), "marker_lanes": list(cand)}
+             "trim_lanes": trim, "lane_names": [_named(name) for name in lane_names]}
+    if no_marker:
+        patch.update({"no_marker": True, "marker_lane": None, "marker_labels": []})
+    else:
+        patch.update({"marker_config": dict(mk), "marker_lanes": list(cand)})
     if (getattr(args, "label_angle", None) is None
             and getattr(args, "marker_label_angle", None) is None and not meta.get("label_angle")):
         patch.pop("label_angle")
@@ -544,7 +560,7 @@ def cmd_crop_to_lanes(args):
 
     # 3) 显式迁移 / 改 K：只读现行分隔线，不重裁、不需要源照片或未变的 Crop 框
     if migrate:
-        return _migrate_lane_mapping(path, port, meta, patch, want_k)
+        return _migrate_lane_mapping(path, port, meta, patch, want_k, delete=drop_keys)
 
     # 迁移之后才碰源照片：显式重建 / 改 K 只读现行分隔线，不要求照片文件还在
     photo = wconfig.photo_of(meta)
@@ -592,11 +608,15 @@ def cmd_crop_to_lanes(args):
         and int(meta.get("dpi") or 0) == dpi)
     if up_to_date:
         changed = {k: v for k, v in patch.items() if meta.get(k) != v}
-        if changed:
+        dropped = [k for k in drop_keys if k in meta]
+        if changed or dropped:
             meta.update(changed)
+            for k in dropped:
+                meta.pop(k, None)
             wdoc.set_meta(builder, meta)
             wdoc.commit_document(client, builder, path)
-            print("[i] Crop 框没变，02 - Lanes 保持原样；只更新配置：%s" % "、".join(sorted(changed)))
+            names_changed = sorted(set(changed) | set(dropped))
+            print("[i] Crop 框没变，02 - Lanes 保持原样；只更新配置：%s" % "、".join(names_changed))
         else:
             print("[i] 02 - Lanes 已按当前 Crop 框建好（0 个改动；手工调整原样保留）")
         return 0
@@ -616,7 +636,7 @@ def cmd_crop_to_lanes(args):
     for i, ln in enumerate(lanes):
         ln["trimmed"] = (i + 1) in set(trim)
     # 重裁 / 换几何后旧的检测与拉直缓存全部失效
-    for key in ("peak_auto", "peak_overrides", "bands", "marker_confidence", "transform"):
+    for key in ("peak_auto", "peak_overrides", "bands", "marker_confidence", "transform") + tuple(drop_keys):
         meta.pop(key, None)
     meta.update(patch)
     mapping = None
@@ -629,8 +649,10 @@ def cmd_crop_to_lanes(args):
             mapping = _mapping_from_seps(seps_now, want_k, width_cm, height_cm,
                                          want_px[0] / float(width_cm))
         meta["lane_mapping"] = mapping
-    model = _workbench_model(face, lanes, cand[0], mk_labels, meta, trim, lane_names, height_cm)
+    model = _workbench_model(face, lanes, None if no_marker else cand[0], mk_labels, meta, trim, lane_names, height_cm)
     model["meta"].update(patch)
+    for key in drop_keys:
+        model["meta"].pop(key, None)
 
     # 4) 写盘：清空 02 - Lanes / 03 - Transformation 内容层 → 胶面图 + 泳道折线 + ep-meta
     key, w_px, h_px = vc_file.add_image(builder, png)
@@ -645,8 +667,11 @@ def cmd_crop_to_lanes(args):
     print("[i] 泳道种子：%s，%d 道，孔距 %.3f cm，首道中心 %.3f cm（孔深 %.0f 灰度级）%s" % (
         {"wells": "按加样孔定相", "even": "看不清孔，预设间距居中"}.get(sd["source"], sd["source"]),
         lane_count, sd["pitch_cm"], sd["first_cm"], sd["depth"], ("；" + sd["note"]) if sd["note"] else ""))
-    print("[i] marker 配置：%s；泳道 %s 候选；要 %d 条梯子"
-          % (mk_note, cand, wb.rows_needed(mk_labels)))
+    if no_marker:
+        print("[i] 无 marker 模式：跳过 marker 标定（所有泳道按样品道出剖面）")
+    else:
+        print("[i] marker 配置：%s；泳道 %s 候选；要 %d 条梯子"
+              % (mk_note, cand, wb.rows_needed(mk_labels)))
     if mapping is not None:
         print("[i] 目标行映射：K = %d，目标高度 %s cm"
               % (mapping["anchor_count"], "、".join("%.4f" % v for v in mapping["target_y_cm"])))
@@ -1526,6 +1551,12 @@ def cmd_marker_band_detect(args):
     state = versions.require_transform(ctx["document"], model, ctx["blobs"], path)
     _tgel, t_png = wdoc.transformed_gel_png(ctx["document"], ctx["blobs"])
     n = len(model["lanes"])
+    if wconfig.is_no_marker(args, meta):
+        raise RuntimeError(
+            "当前文档处于无 marker 模式，不需要检 marker 梯子；"
+            "请直接跑 `epcraft transform sample-band-detect %s` 或 `epcraft canvas transform-to-profile %s`"
+            "（若要切回有 marker 模式，请显式传入 --markers <json>）" % (path, path))
+    was_no_marker = bool(meta.get("no_marker"))
     top_cm, bottom_cm, margins_explicit = _peak_margins(args, meta)
     cfg = wconfig.marker_config(args, meta)
     from ..config import load_markers
@@ -1537,6 +1568,8 @@ def cmd_marker_band_detect(args):
     explicit = getattr(args, "markers", None) is not None or getattr(args, "preset", None) is not None
     if explicit:
         model = _marker_model(model, labels)
+    if model.get("marker_lane") is None:
+        model = dict(model, marker_lane=cand[0], meta=dict(model["meta"], marker_lanes=list(cand)))
     rk = marker_redetect.plan(model, ctx["png"], lane=getattr(args, "lane", None),
                               document=ctx["document"], transformed_png=t_png,
                               top_margin_cm=top_cm, bottom_margin_cm=bottom_cm)
@@ -1554,7 +1587,7 @@ def cmd_marker_band_detect(args):
     if explicit:
         patch["marker_labels"] = list(model["meta"]["marker_labels"])
     ops = list(rk.get("ops") or [])
-    ops += meta_patch(ctx, patch)
+    ops += _meta_ops(ctx, patch, delete=("no_marker",) if was_no_marker else ())
     commit(ctx, ops, path, "epcraft marker-band-detect")
     print("[i] marker 泳道 %d：%d 条 band 线（%s）" % (rk["lane"], len(rk["bands"]), mk_note))
     return 0
@@ -1575,8 +1608,9 @@ def cmd_sample_band_detect(args):
     _tgel, t_png = wdoc.transformed_gel_png(ctx["document"], ctx["blobs"])
     n = len(model["lanes"])
     top_cm, bottom_cm, margins_explicit = _peak_margins(args, meta)
-    calibrated = state is None or versions.marker_ok(meta, state["version"])
-    if state is not None and not calibrated:
+    no_marker = bool(meta.get("no_marker"))
+    calibrated = (not no_marker) and (state is None or versions.marker_ok(meta, state["version"]))
+    if not no_marker and state is not None and not calibrated:
         print("[!] marker band 线不是在当前映射上检的（%s ≠ %s）：本次不拿它们做 MW 标定，"
               "只记样品带位置（mw_kda 为 null）；重跑 `epcraft transform marker-band-detect %s` 可恢复"
               % (versions.short(meta.get("marker_mapping_version")), state["version"], path))

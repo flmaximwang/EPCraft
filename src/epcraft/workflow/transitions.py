@@ -63,7 +63,7 @@ def _stub_report(model):
 
 def _stale_marker_note(state, meta, path):
     """marker band 线的映射版本过期 → 一句警告（报告照出，但不拿旧 y 做 MW 标定）。"""
-    if state is None or versions.marker_ok(meta, state["version"]):
+    if state is None or (meta or {}).get("no_marker") or versions.marker_ok(meta, state["version"]):
         return None
     return ("marker band 线不是在当前映射上检的（%s ≠ %s）：本次不拿它们做 MW 标定，"
             "报告里 marker 道为空、样品带 mw_kda 为 null；重跑 "
@@ -239,7 +239,8 @@ def _run_figure(path, port, args):
     if vc_file.transformed_gel_node(document) is None:
         raise RuntimeError("03 - Transformation 缺 transformed gel —— 先跑 `epcraft canvas lanes-to-transform %s`" % path)
     state = versions.require_transform(document, model, blobs, path)
-    if state is not None and not versions.marker_ok(model["meta"], state["version"]):
+    if (not model["meta"].get("no_marker")
+            and state is not None and not versions.marker_ok(model["meta"], state["version"])):
         # marker 的 y 是拉直图坐标：映射一换就指错行。这次不画 marker 标签（旧标签对象留在
         # 画板上不动 —— 看得见但不冒充新结果），重检后重跑本阶段即可恢复。
         model = versions.calibration_model(model, False)

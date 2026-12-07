@@ -107,7 +107,7 @@ def _stage_args(base, stage, doc, image=None):
     if image is not None:
         ns.image = image
     for key in ("gel_size", "gel_cm", "gel_lanes", "trim_top_cm", "trim_bottom_cm", "angle",
-                "no_rotate", "longest", "cue", "ink_thr", "rect", "markers", "preset", "lanes",
+                "no_rotate", "longest", "cue", "ink_thr", "rect", "markers", "preset", "no_marker", "lanes",
                 "trim_lanes", "profiles", "label_angle", "marker_label_angle", "lane",
                 "reset_peaks", "background", "top_margin", "bottom_margin", "anchor_count",
                 "rebuild_lane_anchors", "target_heights_cm"):
@@ -156,6 +156,22 @@ def _check_entry_flags(entry, args):
             % (flag, where, entry, stages[-1], flag))
 
 
+def _skip_marker_stage(base, doc):
+    """无 marker 模式（命令行 --no-marker，或文档已记 ep-meta.no_marker 且未显式给 --markers/--preset）
+    跳过 marker-band-detect 阶段。"""
+    if getattr(base, "no_marker", False):
+        return True
+    if getattr(base, "markers", None) is not None or getattr(base, "preset", None) is not None:
+        return False
+    if os.path.isfile(doc):
+        try:
+            meta = wdoc.load_meta(wdoc.load_builder(doc))
+            return bool(meta.get("no_marker"))
+        except Exception:
+            return False
+    return False
+
+
 # ---------------------------------------------------------------- 命令
 
 def cmd_pipeline(args):
@@ -167,6 +183,7 @@ def cmd_pipeline(args):
         raise RuntimeError("--entry 只认 %s（收到 %r）" % (STAGE_HELP, entry))
     if mode != "label":
         raise RuntimeError("--mode 现在只支持 label（收到 %r）" % (mode,))
+    wconfig.check_no_marker_conflict(args)
     _check_entry_flags(entry, args)
     # 纯输入先校验：锚点数 / 目标高度串坏掉时不该等到连上 VectorCraft 才报。
     if getattr(args, "anchor_count", None) is not None:
@@ -208,6 +225,9 @@ def cmd_pipeline(args):
     base = argparse.Namespace(**vars(args))
     base.port = port
     for stage in order:
+        if stage == "marker-band-detect" and _skip_marker_stage(base, doc):
+            print("[i] 无 marker 模式：跳过 marker-band-detect")
+            continue
         print(_stage_prefix(stage))
         nargs = _stage_args(base, stage, doc, image=photo if stage == "img-to-crop" else None)
         try:

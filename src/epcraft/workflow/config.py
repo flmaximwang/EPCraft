@@ -42,7 +42,7 @@ from ..gel import crop as crop_geom
 CONFIG_KEYS = (
     "photo", "photo_sha1", "photo_size", "gel_preset", "gel", "preset", "dpi",
     "crop", "profiles_layout", "label_angle", "lane_angles", "trim_lanes",
-    "marker_config", "marker_lanes", "lane_names", "peak_margins",
+    "marker_config", "marker_lanes", "no_marker", "lane_names", "peak_margins",
 )
 
 DETECT_FLAGS = ("gel_size", "gel_cm", "gel_lanes", "trim_top_cm", "trim_bottom_cm",
@@ -213,8 +213,31 @@ def stage1_record(args, preset):
 
 # ---------------------------------------------------------------- 各阶段读的那几项
 
+def check_no_marker_conflict(args):
+    """--no-marker 与 --markers / --preset / --lane 互斥：同时给立刻报错。"""
+    if not getattr(args, "no_marker", False):
+        return
+    conflicts = [flag for attr, flag in (("markers", "--markers"),
+                                         ("preset", "--preset"),
+                                         ("lane", "--lane"))
+                 if getattr(args, attr, None) is not None]
+    if conflicts:
+        raise RuntimeError("--no-marker 不能与 %s 同时使用" % " / ".join(conflicts))
+
+
+def is_no_marker(args, meta):
+    """当前阶段是否处于无 marker 模式：--no-marker 优先；显式 --markers/--preset 切回有 marker；
+    两者都没给则沿用 ep-meta.no_marker。"""
+    check_no_marker_conflict(args)
+    if getattr(args, "no_marker", False):
+        return True
+    if getattr(args, "markers", None) is not None or getattr(args, "preset", None) is not None:
+        return False
+    return bool((meta or {}).get("no_marker"))
+
+
 def marker_config(args, meta):
-    """--markers / --preset → {"path", "preset"}；缺就报「先跑 canvas crop-to-workbench --markers …」。"""
+    """--markers / --preset → {"path", "preset"}；缺就报「先跑 canvas crop-to-lanes --markers …」。"""
     markers = getattr(args, "markers", None)
     preset = getattr(args, "preset", None)
     if markers is None:
@@ -224,7 +247,8 @@ def marker_config(args, meta):
             if preset is None:
                 preset = saved.get("preset")
         else:
-            missing("marker_config", "canvas crop-to-lanes --markers <json>", "--markers")
+            missing("marker_config", "canvas crop-to-lanes --markers <json>",
+                    "--markers（无 marker 胶面请加 --no-marker）")
     return {"path": os.path.abspath(markers), "preset": preset}
 
 

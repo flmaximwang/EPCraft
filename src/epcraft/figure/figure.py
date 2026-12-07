@@ -311,7 +311,7 @@ def targets(model, report, gel_key, gel_px, wb, labels=None, layout=None, measur
                            "box": box_offsets(measure_fn(text, size)[0], size, angle, "Center")})
 
     marker_items = []                                    # {name, text, size, angle, y_cm, rgb}
-    if not lanes[ml - 1]["trimmed"]:
+    if ml is not None and 1 <= ml <= len(lanes) and not lanes[ml - 1]["trimmed"]:
         by_mw = {b["mw"]: b["y_cm"] for b in model["bands"]}
         for e in meta.get("marker_labels") or []:
             active_mws = [m for m in e["mws"] if m in by_mw]

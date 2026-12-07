@@ -590,7 +590,10 @@ def analyze(model, png, lane_names, overrides=None, raw=None, transformed_png=No
     ovs = overrides if isinstance(overrides, dict) else {}
     lanes, notes = [], []
     if len(pairs) < 2:
-        notes.append("标定点不足 2 条（%d 条 band 线）：样品分子量无法估计" % len(pairs))
+        if model.get("marker_lane") is None and (model.get("meta") or {}).get("no_marker"):
+            notes.append("无 marker 模式：不做分子量标定（样品带 mw_kda 为 null）")
+        else:
+            notes.append("标定点不足 2 条（%d 条 band 线）：样品分子量无法估计" % len(pairs))
     for i, ln in enumerate(model["lanes"], 1):
         warped_ln = lane_is_warped(ln)
         if transformed_png is not None:

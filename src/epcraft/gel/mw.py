@@ -119,14 +119,21 @@ def estimate(y, x, cals):
 def format_report_v2(rep):
     """v2 报告的终端表：标定一行；每条有名字、非 marker、未裁掉的泳道一行（[主] = 显著度最大）。"""
     c = rep["calibration"]
-    lines = ["[MW] 方法 %s：相邻两条 marker 带之间按 log10(MW) 线性插值（不做全局拟合）；marker 泳道 %d，%d 点"
-             % (c["method"], c["marker_lane"], len(c["points"]))]
+    no_marker = c.get("marker_lane") is None
+    if no_marker:
+        lines = ["[MW] 无 marker 模式：不做分子量标定（仅输出泳道剖面与条带位置）"]
+    else:
+        lines = ["[MW] 方法 %s：相邻两条 marker 带之间按 log10(MW) 线性插值（不做全局拟合）；marker 泳道 %d，%d 点"
+                 % (c["method"], c["marker_lane"], len(c["points"]))]
     shown = [ln for ln in rep["lanes"]
              if not (ln["marker"] or ln["trimmed"] or not (ln["label"] or "").strip())]
     for ln in shown:
         parts = []
         for b in ln["bands"]:
-            mw = "超出 marker 范围" if b["mw_kda"] is None else "%.1f kDa" % b["mw_kda"]
+            if b["mw_kda"] is None:
+                mw = "y=%.2f cm" % b["y_cm"] if no_marker else "超出 marker 范围"
+            else:
+                mw = "%.1f kDa" % b["mw_kda"]
             parts.append("%s%s%s (SNR %.0f)" % ("[主] " if b["strongest"] else "",
                                                 "✎ " if b.get("manual") else "", mw, b["snr"]))
         lines.append("  泳道 %2d %-8s %s" % (ln["lane"], ln["label"], " | ".join(parts) or "（无条带）"))
