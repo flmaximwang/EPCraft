@@ -849,10 +849,8 @@ def _draw_curve_main(fig, geo):
             edgecolor = _mcolor(DROP_SAMPLE_RGB)
             edgewidth = 2.0
         else:
-            series_name = _safe_ascii(s["series"], 24) if s.get("series") else ""
-            base_kind = f"sample: {series_name}" if series_name else "sample"
             kind = ("extrapolated sample" if s["outside"] else
-                    "unquantified sample" if s["out"] else base_kind)
+                    "unquantified sample" if s["out"] else "sample")
             marker = "s"
             facecolor = "white" if s["out"] else _mcolor(SAMPLE_RGB)
             edgecolor = _mcolor(OOR_RGB if s["out"] else SAMPLE_STROKE_RGB)

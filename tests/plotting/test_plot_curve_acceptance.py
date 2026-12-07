@@ -1562,6 +1562,37 @@ def check_dropped_sample_cross():
     return True
 
 
+def check_multi_series_single_sample_legend():
+    """Multiple named sample series share one 'sample' legend entry (same marker & color)."""
+    curve = _linear_curve()
+    quant = {
+        "kind": "ep-craft-densitometry-quant",
+        "version": 2,
+        "unit": "ug",
+        "samples": [
+            {"name": "N-ter_Apo", "members": [
+                {"lane": 9, "band": 1, "area": 6.0, "equiv": 21.25, "equiv_sd": 1.0,
+                 "out_of_range": False, "used": True},
+            ]},
+            {"name": "C-ter_Apo", "members": [
+                {"lane": 10, "band": 1, "area": 8.0, "equiv": 28.75, "equiv_sd": 1.1,
+                 "out_of_range": False, "used": True},
+            ]},
+            {"name": "C-ter_Holo", "members": [
+                {"lane": 11, "band": 1, "area": 10.0, "equiv": 36.25, "equiv_sd": 1.2,
+                 "out_of_range": False, "used": True},
+            ]},
+        ],
+    }
+    with tempfile.TemporaryDirectory() as td:
+        _, fig, _, _ = _render_file(td, "multi-series.png", curve, quant=quant)
+        labels = [c["label"] for c in _legend_categories(fig)]
+        assert labels.count("sample") == 1, "多个样品系列应合并为 1 个 sample 图例：%r" % (labels,)
+        assert not any(lbl.startswith("sample:") for lbl in labels), \
+            "不应按 series 拆出重复的 sample: 图例：%r" % (labels,)
+    return True
+
+
 CHECKS = (
     check_cli_parser,
     check_default_path_and_alias,
@@ -1578,6 +1609,7 @@ CHECKS = (
     check_native_marker_legend,
     check_quant_markers,
     check_dropped_sample_cross,
+    check_multi_series_single_sample_legend,
     check_sample_fit_bars,
     check_sample_fit_bars_absent,
     check_extrapolated_sample_fit_bar,
