@@ -71,10 +71,11 @@ def apply_to_builder(builder, result):
     return not same_frame or meta != old
 
 
+@wdoc.write_locked
 def cmd_crop_detect(args):
     """`epcraft crop detect DOC`：读 ep-meta.photo，自动放一个可编辑的 Crop 框。"""
     path = wdoc.require_path(args.doc, "crop detect")
-    client = wdoc.prepare_write(int(getattr(args, "port", vc_control.DEFAULT_PORT)), path)
+    client = wdoc.prepare_write(int(getattr(args, "port", None) or vc_control.default_port()), path)
     builder = wdoc.load_builder(path)
     wdoc.require_init(builder)
     meta = wdoc.load_meta(builder)

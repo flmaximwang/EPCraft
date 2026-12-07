@@ -38,7 +38,7 @@ def cmd_doctor(args):
         if not vc_control.version_ok(ver):
             print("         !! 本 skill 按 VectorCraft %s 实测（references/vectorcraft.md），"
                   "其它版本先按其 §6 复核" % "、".join(prefix + "x" for prefix in vc_control.SUPPORTED))
-        port = vc_control.DEFAULT_PORT
+        port = vc_control.default_port()
         if vc_control.listening(port):
             try:
                 vc_control.Client(port, timeout=2).call("ui.inspect")
@@ -46,7 +46,7 @@ def cmd_doctor(args):
                 print("         控制口 %d：%s" % (port, error))
             else:
                 print("         控制口 %d：在听，连接正常" % port)
-        elif vc_control.app_running():
+        elif vc_control.uncontrolled_app_running():
             print("         控制口 %d：没人听，但 VectorCraft 在跑（没带 --control）。请存盘退出，再运行 epcraft launch" % port)
         else:
             print("         控制口 %d：没人听（用 epcraft launch 启动）" % port)

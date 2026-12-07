@@ -32,6 +32,7 @@ from . import layout
 
 # ---------------------------------------------------------------- init-canvas
 
+@wdoc.write_locked
 def cmd_init_canvas(args):
     """`epcraft canvas init-canvas DOC`：建五个空画板 + 全部图层 + 空 ep-meta。离线。"""
     path = os.path.abspath(args.doc)
@@ -68,13 +69,14 @@ def cmd_init_canvas(args):
 
 # ---------------------------------------------------------------- img-to-crop
 
+@wdoc.write_locked
 def cmd_img_to_crop(args):
     """`epcraft canvas img-to-crop IMAGE --doc DOC`：照片 → Crop 画板（要求文档已在标签页打开）。"""
     path = wdoc.require_path(args.doc, "img-to-crop")
     image = os.path.abspath(args.image)
     if not os.path.isfile(image):
         raise RuntimeError("照片找不到：%s" % image)
-    port = int(getattr(args, "port", vc_control.DEFAULT_PORT))
+    port = int(getattr(args, "port", None) or vc_control.default_port())
     client = wdoc.prepare_write(port, path, require_tab_open=True)
     builder = wdoc.load_builder(path)
     document = builder["top"]["document"]

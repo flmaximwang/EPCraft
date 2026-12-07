@@ -152,9 +152,10 @@ def commit(ctx, ops, path, label, quiet_empty=True):
         if quiet_empty:
             print("[i] 已经是最新的（0 个改动）")
         return {}
-    done = sync_exec.apply_ops_live(ctx["client"], ops, ctx["document"], label=label)
-    print("[i] 已更新：%s（一个撤销步「%s」，⌘Z 可整体撤回）" % (sync_exec.describe(done), label))
-    ctx["client"].save(path)
+    with wdoc.active_tab(ctx["client"], path):
+        done = sync_exec.apply_ops_live(ctx["client"], ops, ctx["document"], label=label)
+        print("[i] 已更新：%s（一个撤销步「%s」，⌘Z 可整体撤回）" % (sync_exec.describe(done), label))
+        ctx["client"].save(path)
     return done
 
 
@@ -450,6 +451,7 @@ def _migrate_lane_mapping(path, port, meta, patch, anchor_count):
     return 0
 
 
+@wdoc.write_locked
 def cmd_crop_to_lanes(args):
     """`epcraft canvas crop-to-lanes DOC`：按 Crop 框裁胶 → 重播种 02 - Lanes 的几何层。
 
@@ -457,7 +459,7 @@ def cmd_crop_to_lanes(args):
     trim 等原样保留。只有显式旗标带来的配置变化会写回 ep-meta，不碰任何内容层。
     """
     path = wdoc.require_path(args.doc, "crop-to-lanes")
-    port = int(getattr(args, "port", vc_control.DEFAULT_PORT))
+    port = int(getattr(args, "port", None) or vc_control.default_port())
     client = wdoc.prepare_write(port, path)
     builder = wdoc.load_builder(path)
     document = builder["top"]["document"]
@@ -667,6 +669,7 @@ def cmd_lanes_targets_watch(args):
 
 # ================================================================ lanes label-targets
 
+@wdoc.write_locked
 def cmd_label_targets(args):
     """`epcraft lanes label-targets DOC`：只同步 `02 - Lanes` 的参考水平线与序号标签。
 
@@ -674,7 +677,7 @@ def cmd_label_targets(args):
     只把用户拖斜 / 拖偏的 `target 1…K` 规整回胶面全宽水平线、刷新编号标签并写回目标高度数组。
     """
     path = wdoc.require_path(args.doc, "lanes label-targets")
-    port = int(getattr(args, "port", vc_control.DEFAULT_PORT))
+    port = int(getattr(args, "port", None) or vc_control.default_port())
     ctx = live(path, port)
     document, model, meta = ctx["document"], ctx["model"], ctx["model"]["meta"]
     _warning_lines(ctx["notes"])
@@ -728,6 +731,7 @@ def _target_draft(document, model, explicit):
     return lane_targets.read_rows(document, model)
 
 
+@wdoc.write_locked
 def cmd_snap_anchors(args):
     """`epcraft lanes snap-anchors DOC --targets SPEC [--target-heights-cm …]`。
 
@@ -737,7 +741,7 @@ def cmd_snap_anchors(args):
     校验全部先于落盘（源 y 严格递增、胶面边界、切片宽度、相交、四边形非退化）。
     """
     path = wdoc.require_path(args.doc, "lanes snap-anchors")
-    port = int(getattr(args, "port", vc_control.DEFAULT_PORT))
+    port = int(getattr(args, "port", None) or vc_control.default_port())
     ctx = live(path, port)
     document, model, meta = ctx["document"], ctx["model"], ctx["model"]["meta"]
     _warning_lines(ctx["notes"])
@@ -809,12 +813,13 @@ def cmd_snap_anchors(args):
     return 0
 
 
+@wdoc.write_locked
 def cmd_add_target(args):
     """`epcraft lanes add-target DOC [--y Y[,Y2…]]`：插入新目标行而不重采样已有源锚点。
 
     新增锚点后同步重采样分隔线、目标行与 `analysis` 层的 `edge ` 参考线（所有锚点）。"""
     path = wdoc.require_path(args.doc, "lanes add-target")
-    port = int(getattr(args, "port", vc_control.DEFAULT_PORT))
+    port = int(getattr(args, "port", None) or vc_control.default_port())
     ctx = live(path, port)
     document, model, meta = ctx["document"], ctx["model"], ctx["model"]["meta"]
     _warning_lines(ctx["notes"])
@@ -1063,6 +1068,7 @@ def _k_sep(sep, k, xt=None, xb=None):
             for j in range(k)]
 
 
+@wdoc.write_locked
 def cmd_lane_position(args):
     """`epcraft lanes lane-position DOC [--mode auto|manual] [--anchor-count K]`：重建 lanes 图层。
 
@@ -1074,7 +1080,7 @@ def cmd_lane_position(args):
     时保持映射原样（不悄悄启用映射）。
     """
     path = wdoc.require_path(args.doc, "lanes lane-position")
-    port = int(getattr(args, "port", vc_control.DEFAULT_PORT))
+    port = int(getattr(args, "port", None) or vc_control.default_port())
     anchor_arg = getattr(args, "anchor_count", None)
     if anchor_arg is not None:
         anchor_arg = lane_mapping.check_anchor_count(anchor_arg, "--anchor-count")
@@ -1258,10 +1264,11 @@ def _lane_children(document, layer):
     return list(vc_file.lay_children(lay)) if lay else []
 
 
+@wdoc.write_locked
 def cmd_lane_label(args):
     """`epcraft lanes lane-label DOC`：泳道号 / 名字 / trimmed；**不动** lanes 分隔线。"""
     path = wdoc.require_path(args.doc, "lanes lane-label")
-    port = int(getattr(args, "port", vc_control.DEFAULT_PORT))
+    port = int(getattr(args, "port", None) or vc_control.default_port())
     ctx = live(path, port)
     model, meta = ctx["model"], ctx["model"]["meta"]
     _warning_lines(ctx["notes"])
@@ -1377,10 +1384,11 @@ def _batch_targets(args, mapping, model, path):
     return values
 
 
+@wdoc.write_locked
 def cmd_lanes_to_transform(args):
     """`epcraft canvas lanes-to-transform DOC`：按 02 - Lanes 分隔线分段单应拉直，写入 03 - Transformation。"""
     path = wdoc.require_path(args.doc, "lanes-to-transform")
-    port = int(getattr(args, "port", vc_control.DEFAULT_PORT))
+    port = int(getattr(args, "port", None) or vc_control.default_port())
     ctx = live(path, port)
     document, model, meta = ctx["document"], ctx["model"], ctx["model"]["meta"]
     _warning_lines(ctx["notes"])
@@ -1514,10 +1522,11 @@ def _marker_model(model, labels):
     return dict(model, meta=dict(model["meta"], marker_labels=entries))
 
 
+@wdoc.write_locked
 def cmd_marker_band_detect(args):
     """`epcraft transform marker-band-detect DOC`：在 03 - Transformation 上重检 marker 梯子。"""
     path = wdoc.require_path(args.doc, "transform marker-band-detect")
-    port = int(getattr(args, "port", vc_control.DEFAULT_PORT))
+    port = int(getattr(args, "port", None) or vc_control.default_port())
     ctx = live(path, port)
     model, meta = ctx["model"], ctx["model"]["meta"]
     _warning_lines(ctx["notes"])
@@ -1562,10 +1571,11 @@ def cmd_marker_band_detect(args):
 
 # ================================================================ sample-band-detect
 
+@wdoc.write_locked
 def cmd_sample_band_detect(args):
     """`epcraft transform sample-band-detect DOC`：在 03 - Transformation 上重叫样品带。"""
     path = wdoc.require_path(args.doc, "transform sample-band-detect")
-    port = int(getattr(args, "port", vc_control.DEFAULT_PORT))
+    port = int(getattr(args, "port", None) or vc_control.default_port())
     ctx = live(path, port)
     model, meta = ctx["model"], ctx["model"]["meta"]
     _warning_lines(ctx["notes"])

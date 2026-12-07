@@ -68,7 +68,7 @@ def _export_stage(args):
     ns = argparse.Namespace(doc=args.doc, canvas_name="figure", format="png",
                             out=getattr(args, "out_png", None), dpi=getattr(args, "dpi", None),
                             background=getattr(args, "background", None) or "white",
-                            port=getattr(args, "port", vc_control.DEFAULT_PORT),
+                            port=getattr(args, "port", None) or vc_control.default_port(),
                             top_margin=getattr(args, "top_margin", None),
                             bottom_margin=getattr(args, "bottom_margin", None))
     return wexport.cmd_export(ns)
@@ -159,10 +159,14 @@ def _check_entry_flags(entry, args):
 # ---------------------------------------------------------------- 命令
 
 def cmd_pipeline(args):
-    """`epcraft pipeline …`：从 `--entry` 一路跑到 export。"""
+    """`epcraft pipeline …`：从 `--entry` 一路跑到 export。
+
+    整条管线（同一份输出文档的所有阶段）持有 `document_lock(doc)`：别的 agent 不会在
+    两个阶段之间插进来改这份文档；不同文档的管线互不阻塞。
+    """
     entry = getattr(args, "entry", "init-canvas")
     mode = getattr(args, "mode", "label")
-    port = int(getattr(args, "port", vc_control.DEFAULT_PORT))
+    port = int(getattr(args, "port", None) or vc_control.default_port())
     if entry not in STAGES:
         raise RuntimeError("--entry 只认 %s（收到 %r）" % (STAGE_HELP, entry))
     if mode != "label":
@@ -183,8 +187,12 @@ def cmd_pipeline(args):
 
     client = wdoc.connect_existing(port)
     photo, doc = _doc_path(entry, args.target, getattr(args, "out", None))
+    with wdoc.document_lock(os.path.abspath(doc)):
+        return _pipeline_locked(args, client, entry, STAGES[STAGES.index(entry):], doc, photo, port)
+
+
+def _pipeline_locked(args, client, entry, order, doc, photo, port):
     handlers = _handlers()
-    order = STAGES[STAGES.index(entry):]
     existing = entry == "init-canvas" and os.path.lexists(doc)
 
     if entry == "img-to-crop":

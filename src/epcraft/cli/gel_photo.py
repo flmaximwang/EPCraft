@@ -352,9 +352,9 @@ def main(argv=None, canvas=None):
     `canvas` 只为兼容旧调用点保留（旧扁平命令树已删除）；`_reject_removed` 在分发前跑，所以
     旧参数提示不依赖任何阶段真正连上控制口。"""
     argv = sys.argv[1:] if argv is None else argv
-    ap = build_parser(canvas=True)
-    args = ap.parse_args(argv)
     try:
+        ap = build_parser(canvas=True)
+        args = ap.parse_args(argv)
         _reject_removed(args)
         return args.func(args)
     except (RuntimeError, OSError, ValueError) as e:

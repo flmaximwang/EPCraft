@@ -314,6 +314,7 @@ class _FakeVC:
 
     def __init__(self, path, dpi=DPI):
         self.path = os.path.abspath(path)
+        self.port = 7797            # 真 Client 有 .port；commit_document 的 port_lock 需要它
         top, blobs = vc_file.read(path)
         self.doc = {"top": top, "blobs": blobs, "tpl": vc_file._template(vc_file.TEMPLATE),
                     "next": max([n["id"] for _l, n in vc_file.walk(top["document"])]

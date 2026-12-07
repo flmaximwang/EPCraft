@@ -229,6 +229,7 @@ def _targets(canvas_name, out, path, stem):
     return [(canvas_name, target)], report
 
 
+@wdoc.write_locked
 def cmd_export(args):
     """`epcraft export DOC --canvas … [--format png|json]`。"""
     path = _abs_doc(args.doc)
@@ -236,7 +237,7 @@ def cmd_export(args):
     fmt = getattr(args, "format", "png")
     background = getattr(args, "background", "white")
     out = getattr(args, "out", None)
-    port = int(getattr(args, "port", vc_control.DEFAULT_PORT))
+    port = int(getattr(args, "port", None) or vc_control.default_port())
     stem = os.path.splitext(path)[0]
     if fmt == "json" and canvas_name not in ("crop", "lanes"):
         raise ValueError("--format json 只支持 crop / lanes（transform / figure / profile / all 导出的是 PNG）")
@@ -302,17 +303,18 @@ def cmd_export(args):
     # 报告也要在写任何 PNG 之前算好：缺 Workbench / 胶面图时直接失败，不留半套输出。
     report = (_report(document, blobs, args, model=model, calibrated=calibrated,
                       sample_fresh=sample_fresh) if report_path else None)
-    indexes = [(name, target, _board_index(client, CANVAS_BOARD[name])) for name, target in targets]
     changed = 0
-    for name, target, idx in indexes:
-        dpi = _dpi_for(name, args, live_meta)
-        with tempfile.TemporaryDirectory(dir=os.path.dirname(target)) as directory:
-            staged = os.path.join(directory, os.path.basename(target))
-            w, h, got = client.export_png(staged, idx, dpi, background=background)
-            if not os.path.isfile(target) or not filecmp.cmp(staged, target, shallow=False):
-                os.replace(staged, target)
-                changed += 1
-        print("[i] %s（画板 %s，%d×%d px，%d dpi）" % (target, CANVAS_BOARD[name], w, h, round(got)))
+    with wdoc.active_tab(client, path):
+        indexes = [(name, target, _board_index(client, CANVAS_BOARD[name])) for name, target in targets]
+        for name, target, idx in indexes:
+            dpi = _dpi_for(name, args, live_meta)
+            with tempfile.TemporaryDirectory(dir=os.path.dirname(target)) as directory:
+                staged = os.path.join(directory, os.path.basename(target))
+                w, h, got = client.export_png(staged, idx, dpi, background=background)
+                if not os.path.isfile(target) or not filecmp.cmp(staged, target, shallow=False):
+                    os.replace(staged, target)
+                    changed += 1
+            print("[i] %s（画板 %s，%d×%d px，%d dpi）" % (target, CANVAS_BOARD[name], w, h, round(got)))
     if report_path:
         from ..gel.mw import write_v2
         if write_v2(report, report_path):
@@ -325,6 +327,7 @@ def cmd_export(args):
 
 # ---------------------------------------------------------------- import
 
+@wdoc.write_locked
 def cmd_import(args):
     """`epcraft import DOC --canvas {crop,workbench} --input PATH`：严格校验后写回，不跑下游。"""
     path = _abs_doc(args.doc)
@@ -343,13 +346,14 @@ def cmd_import(args):
             data = json.load(f)
     except ValueError as e:
         raise ValueError("导入文件不是合法 JSON：%s（%s）" % (input_path, e))
-    port = int(getattr(args, "port", vc_control.DEFAULT_PORT))
+    port = int(getattr(args, "port", None) or vc_control.default_port())
 
     if canvas_name == "crop":
         return _import_crop(path, port, data)
 
     client = wdoc.prepare_write(port, path)
-    document = client.document_json()
+    with wdoc.active_tab(client, path):
+        document = client.document_json()
     model, notes = wdoc.model_from(document)
     for n in notes:
         print("[i] %s" % n)
@@ -360,10 +364,11 @@ def cmd_import(args):
     for line in lines:
         print("[i] %s" % line)
     if ops:
-        done = sync_exec.apply_ops_live(client, ops, document, label="epcraft import lanes")
-        print("[i] 已写入：%s（一个撤销步「epcraft import lanes」，⌘Z 可整体撤回）"
-              % sync_exec.describe(done))
-        client.save(path)
+        with wdoc.active_tab(client, path):
+            done = sync_exec.apply_ops_live(client, ops, document, label="epcraft import lanes")
+            print("[i] 已写入：%s（一个撤销步「epcraft import lanes」，⌘Z 可整体撤回）"
+                  % sync_exec.describe(done))
+            client.save(path)
     else:
         print("[i] 文档已经是最新的（0 个改动）")
     print("[i] 没跑下游：需要的话再跑 `epcraft lanes lane-label %s` / "

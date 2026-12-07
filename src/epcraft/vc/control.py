@@ -6,6 +6,10 @@
 0.25 每个连接先发 `auth`。文档编辑走 `engine.execute`，桌面文件操作走 `app.*`。
 实测依据与坑见 references/vectorcraft.md §2–§3：
 - 没带 `--control` 的实例连不上 → 只能让用户存盘、退出，再由本模块带端口重启。
+  已经带 `--control <别的端口>` 的实例不挡路：`uncontrolled_app_running()` 只认没有控制口的进程，
+  所以可以并用 `epcraft launch --new` 起第二个独立实例。
+- 控制口的前台焦点操作（启动握手、undo_group、prepare/commit、live 读取、export_png）都在
+  `locks.port_lock(port)` 里，同端口排队、不同端口并行；文件锁永远先于端口锁。
 - 打开文件可能弹对话框（缺链接等），不关掉后续调用全卡 → open() 后先 clear_dialogs()。
 - 保存返回时文件可能还没写完 → 轮询到「比请求新且能解析」。
 - 导出 {artboard, ppi} 只出一个画板，app 自己写 pHYs。
@@ -25,6 +29,7 @@ import time
 from pathlib import Path
 
 from . import file as vc_file
+from . import locks
 
 
 DEFAULT_PORT = 7797
@@ -77,6 +82,45 @@ class VCError(RuntimeError):
 
 # ---------------------------------------------------------------- app 与端口
 
+def default_port():
+    """默认控制端口：`EPCRAFT_PORT` > `VECTORCRAFT_CONTROL_PORT` > `DEFAULT_PORT`。
+
+    显式 `--port` 由调用方先判断，不会走到这里。环境变量给了非正整数 → 清晰报错。
+    """
+    for name in ("EPCRAFT_PORT", "VECTORCRAFT_CONTROL_PORT"):
+        raw = (os.environ.get(name) or "").strip()
+        if not raw:
+            continue
+        try:
+            port = int(raw)
+        except ValueError:
+            raise VCError("%s=%r 不是整数；要 1–65535 的端口号" % (name, raw)) from None
+        if not 1 <= port <= 65535:
+            raise VCError("%s=%r 不是有效端口；要 1–65535" % (name, raw))
+        return port
+    return DEFAULT_PORT
+
+
+def pick_free_port(start=None, limit=200):
+    """从 `start`（默认 DEFAULT_PORT+1）起找第一个本机没在用的端口。
+
+    判定：没人监听，并且真能 `bind` 到 `127.0.0.1`（只听 127.0.0.1 的实例也算占用）。
+    """
+    first = int(start) if start is not None else DEFAULT_PORT + 1
+    if not 1 <= first <= 65535:
+        raise VCError("起始端口 %d 不合法；要 1–65535" % first)
+    for port in range(first, min(first + int(limit), 65536)):
+        if listening(port):
+            continue
+        try:
+            with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as probe:
+                probe.bind(("127.0.0.1", port))
+        except OSError:
+            continue
+        return port
+    raise VCError("从 %d 起连续 %d 个端口都被占用，找不到空闲控制口；可显式指定 --port" % (first, limit))
+
+
 def app_exe(app=APP):
     return os.path.join(app, "Contents", "MacOS", "VectorCraft")
 
@@ -111,39 +155,72 @@ def app_running():
         return False
 
 
-def connect(port=DEFAULT_PORT, path=None, launch=True, wait=30.0, app=APP,
-            _running=app_running, _popen=subprocess.Popen):
+def uncontrolled_app_running():
+    """有没有**没带 `--control`** 的 VectorCraft 在跑。
+
+    带 `--control <port>` 的实例不挡新端口：它们各自有控制口，可以多开。只有用户
+    自己从 Finder 打开、没有控制口的实例才必须请他先存盘退出（换端口也抢不过来）。
+    `ps` 不可用时保守回退到 `app_running()`。
+    """
+    try:
+        result = subprocess.run(["ps", "-ax", "-o", "args="], capture_output=True, text=True,
+                                timeout=5)
+    except (OSError, subprocess.SubprocessError):
+        return app_running()
+    if result.returncode != 0:
+        return app_running()
+    for line in (result.stdout or "").splitlines():
+        args = line.split()
+        if not args:
+            continue
+        if os.path.basename(args[0]) != "VectorCraft":
+            continue
+        if "--control" not in args:
+            return True
+    return False
+
+
+def connect(port=None, path=None, launch=True, wait=30.0, app=APP,
+            _running=None, _popen=subprocess.Popen):
     """→ (Client, 是否本次启动)。端口上有实例就复用；没有就（launch 时）带 --control 起一个。
 
-    已有 VectorCraft 在跑但端口没人听 = 它没带 --control：不替用户关它（会丢未存改动），报错说怎么办。
+    整个「查监听 → 查未受控实例 → 写 token → 启动 → 等监听」都在 `port_lock(port)` 里：
+    两个 agent 同时启动同一端口时只有一个会真正拉起 app，另一个等它起来后直接复用，
+    不会互相覆写 `control-<port>.token`。
+
+    已有**未带 --control** 的 VectorCraft 在跑 = 抢不过来：不替用户关它（会丢未存改动），
+    报错说怎么办。已有别的 `--control <其他端口>` 实例则完全允许。
     """
-    c = Client(port)
-    if listening(port):
-        return c, False
-    if _running():
-        raise VCError("VectorCraft 在运行，但端口 %d 上没有控制口（它不是用 --control 启动的）。\n"
-                      "请在 VectorCraft 里存盘并退出，再重跑本命令；本 skill 会用 --control %d 重新打开。"
-                      % (port, port))
-    if not launch:
-        raise VCError("端口 %d 上没有 VectorCraft 控制口；先运行：\n  %s --control %d <文件>"
-                      % (port, app_exe(app), port))
-    exe = app_exe(app)
-    if not os.path.isfile(exe):
-        raise VCError("找不到 VectorCraft（%s）。安装后运行 `epcraft doctor` 检查环境。" % app)
-    cmd = [exe, "--control", str(port)] + ([os.path.abspath(path)] if path else [])
-    launch_options = {}
-    version = app_version(app)
-    if version and not version.startswith("0.14."):
-        token = os.environ.get("VECTORCRAFT_CONTROL_TOKEN") or os.environ.get("VECTORCRAFT_CONTROL_TOKEN_FILE")
-        if not token:
-            launch_options["env"] = dict(os.environ, VECTORCRAFT_CONTROL_TOKEN=_launch_token(port))
-    _popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True, **launch_options)
-    t_end = time.time() + wait
-    while time.time() < t_end:
+    port = default_port() if port is None else int(port)
+    running = _running if _running is not None else uncontrolled_app_running
+    with locks.port_lock(port):
+        c = Client(port)
         if listening(port):
-            return c, True
-        time.sleep(0.25)
-    raise VCError("启动了 VectorCraft，但 %.0f 秒内端口 %d 没有开始监听" % (wait, port))
+            return c, False
+        if running():
+            raise VCError("VectorCraft 在运行，但端口 %d 上没有控制口（它不是用 --control 启动的）。\n"
+                          "请在 VectorCraft 里存盘并退出，再重跑本命令；本 skill 会用 --control %d 重新打开。"
+                          % (port, port))
+        if not launch:
+            raise VCError("端口 %d 上没有 VectorCraft 控制口；先运行：\n  %s --control %d <文件>"
+                          % (port, app_exe(app), port))
+        exe = app_exe(app)
+        if not os.path.isfile(exe):
+            raise VCError("找不到 VectorCraft（%s）。安装后运行 `epcraft doctor` 检查环境。" % app)
+        cmd = [exe, "--control", str(port)] + ([os.path.abspath(path)] if path else [])
+        launch_options = {}
+        version = app_version(app)
+        if version and not version.startswith("0.14."):
+            token = os.environ.get("VECTORCRAFT_CONTROL_TOKEN") or os.environ.get("VECTORCRAFT_CONTROL_TOKEN_FILE")
+            if not token:
+                launch_options["env"] = dict(os.environ, VECTORCRAFT_CONTROL_TOKEN=_launch_token(port))
+        _popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True, **launch_options)
+        t_end = time.time() + wait
+        while time.time() < t_end:
+            if listening(port):
+                return c, True
+            time.sleep(0.25)
+        raise VCError("启动了 VectorCraft，但 %.0f 秒内端口 %d 没有开始监听" % (wait, port))
 
 
 # ---------------------------------------------------------------- 客户端
@@ -246,23 +323,28 @@ class Client:
 
     def export_png(self, path, artboard, dpi, background="white", timeout=60.0):
         """导出第 artboard 个画板为 PNG（ppi=dpi）。核对：比请求新、是 PNG、pHYs = dpi、
-        像素尺寸 = 画板 pt × dpi/72（±1 px）。返回 (宽, 高, dpi)。"""
+        像素尺寸 = 画板 pt × dpi/72（±1 px）。返回 (宽, 高, dpi)。
+
+        整个 inspect → export → 轮询过程持有 `port_lock(self.port)`：同端口的其他 agent
+        不会在导出中途把活动标签页切走。
+        """
         path = os.path.abspath(path)
-        abs_ = (self.inspect(0) or {}).get("artboards") or []
-        if not 0 <= artboard < len(abs_):
-            raise VCError("文档只有 %d 个画板，没有第 %d 个" % (len(abs_), artboard))
-        ab = abs_[artboard]
-        before = _mtime_ns(path)
-        self._host_call("export", "document.export",
-                        {"path": path, "format": "png", "artboard": artboard, "ppi": dpi, "background": background})
-        w, h, got = _poll(path, before, timeout, png_info, "导出")
-        if got is None or abs(got - dpi) > 0.5:
-            raise VCError("导出的 PNG dpi 不对：要 %s，pHYs 是 %s（%s）" % (dpi, got, path))
-        ew, eh = ab["width"] * dpi / 72.0, ab["height"] * dpi / 72.0
-        if abs(w - ew) > 1 or abs(h - eh) > 1:
-            raise VCError("导出的 PNG 尺寸 %dx%d 与画板 %r 在 %s dpi 下的 %.0fx%.0f 不符"
-                          % (w, h, ab.get("name"), dpi, ew, eh))
-        return w, h, got
+        with locks.port_lock(self.port):
+            abs_ = (self.inspect(0) or {}).get("artboards") or []
+            if not 0 <= artboard < len(abs_):
+                raise VCError("文档只有 %d 个画板，没有第 %d 个" % (len(abs_), artboard))
+            ab = abs_[artboard]
+            before = _mtime_ns(path)
+            self._host_call("export", "document.export",
+                            {"path": path, "format": "png", "artboard": artboard, "ppi": dpi, "background": background})
+            w, h, got = _poll(path, before, timeout, png_info, "导出")
+            if got is None or abs(got - dpi) > 0.5:
+                raise VCError("导出的 PNG dpi 不对：要 %s，pHYs 是 %s（%s）" % (dpi, got, path))
+            ew, eh = ab["width"] * dpi / 72.0, ab["height"] * dpi / 72.0
+            if abs(w - ew) > 1 or abs(h - eh) > 1:
+                raise VCError("导出的 PNG 尺寸 %dx%d 与画板 %r 在 %s dpi 下的 %.0fx%.0f 不符"
+                              % (w, h, ab.get("name"), dpi, ew, eh))
+            return w, h, got
 
     def batch(self, commands, label="epcraft"):
         """command.batch：全有或全无、一个撤销步。commands = [(command, params), …]。"""
@@ -271,15 +353,20 @@ class Client:
 
     @contextlib.contextmanager
     def undo_group(self, label="epcraft sync"):
-        """with 块里的编辑并成一个撤销步；块里抛错 → cancel（回滚）再把错抛出去。"""
-        self.execute("edit.undoGroup.begin", {"label": label})
-        try:
-            yield self
-        except BaseException:
-            with contextlib.suppress(VCError):      # 回滚失败也要抛原来的错
-                self.execute("edit.undoGroup.end", {"cancel": True})
-            raise
-        self.execute("edit.undoGroup.end", {})
+        """with 块里的编辑并成一个撤销步；块里抛错 → cancel（回滚）再把错抛出去。
+
+        整段持有 `port_lock(self.port)`（直到 `undoGroup.end`）：sync / lane_targets 的多步
+        RPC 期间，同端口的其他进程不会把活动标签页切走。
+        """
+        with locks.port_lock(self.port):
+            self.execute("edit.undoGroup.begin", {"label": label})
+            try:
+                yield self
+            except BaseException:
+                with contextlib.suppress(VCError):      # 回滚失败也要抛原来的错
+                    self.execute("edit.undoGroup.end", {"cancel": True})
+                raise
+            self.execute("edit.undoGroup.end", {})
 
     def quit(self):
         """退出 app（有未存文档时 app 会弹存盘询问，不在这里替用户回答）。"""

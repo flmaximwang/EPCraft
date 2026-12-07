@@ -227,9 +227,10 @@ def _apply(client, document, ops, path, label, title):
     if not ops:
         print("[i] %s 已经是最新的（0 个改动）" % title)
         return False
-    done = sync_exec.apply_ops_live(client, ops, document, label=label)
-    print("[i] %s：%s（一个撤销步「%s」，⌘Z 可撤回）" % (title, sync_exec.describe(done), label))
-    client.save(path)
+    with wdoc.active_tab(client, path):
+        done = sync_exec.apply_ops_live(client, ops, document, label=label)
+        print("[i] %s：%s（一个撤销步「%s」，⌘Z 可撤回）" % (title, sync_exec.describe(done), label))
+        client.save(path)
     return True
 
 
@@ -289,6 +290,7 @@ def _run(path, port, stage, title, args=None):
     return 0
 
 
+@wdoc.write_locked
 def cmd_transform_to_profile(args):
     """`epcraft canvas transform-to-profile DOC`：从 03 - Transformation 重建 05 - Profiles（+ 报告）。
 
@@ -296,11 +298,12 @@ def cmd_transform_to_profile(args):
     要保存边距，可在检带阶段或 transform-to-figure 设置。
     """
     path = wdoc.require_path(args.doc, "transform-to-profile")
-    return _run(path, int(getattr(args, "port", vc_control.DEFAULT_PORT)), "profile", "Profiles",
+    return _run(path, int(getattr(args, "port", None) or vc_control.default_port()), "profile", "Profiles",
                 args)
 
 
+@wdoc.write_locked
 def cmd_transform_to_figure(args):
     """`epcraft canvas transform-to-figure DOC`：从 03 - Transformation 重建 04 - Figure（简单矩形剪切）。"""
     path = wdoc.require_path(args.doc, "transform-to-figure")
-    return _run_figure(path, int(getattr(args, "port", vc_control.DEFAULT_PORT)), args)
+    return _run_figure(path, int(getattr(args, "port", None) or vc_control.default_port()), args)

@@ -17,6 +17,7 @@
 
 业务错误统一抛 RuntimeError / OSError / ValueError，由 `gel_photo.main` 打一行 `[!] …` 并返回 2。
 """
+import argparse
 import os
 
 from ..gel import session as gel_session
@@ -31,26 +32,46 @@ def _ensure_open(client, path):
 
 
 def cmd_launch(args):
-    """连上控制口；没有就带 --control 启动 VectorCraft。给了 DOC 就打开/激活它。"""
+    """连上控制口；没有就带 --control 启动 VectorCraft。给了 DOC 就打开/激活它。
+
+    `--new`：没显式给 `--port` 时自动挑一个空闲端口，拉起独立的第二个 VectorCraft
+    实例（多个 agent / 多份文档各用各的控制口，互不切 tab）。显式 `--port` 优先。
+    """
     path = os.path.abspath(args.doc) if args.doc else None
     if path and not os.path.exists(path):
         raise RuntimeError("找不到 %s" % path)
-    client, launched = vc_control.connect(args.port, path=path, launch=True)
+    port = int(args.port)
+    fresh = bool(getattr(args, "new", False))
+    if fresh and not getattr(args, "port_explicit", False):
+        port = vc_control.pick_free_port()
+    elif fresh:
+        print("[i] --new 与显式 --port %d 同时给出：按显式端口启动独立实例" % port)
+    client, launched = vc_control.connect(port, path=path, launch=True)
     if path:
         _ensure_open(client, path)
     else:
         client.call("ui.inspect")
     print("[i] VectorCraft 控制口 %d 已就绪（%s）%s" % (
-        args.port, "本次启动" if launched else "复用已有实例",
+        port, "本次启动" if launched else "复用已有实例",
         "，已打开 %s" % path if path else ""))
+    if fresh:
+        print("[i] 其他 agent 用同一实例：export EPCRAFT_PORT=%d（或每条命令加 --port %d）" % (port, port))
     return 0
 
 
 # ---------------------------------------------------------------- 注册小工具
 
+class _PortAction(argparse.Action):
+    """记下 --port 是否为用户显式给出（--new 需要据此决定是否自动选端口）。"""
+
+    def __call__(self, parser, namespace, values, option_string=None):
+        setattr(namespace, self.dest, values)
+        setattr(namespace, "port_explicit", True)
+
+
 def _port(a):
-    a.add_argument("--port", type=int, default=vc_control.DEFAULT_PORT,
-                   help="VectorCraft 控制口（默认 %d）" % vc_control.DEFAULT_PORT)
+    a.add_argument("--port", type=int, default=vc_control.default_port(), action=_PortAction,
+                   help="VectorCraft 控制口（默认 $EPCRAFT_PORT，否则 %d）" % vc_control.DEFAULT_PORT)
 
 
 def _doc_stage(stages, name, help_text, func, dpi=True):
@@ -84,6 +105,8 @@ def add_commands(sub, probe=None):
     lp = sub.add_parser("launch", help="启动或连接 VectorCraft 控制口；可选打开一份文档")
     lp.add_argument("doc", nargs="?", help="要打开的 fig.vectorcraft（省略则只启动/连接）")
     _port(lp)
+    lp.add_argument("--new", action="store_true",
+                    help="自动挑一个空闲端口，拉起独立的第二个 VectorCraft 实例（未给 --port 时生效）")
     lp.set_defaults(func=cmd_launch)
 
     pn = sub.add_parser("pipeline", help="从 --entry 一路跑到终点（阶段名与 canvas/crop/lanes/transform 同名）")

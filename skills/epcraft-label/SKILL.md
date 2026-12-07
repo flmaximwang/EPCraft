@@ -53,7 +53,7 @@ Turn a phone photo of a gel into a labeled figure at true physical size. Detecti
 
 | Command | Use |
 |---|---|
-| `epcraft launch [DOC] [--port 7797]` | Attach to (or launch) VectorCraft with `--control`; open `DOC` if given. |
+| `epcraft launch [DOC] [--port PORT] [--new]` | Attach to (or launch) VectorCraft with `--control`; open `DOC` if given. `--new` picks a free port and starts an independent second instance (see “Several agents at once”). |
 | `epcraft pipeline TARGET [--out DOC] [--mode label] [--entry STAGE]` | Run the stages from `--entry` (default `init-canvas`) to the end: `fig.vectorcraft` + `fig.png` + `fig.mw.json`. `TARGET` is the photo at `init-canvas`, the document afterwards; `pipeline` never launches VectorCraft. |
 | `epcraft canvas init-canvas DOC` | Create the five empty canvases (`Crop`, `Lanes`, `Transformation`, `Figure`, `Profiles`) offline; refuses an existing document. |
 | `epcraft canvas img-to-crop IMAGE --doc DOC …` | Place the photo on `Crop` in the open document tab. Give `--gel-size` on the first run. Use `crop detect` to place the editable frame. |
@@ -76,6 +76,18 @@ Turn a phone photo of a gel into a labeled figure at true physical size. Detecti
 Stage flags: `--port 7797` everywhere and `--dpi` (defaults to `ep-meta.dpi`, 300 on a new document);  photo detection flags (`--gel-size`, `--gel-cm`, `--gel-lanes`, `--trim-top-cm` / `--trim-bottom-cm`, `--angle` / `--no-rotate`, `--longest`, `--cue`, `--ink-thr`, `--rect`) belong to `crop detect`, `canvas img-to-crop`, `crop probe` and `pipeline`; marker and lane configuration to `canvas crop-to-lanes`, `lanes {lane-position,lane-label,snap-anchors,add-target,label-targets}` and `transform {marker-band-detect,sample-band-detect}`. Values given once are remembered in `ep-meta`, so a later stage may omit them and an explicit flag overrides and updates them. 检峰在每条剖面两端留边距（默认顶 **0.15 cm**、底 **0.05 cm**）：`--top-margin CM` / `--bottom-margin CM`（有限且 ≥ 0，`0` = 一路搜到边）属于 `pipeline`、`marker-band-detect` 和 `sample-band-detect`；显式给过的值原样记进 `ep-meta.peak_margins`（不四舍五入），后续 `transform-to-profile` 与 `export` 重算沿用同一组；不给 flag 时先沿用已存的 `ep-meta.peak_margins`，没有才回落到默认常量，且不改写这个键（其它阶段的改动照常）；`pipeline` 在连接 VectorCraft / 写入之前先校验显式值（非法 exit 2，文档不动）。 Exit `0` = success; `2` = expected user/environment error (message on stderr, no traceback).
 
 **Lanes JSON exchange** (`export` / `import` with `--canvas lanes`) carries lane data only — not the render config (`lanes.json` / `markers.json`, §1) and not the MW report (`fig.mw.json`, §7). `epcraft export DOC --canvas lanes --format json` writes a versioned JSON snapshot of `02 - Lanes` / `03 - Transformation` (gel size, lane boundary polylines, trim, lane names, marker lane, marker bands, sample-band ticks; without `--out` it goes to stdout); `epcraft import DOC --canvas lanes --input lanes.json` validates all of it against the target document before changing anything, applies it as one undo step and saves, without running a downstream stage. Schema, validation rules and an example: conventions §13.
+
+### Several agents at once
+
+Different `.vectorcraft` files can be processed in parallel. Every writing command holds a document lock over its whole read-modify-write, so two agents on different files never block each other, while the same file queues and no update is lost. VectorCraft RPCs take a second, port-level lock, so commands sharing a port serialize only around the app (heavy detection still runs in parallel); different ports are fully parallel. Start a second, independent instance instead of sharing one:
+
+```bash
+epcraft launch --new
+# [i] 其他 agent 用同一实例：export EPCRAFT_PORT=7798（或每条命令加 --port 7798）
+export EPCRAFT_PORT=7798
+```
+
+Port precedence: explicit `--port` > `EPCRAFT_PORT` > `VECTORCRAFT_CONTROL_PORT` > `7797`. Locks live under `~/Library/Caches/EPCraft/locks` (override `EPCRAFT_LOCK_DIR`); the kernel releases them if a process dies, and a wait over 60 s fails with `LockTimeoutError` (`EPCRAFT_LOCK_TIMEOUT=<seconds>` raises it). Never point two VectorCraft instances at the same port.
 
 ## Staged canvas workflow
 

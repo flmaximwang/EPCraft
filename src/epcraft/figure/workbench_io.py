@@ -50,6 +50,8 @@ import os
 import sys
 
 from ..vc import doc_edit
+from ..vc import control as vc_control
+from ..vc import locks
 from . import figure
 from ..gel import lane_mapping
 from ..gel import session as gel_session
@@ -157,7 +159,12 @@ def _write_json(path, text, doc_path):
 def cmd_export(args):
     """`epcraft workbench export DOC [--out PATH] [--port PORT]`：活文档 → JSON（省略 --out 打 stdout）。"""
     path = _abs_doc(args.doc)
-    client, document = _live_document(path, getattr(args, "port", None) or 7797, launch=True)
+    with locks.document_lock(path):
+        return _export_locked(args, path)
+
+
+def _export_locked(args, path):
+    client, document = _live_document(path, getattr(args, "port", None) or vc_control.default_port(), launch=True)
     model, notes = _read_model(document)
     data = build_export(document, model)
     data["doc"] = path
@@ -819,8 +826,13 @@ def cmd_import(args):
     if not no_sync and not callable(sync):
         raise RuntimeError("workbench import 需要 sync 处理函数（由 canvas_cli.add_commands 注入 args.sync）")
     path = _abs_doc(args.doc)
+    with locks.document_lock(path):
+        return _import_locked(args, path, no_sync, sync)
+
+
+def _import_locked(args, path, no_sync, sync):
     data = _load_json(os.path.abspath(args.input))
-    client, document = _live_document(path, getattr(args, "port", None) or 7797, launch=True)
+    client, document = _live_document(path, getattr(args, "port", None) or vc_control.default_port(), launch=True)
     model, notes = _read_model(document)
     for n in notes:
         print("[i] %s" % n)
@@ -839,7 +851,7 @@ def cmd_import(args):
     if no_sync:
         print("[i] 未 sync（--no-sync）：改动在 VectorCraft 里还没存盘")
         return 0
-    return sync(argparse.Namespace(doc=path, port=getattr(args, "port", None) or 7797,
+    return sync(argparse.Namespace(doc=path, port=getattr(args, "port", None) or vc_control.default_port(),
                                    dpi=getattr(args, "dpi", 300), dry_run=False, reset_peaks=None))
 
 
@@ -849,13 +861,13 @@ def add_parsers(lanes_sub, sync=None):
     we = lanes_sub.add_parser("export", help="把 02 - Lanes 的泳道/带数据导出为带版本的 JSON")
     we.add_argument("doc")
     we.add_argument("--out", help="JSON 输出路径（省略 = stdout）")
-    we.add_argument("--port", type=int, default=7797)
+    we.add_argument("--port", type=int, default=vc_control.default_port())
     we.set_defaults(func=cmd_export)
     wi = lanes_sub.add_parser("import", help="从 JSON 恢复 02 - Lanes 数据并校验后再写入")
     wi.add_argument("doc")
     wi.add_argument("--input", required=True)
     wi.add_argument("--no-sync", action="store_true")
     wi.add_argument("--dpi", type=int, default=300)
-    wi.add_argument("--port", type=int, default=7797)
+    wi.add_argument("--port", type=int, default=vc_control.default_port())
     wi.set_defaults(func=cmd_import, sync=sync)
     return lanes_sub

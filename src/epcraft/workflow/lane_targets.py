@@ -748,6 +748,12 @@ def install_targets(client: vc_control.Client, path: str, *, save: bool = True) 
 
     目标层保持解锁；只把线本身变成 guide。选择和当前图层恢复，不动分隔线。
     """
+    from . import document as wdoc
+    with wdoc.active_tab(client, path):
+        return _install_targets_active(client, path, save=save)
+
+
+def _install_targets_active(client: vc_control.Client, path: str, *, save: bool = True) -> int:
     document = client.document_json()
     lay = vc_file.layer_by_name(document, TARGET_LAYER)
     if lay is None:
@@ -779,6 +785,12 @@ def install_labels(client: vc_control.Client, path: str, *, save: bool = True) -
     这里动；选择只恢复调用前的状态，绝不选中源分隔线。已经是 guide path 的标签跳过
     （重复标准化不会反复删建）。
     """
+    from . import document as wdoc
+    with wdoc.active_tab(client, path):
+        return _install_labels_active(client, path, save=save)
+
+
+def _install_labels_active(client: vc_control.Client, path: str, *, save: bool = True) -> int:
     document = client.document_json()
     lay = vc_file.layer_by_name(document, LABEL_LAYER)
     if lay is None:
@@ -976,7 +988,7 @@ def read_rows_from_model(model):
     return [float(v) for v in mapping.get("target_y_cm") or []]
 
 
-def watch(path, port=vc_control.DEFAULT_PORT, interval=WATCH_INTERVAL, once=False):
+def watch(path, port=None, interval=WATCH_INTERVAL, once=False):
     """只读轮询 active document 的编号高亮；退出清理自己的辅助层，从不 save。
 
     - 只用 document.inspect(0) 判断活动文档，不激活任何标签页；
@@ -984,7 +996,7 @@ def watch(path, port=vc_control.DEFAULT_PORT, interval=WATCH_INTERVAL, once=Fals
     - 辅助层是临时 guide paths，正常 commit 前会被本进程移除。
     """
     want = os.path.abspath(str(path))
-    client = vc_control.Client(port, timeout=10)
+    client = vc_control.Client(vc_control.default_port() if port is None else int(port), timeout=10)
     lay_id = None
     signature = None
     say = print

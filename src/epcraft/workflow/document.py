@@ -27,6 +27,8 @@
 - 磁盘替换先通过 `prepare_write` 保存目标标签页，再从最新文件规划。`commit_document` 校验完整的
   新文件后才关闭目标标签页、原子替换、重开。
 """
+import contextlib
+import functools
 import json
 import math
 import os
@@ -34,11 +36,34 @@ import tempfile
 
 from ..vc import control as vc_control
 from ..vc import file as vc_file
+from ..vc import locks
 from ..figure import workbench
 from ..gel import session as gel_session
 from ..gel import crop as crop_geom
 
 from . import layout
+
+
+# 写命令入口统一用这两个名字，加锁顺序固定：先 document_lock(path)，再 port_lock(port)。
+document_lock = locks.document_lock
+port_lock = locks.port_lock
+
+
+def write_locked(func):
+    """命令入口装饰器：整个函数（读完 → 计算 → 写回）都持有 `document_lock(args.doc)`。
+
+    不同文件的命令各持各的锁，完全并行；同一文件则整个读-改-写周期串行，后到的
+    一定基于前一个写完的文件重新读，不会丢更新。只加文件锁、不碰端口锁，所以重计算
+    （检测/拉直/检峰）阶段不需要占用 VectorCraft 控制口。
+    """
+    @functools.wraps(func)
+    def wrapper(args):
+        doc = getattr(args, "doc", None)
+        if not doc:
+            return func(args)
+        with document_lock(os.path.abspath(doc)):
+            return func(args)
+    return wrapper
 
 
 BOARDS = layout.BOARDS
@@ -202,8 +227,9 @@ def meta_op(document, patch):
 
 # ---------------------------------------------------------------- 控制口与标签页
 
-def connect_existing(port=vc_control.DEFAULT_PORT):
+def connect_existing(port=None):
     """连**已在监听**的控制口；没在监听 → 一句可执行的错，绝不启动 app。"""
+    port = vc_control.default_port() if port is None else int(port)
     if not vc_control.listening(port):
         raise RuntimeError("VectorCraft 没在控制口 %d 上监听 —— 先跑 epcraft launch" % port)
     return vc_control.Client(port)
@@ -236,69 +262,103 @@ def ensure_tab(client, path):
     return gel_session.ensure_open(client, os.path.abspath(path))
 
 
+@contextlib.contextmanager
+def active_tab(client, path):
+    """持 `port_lock(client.port)` 并确保 `path` 对应的标签页处于前台激活状态。
+
+    用于 `live_document()` 释放端口锁、离线规划完毕后再写回（`apply_ops_live` / `save` /
+    `export_png`）的临界区，防止同端口其他进程在间隙切走标签页导致串台。
+    对测试中未绑定真实端口的轻量 stub，退回无锁直通。
+    """
+    port = getattr(client, "port", None)
+    if port is None:
+        yield client
+        return
+    with port_lock(port):
+        if hasattr(client, "call"):
+            ensure_tab(client, path)
+        yield client
+
+
 def prepare_write(port, path, require_tab_open=False):
-    """保存目标标签页的手工修改。规划期间保持标签页打开。"""
-    client = connect_existing(port)
-    if require_tab_open:
-        idx, dirty = require_tab(client, path)
-    else:
-        idx, dirty = gel_session.doc_state(client, path)
-        if idx is None:
-            idx = ensure_tab(client, path)
-    client.execute("document.activate", {"index": idx})
-    if dirty:
-        client.save(path)
-        print("[i] 已存盘 VectorCraft 里的手工改动")
-    return client
+    """保存目标标签页的手工修改。规划期间保持标签页打开。
+
+    整段「查 tab → activate → save」在 `port_lock(port)` 内：同端口的其他 agent 不会
+    在这中间把活动标签页切走。锁在返回前就释放，之后的规划/重计算可以并行。
+    """
+    with port_lock(port):
+        client = connect_existing(port)
+        if require_tab_open:
+            idx, dirty = require_tab(client, path)
+        else:
+            idx, dirty = gel_session.doc_state(client, path)
+            if idx is None:
+                idx = ensure_tab(client, path)
+        client.execute("document.activate", {"index": idx})
+        if dirty:
+            client.save(path)
+            print("[i] 已存盘 VectorCraft 里的手工改动")
+        return client
 
 
 def commit_document(client, builder, path, *, create=False):
-    """先序列化并校验，确认安全后才替换磁盘文件。仅重开目标标签页。"""
-    data = vc_file.dumps(builder)
-    with tempfile.NamedTemporaryFile(dir=os.path.dirname(path), delete=False) as staged:
-        temp_path = staged.name
-        try:
-            staged.write(data)
-            staged.close()
-            if create:
-                os.link(temp_path, path)
-                return
-            idx, dirty = gel_session.doc_state(client, path)
-            if dirty:
-                raise RuntimeError("规划期间文档有新改动，请存盘后重试：%s" % path)
-            if idx is not None:
-                client.execute("document.activate", {"index": idx})
-                result = client.execute("file.close", {}) or {}
-                if result.get("pending"):
-                    client.call("ui.dialog.cancel")
-                    raise RuntimeError("VectorCraft 需要确认才能关闭 %s，请处理后重试" % path)
+    """先序列化并校验，确认安全后才替换磁盘文件。仅重开目标标签页。
+
+    始终持有 `document_lock(path)`；非 create 时再套 `port_lock(client.port)` 完成
+    「查 dirty → activate → close → `os.replace` → open」。顺序固定：文件锁在外。
+    """
+    path = os.path.abspath(path)
+    with document_lock(path):
+        data = vc_file.dumps(builder)
+        with tempfile.NamedTemporaryFile(dir=os.path.dirname(path), delete=False) as staged:
+            temp_path = staged.name
             try:
-                os.replace(temp_path, path)
+                staged.write(data)
+                staged.close()
+                if create:
+                    os.link(temp_path, path)
+                    return
+                with port_lock(client.port):
+                    idx, dirty = gel_session.doc_state(client, path)
+                    if dirty:
+                        raise RuntimeError("规划期间文档有新改动，请存盘后重试：%s" % path)
+                    if idx is not None:
+                        client.execute("document.activate", {"index": idx})
+                        result = client.execute("file.close", {}) or {}
+                        if result.get("pending"):
+                            client.call("ui.dialog.cancel")
+                            raise RuntimeError("VectorCraft 需要确认才能关闭 %s，请处理后重试" % path)
+                    try:
+                        os.replace(temp_path, path)
+                    finally:
+                        if idx is not None:
+                            result = client.open(path) or {}
+                            if result.get("warnings"):
+                                print("[!] VectorCraft 打开时提示：%s" % result["warnings"])
             finally:
-                if idx is not None:
-                    result = client.open(path) or {}
-                    if result.get("warnings"):
-                        print("[!] VectorCraft 打开时提示：%s" % result["warnings"])
-        finally:
-            if os.path.exists(temp_path):
-                os.unlink(temp_path)
+                if os.path.exists(temp_path):
+                    os.unlink(temp_path)
 
 
 def live_document(port, path, open_if_missing=True):
     """读活文档 → (client, document, blobs)。没开着就打开；开着有未存改动时只读它、不存盘。
 
     blobs 从磁盘读（控制口不给图片字节）：写盘流程刚存过盘，两者是同一份。
+    「查 tab → ensure_tab → activate → document_json」整段在 `port_lock(port)` 内；
+    blobs 是本地文件读，不占端口锁。
     """
     path = os.path.abspath(path)
-    client = connect_existing(port)
-    idx, _dirty = gel_session.doc_state(client, path)
-    if idx is None:
-        if not open_if_missing:
-            raise RuntimeError("%s 没在 VectorCraft 的标签页里打开" % os.path.basename(path))
-        idx = ensure_tab(client, path)
-    client.execute("document.activate", {"index": idx})
+    with port_lock(port):
+        client = connect_existing(port)
+        idx, _dirty = gel_session.doc_state(client, path)
+        if idx is None:
+            if not open_if_missing:
+                raise RuntimeError("%s 没在 VectorCraft 的标签页里打开" % os.path.basename(path))
+            idx = ensure_tab(client, path)
+        client.execute("document.activate", {"index": idx})
+        document = client.document_json()
     blobs = vc_file.read(path)[1] if os.path.exists(path) else {}
-    return client, client.document_json(), blobs
+    return client, document, blobs
 
 
 def gel_png(document, blobs, what="Lanes"):
