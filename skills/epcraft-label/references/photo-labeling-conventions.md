@@ -515,16 +515,17 @@ epcraft selftest                           # 离线冒烟检查：胶体预设�
 epcraft crop probe photo.jpeg --gel-size src/epcraft/data/gel_size.json [--gel-lanes N] [--rect x0,y0,x1,y1] \
         [--markers src/epcraft/data/markers.json --preset 3 --lanes lanes.json]
 
-# 一条命令跑到尾：文档 + fig.png + fig.mw.json（先 epcraft launch，pipeline 自己不启动 app）
-epcraft launch
+# 一条命令跑到尾：文档 + fig.png + fig.mw.json（默认用 epcraft launch --new 开独立实例，pipeline 自己不启动 app）
+epcraft launch --new
+export EPCRAFT_PORT=<PORT>                 # 复用上面打印出的控制口（或每条命令加 --port <PORT>）
 epcraft pipeline photo.jpeg --out fig.vectorcraft \
         --markers src/epcraft/data/markers.json --preset 3 --lanes lanes.json \
         --gel-size src/epcraft/data/gel_size.json [--trim-lanes 1,2,14-15] [--dpi 300] [--profiles stack|strips] \
-        [--label-angle 90] [--marker-label-angle 0] [--port 7797]
+        [--label-angle 90] [--marker-label-angle 0] [--port <PORT>]
 
 # 单阶段（与 pipeline 的阶段同名）：画板创建（离线）→ 打开文档 → 照片进 Crop → 自动放框 → 裁胶种 Lanes → 拉直进 Transformation
 epcraft canvas init-canvas fig.vectorcraft
-epcraft launch fig.vectorcraft
+epcraft launch --new fig.vectorcraft
 epcraft canvas img-to-crop photo.jpeg --doc fig.vectorcraft --gel-size src/epcraft/data/gel_size.json
 epcraft crop detect fig.vectorcraft
 epcraft canvas crop-to-lanes fig.vectorcraft --markers src/epcraft/data/markers.json --preset 3 --lanes lanes.json
@@ -547,7 +548,7 @@ epcraft lanes lane-label fig.vectorcraft --trim-lanes 1,8-15 --shift-labels 1 --
 epcraft transform marker-band-detect fig.vectorcraft --lane 2
 
 # 控制口 / 按画板导出 / 画板 JSON 交换（§13）
-epcraft launch [fig.vectorcraft] [--port 7797]
+epcraft launch [fig.vectorcraft] [--new] [--port 7797]
 epcraft export fig.vectorcraft --canvas figure [--out fig.png] [--dpi 300] [--background white] [--port 7797]
 epcraft export fig.vectorcraft --canvas lanes --format json [--out lanes.json]   # 省略 --out = <stem>.lanes.json
 epcraft import fig.vectorcraft --canvas lanes --input lanes.json [--port 7797]

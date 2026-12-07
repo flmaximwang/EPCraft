@@ -53,7 +53,7 @@ Turn a phone photo of a gel into a labeled figure at true physical size. Detecti
 
 | Command | Use |
 |---|---|
-| `epcraft launch [DOC] [--port PORT] [--new]` | Attach to (or launch) VectorCraft with `--control`; open `DOC` if given. `--new` picks a free port and starts an independent second instance (see “Several agents at once”). |
+| `epcraft launch [DOC] [--port PORT] [--new]` | Attach to (or launch) VectorCraft with `--control`; open `DOC` if given. **Default to `--new`**: picks a free port and starts an isolated VectorCraft instance so concurrent agents never collide (see “Isolated VectorCraft instance (default)”). |
 | `epcraft pipeline TARGET [--out DOC] [--mode label] [--entry STAGE]` | Run the stages from `--entry` (default `init-canvas`) to the end: `fig.vectorcraft` + `fig.png` + `fig.mw.json`. `TARGET` is the photo at `init-canvas`, the document afterwards; `pipeline` never launches VectorCraft. |
 | `epcraft canvas init-canvas DOC` | Create the five empty canvases (`Crop`, `Lanes`, `Transformation`, `Figure`, `Profiles`) offline; refuses an existing document. |
 | `epcraft canvas img-to-crop IMAGE --doc DOC …` | Place the photo on `Crop` in the open document tab. Give `--gel-size` on the first run. Use `crop detect` to place the editable frame. |
@@ -77,34 +77,38 @@ Stage flags: `--port 7797` everywhere and `--dpi` (defaults to `ep-meta.dpi`, 30
 
 **Lanes JSON exchange** (`export` / `import` with `--canvas lanes`) carries lane data only — not the render config (`lanes.json` / `markers.json`, §1) and not the MW report (`fig.mw.json`, §7). `epcraft export DOC --canvas lanes --format json` writes a versioned JSON snapshot of `02 - Lanes` / `03 - Transformation` (gel size, lane boundary polylines, trim, lane names, marker lane, marker bands, sample-band ticks; without `--out` it goes to stdout); `epcraft import DOC --canvas lanes --input lanes.json` validates all of it against the target document before changing anything, applies it as one undo step and saves, without running a downstream stage. Schema, validation rules and an example: conventions §13.
 
-### Several agents at once
+### Isolated VectorCraft instance (default)
 
-Different `.vectorcraft` files can be processed in parallel. Every writing command holds a document lock over its whole read-modify-write, so two agents on different files never block each other, while the same file queues and no update is lost. VectorCraft RPCs take a second, port-level lock, so commands sharing a port serialize only around the app (heavy detection still runs in parallel); different ports are fully parallel. Start a second, independent instance instead of sharing one:
+**Default to launching a fresh, dedicated VectorCraft instance (`epcraft launch --new`)** for every labeling session instead of sharing port `7797`. Multiple agents running on separate ports are fully parallel and never switch each other's active tab, steal UI focus, or collide with the user's own VectorCraft window:
 
 ```bash
 epcraft launch --new
+# [i] VectorCraft 控制口 7798 已就绪（本次启动）
 # [i] 其他 agent 用同一实例：export EPCRAFT_PORT=7798（或每条命令加 --port 7798）
 export EPCRAFT_PORT=7798
 ```
 
-Port precedence: explicit `--port` > `EPCRAFT_PORT` > `VECTORCRAFT_CONTROL_PORT` > `7797`. Locks live under `~/Library/Caches/EPCraft/locks` (override `EPCRAFT_LOCK_DIR`); the kernel releases them if a process dies, and a wait over 60 s fails with `LockTimeoutError` (`EPCRAFT_LOCK_TIMEOUT=<seconds>` raises it). Never point two VectorCraft instances at the same port.
+Record the port printed by `epcraft launch --new` and reuse that **same** port on every subsequent `epcraft` command in the session (including multi-figure loops, edits, and hand-fix resumes) — either `export EPCRAFT_PORT=<PORT>` in the same shell, or prefix `EPCRAFT_PORT=<PORT>` / pass `--port <PORT>` across separate shell invocations. Do **not** pass `--new` again for later commands in the same session. Only omit `--new` (or target a specific `--port`) when the user explicitly asks to attach to an existing VectorCraft instance.
+
+Concurrency safety underneath: different `.vectorcraft` files can be processed in parallel. Every writing command holds a document lock over its whole read-modify-write, so two agents on different files never block each other, while the same file queues and no update is lost. VectorCraft RPCs take a second, port-level lock, so commands sharing a port serialize only around the app (heavy detection still runs in parallel); different ports are fully parallel. Port precedence: explicit `--port` > `EPCRAFT_PORT` > `VECTORCRAFT_CONTROL_PORT` > `7797`. Locks live under `~/Library/Caches/EPCraft/locks` (override `EPCRAFT_LOCK_DIR`); the kernel releases them if a process dies, and a wait over 60 s fails with `LockTimeoutError` (`EPCRAFT_LOCK_TIMEOUT=<seconds>` raises it). Never point two VectorCraft instances at the same port.
 
 ## Staged canvas workflow
 
-`epcraft` exposes the pipeline at two levels: `epcraft pipeline` runs the stages from `--entry` to the end, and `epcraft canvas` / `epcraft crop` / `epcraft lanes` / `epcraft transform` run one transition or one in-canvas edit at a time. When the user requests individual canvas transitions, or a resume after a hand fix, use these:
+`epcraft` exposes the pipeline at two levels: `epcraft pipeline` runs the stages from `--entry` to the end, and `epcraft canvas` / `epcraft crop` / `epcraft lanes` / `epcraft transform` run one transition or one in-canvas edit at a time. When the user requests individual canvas transitions, or a resume after a hand fix, use these (reusing the `<PORT>` printed by `epcraft launch --new`):
 
 ```bash
-epcraft launch                                                     # once; pipeline never starts the app
+epcraft launch --new                                                # once per session; pipeline never starts the app
+export EPCRAFT_PORT=<PORT>                                          # or pass --port <PORT> on each command
 epcraft pipeline <photo> --out fig.vectorcraft \
     --gel-size src/epcraft/data/gel_size.json --markers src/epcraft/data/markers.json \
     --preset <N> --lanes lanes.json --trim-lanes 1,15
 
-# resume after a hand fix, from the stage that owns what changed:
+# resume after a hand fix on the same instance, from the stage that owns what changed:
 epcraft pipeline fig.vectorcraft --entry=crop-to-lanes              # Crop frame moved
 epcraft pipeline fig.vectorcraft --entry=lane-label                 # lane separators dragged
 ```
 
-The equivalent one-stage calls:
+The equivalent one-stage calls (with `EPCRAFT_PORT=<PORT>` set or `--port <PORT>`):
 
 ```bash
 epcraft canvas init-canvas fig.vectorcraft
@@ -120,7 +124,7 @@ epcraft canvas transform-to-figure fig.vectorcraft
 epcraft export fig.vectorcraft --canvas figure --out fig.png --dpi 300
 ```
 
-`canvas init-canvas` creates five empty canvases offline and refuses an existing path. Open the document with `epcraft launch DOC`, place the photo with `canvas img-to-crop`, and place the editable frame with `crop detect`. Adjust the frame in VectorCraft before running `crop-to-lanes` to seed the lane separators. `lanes-to-transform` rectifies them onto `03 - Transformation`; marker and sample detection then each have a separate stage on that rectified gel. `transform-to-figure` reads the rectified gel and target-row map and updates only the Figure (no profile analysis, no report), so a changed lane boundary can be checked visually straight away; `transform-to-profile` then rebuilds the Profiles canvas and writes `fig.mw.json`. `export --canvas figure` writes the PNG. A full `pipeline` run chains these stages. In `pipeline`, `--out` applies to the initial entry, and `--entry=img-to-crop` requires `--image <photo>`.
+`canvas init-canvas` creates five empty canvases offline and refuses an existing path. Open the document in a fresh instance with `epcraft launch --new DOC` (or `epcraft launch DOC --port <PORT>` to reuse the session's instance), place the photo with `canvas img-to-crop`, and place the editable frame with `crop detect`. Adjust the frame in VectorCraft before running `crop-to-lanes` to seed the lane separators. `lanes-to-transform` rectifies them onto `03 - Transformation`; marker and sample detection then each have a separate stage on that rectified gel. `transform-to-figure` reads the rectified gel and target-row map and updates only the Figure (no profile analysis, no report), so a changed lane boundary can be checked visually straight away; `transform-to-profile` then rebuilds the Profiles canvas and writes `fig.mw.json`. `export --canvas figure` writes the PNG. A full `pipeline` run chains these stages. In `pipeline`, `--out` applies to the initial entry, and `--entry=img-to-crop` requires `--image <photo>`.
 
 The stage names are the only `--entry` values: `init-canvas`, `img-to-crop`, `crop`, `crop-to-lanes`, `lane-position`, `lane-label`, `lanes-to-transform`, `marker-band-detect`, `sample-band-detect`, `transform-to-figure`, `transform-to-profile`, `export`. A stage that finds its work already up to date is a no-op with an `[i]` line (0 changes is success).
 
@@ -144,14 +148,15 @@ Detection is a **first guess the user corrects by hand** in VectorCraft. The age
    - **Which lanes to trim** from the figure (`--trim-lanes`, 1-based, e.g. `1,2,14-15`; omitted = keep all). Trimmed lanes are still analysed.
    - **Which wells hold ladders** (→ `lanes.json` `marker_lanes`, in order of preference; list every ladder well, so a damaged one can be skipped).
    - **What sample is in each lane** (left to right). Never research this; ask.
-2. **Check the environment**: `epcraft doctor` (or `PYTHONPATH=src python3 -m epcraft doctor` from the repo root). Missing `magick` → install ImageMagick 7 (`brew install imagemagick`). Missing VectorCraft → stop; it is required (it exports `fig.png`). Port 7797 "VectorCraft running without --control" → ask the user to save and quit VectorCraft first.
+2. **Check the environment**: `epcraft doctor` (or `PYTHONPATH=src python3 -m epcraft doctor` from the repo root). Missing `magick` → install ImageMagick 7 (`brew install imagemagick`). Missing VectorCraft → stop; it is required (it exports `fig.png`). Port 7797 "VectorCraft running without --control" → no need to ask the user to quit; step 5 uses `epcraft launch --new` to start an isolated instance on a free port (only ask to quit if the user explicitly wants port 7797).
 3. **Write `lanes.json`** (`labels` left to right, strings, `""` = blank lane without a label; `marker_lanes`) from the template. Give the **ladder lane `""`** in the normal case: a lane name is only drawn when the user asks for one, and an unnamed ladder lane is never nagged for a name (`[?] 泳道 n 还没有名字` skips it) nor rendered as `?`. Use a library marker preset, or a copied `markers.json` (`labels` top to bottom, `rows: 2` for a close pair).
    - **One photo cut into several figures** ("2–7 one figure, 8–15 another"): one `pipeline` per figure with its own `--out` (`IMG_x_A.vectorcraft`, `IMG_x_B.vectorcraft`) and `--trim-lanes` = every lane *outside* that figure. Same `labels`; in `marker_lanes` put the ladder well **inside** the kept range first, then the other ladder wells as fallbacks.
 4. **Skip `probe`.** Go straight to `pipeline`. Run `crop probe` (no files, no app; prints the gel face, well seed and every lane's called band y values) only once, after a run that printed a low-confidence marker or a `识别条带偏多` note, to read which lanes call how many bands. A marker count mismatch is not a refusal any more — the document is already written.
-5. **Pipeline** (run from the repository root so the repo-relative preset paths resolve). It needs VectorCraft already on the control port, so `epcraft launch` first if the app is not running yet:
+5. **Pipeline** (run from the repository root so the repo-relative preset paths resolve). **Always start a new, isolated VectorCraft instance with `epcraft launch --new` by default** (unless the user explicitly asks to reuse an existing instance/port), so multiple agents never collide on port 7797 or steal each other's active tab. Note the printed port (`<PORT>`) and pass `EPCRAFT_PORT=<PORT>` (or `--port <PORT>`) to `pipeline` and every later command in this session — do not call `--new` again:
    ```bash
-   epcraft launch
-   epcraft pipeline <photo> --out fig.vectorcraft \
+   epcraft launch --new
+   # [i] VectorCraft 控制口 <PORT> 已就绪（本次启动）
+   EPCRAFT_PORT=<PORT> epcraft pipeline <photo> --out fig.vectorcraft \
        --markers src/epcraft/data/markers.json --preset <N> --lanes lanes.json \
        --gel-size src/epcraft/data/gel_size.json [--trim-lanes 1,2] [--dpi 300] [--profiles stack|strips] \
        [--label-angle 90] [--marker-label-angle 0]
@@ -166,7 +171,7 @@ Detection is a **first guess the user corrects by hand** in VectorCraft. The age
    - on **Figure**, freely change label text, font, size, colour and angle (rotate a label), and add free text in `labels`;
    - on **Crop**, move / rotate / Shift-scale the green `crop` frame over the photo to fix the gel-face crop (aspect stays the preset's; Lanes lines keep their gel-face cm).
    Then tell the agent "I edited it".
-8. **Resume from the stage that owns the edit** when the user says they edited — `epcraft pipeline DOC --entry=<stage>` re-runs that stage and every stage after it (several documents: one shell loop; one undo step per stage). Each stage touches only its own layers, so a stage that is already up to date reports 0 changes and the lines the user dragged are never re-seeded:
+8. **Resume from the stage that owns the edit** when the user says they edited — `epcraft pipeline DOC --entry=<stage>` re-runs that stage and every stage after it on **the same session instance** (`EPCRAFT_PORT=<PORT>` / `--port <PORT>`; do not launch another `--new` instance; several documents: one shell loop; one undo step per stage). Each stage touches only its own layers, so a stage that is already up to date reports 0 changes and the lines the user dragged are never re-seeded:
    ```bash
    epcraft pipeline fig.vectorcraft --entry=crop-to-lanes        # Crop frame moved: re-crop, reseed Lanes
    epcraft pipeline fig.vectorcraft --entry=lane-position        # lane separators were rebuilt elsewhere
@@ -202,7 +207,7 @@ Detection is a **first guess the user corrects by hand** in VectorCraft. The age
 | `看不清孔，预设间距居中` (no visible wells) | Lanes are an even comb at the preset pitch, not anchored. Tell the user to check the lane lines on `02 - Lanes` (special cases §3). |
 | `[!] 低置信` (with `marker 泳道 n 未过标准` / `picked < need`) | No candidate ladder lane cleared the confidence gates (its profile does not look like a ladder), or fewer bands were called than the labels name — the document was still written: k band lines carrying the first k MWs in order, MW table filled in, `marker_confidence` in `ep-meta`, `calibration.low_confidence: true` and the report's first note saying so. **Don't retry or investigate**: hand over and say plainly that these MW values are below the usual standard and unverified. Dragging each `band <MW>` line onto its real ladder band (and deleting bands the ladder lacks) on `03 - Transformation` is the *optional* correction; then `epcraft pipeline DOC --entry=transform-to-figure`. Check `marker_confidence.notes` for `识别条带偏多：… 疑似同一带劈成双峰，请微调` — relay it as advice, don't merge peaks yourself and don't refuse. Never sweep `--rect` / crop shifts or write scripts to hunt for a window that "fits". |
 | a stage printed `标定点不足 2 条…样品分子量无法估计` | The marker lane now holds 0 or 1 `band <MW>` lines, so no MW can be interpolated. This is not a failure: the document, the Figure and the band table are still delivered, samples simply have no MW (`mw_kda: null`). The low-confidence mark in the document is left as it was — the Figure stage neither adds nor clears it, so say exactly what the report says instead of claiming a fresh warning. Report it that way; only if the user wants numbers back, tell them to draw the missing ladder `band <MW>` lines (or start a new document). Never invent calibration points or add fake bands. |
-| `VectorCraft 在运行，但端口 7797 上没有控制口` | VectorCraft was opened normally. Ask the user to save and quit it, then `epcraft launch`; `pipeline` never starts the app itself. |
+| `VectorCraft 在运行，但端口 7797 上没有控制口` | A normal VectorCraft window is already open. Use `epcraft launch --new` to start an isolated instance on a free port and pass `EPCRAFT_PORT=<PORT>` / `--port <PORT>` to subsequent commands (`pipeline` never starts the app itself). Only ask the user to save and quit VectorCraft if they explicitly want port 7797. |
 | `img-to-crop`: `开着 fig.vectorcraft 而且有没存的改动` | The document is open with unsaved edits. Ask the user: save it (then a resumed pipeline is probably what they want) or pass another `--out`. |
 | `Workbench 有 N 处要改（什么都没动）` | Nothing was changed. Relay every listed fix (fewer than 2 lane separators, a vertical line or a stray mark in `trimmed`, two separators on top of each other or crossing, a separator whose anchors are not ordered top-to-bottom, a band line not named `band <MW>`, band lines outside or across lanes, MW not decreasing downwards). Meanings: conventions §5. Note that **0/1/2 band lines are no longer an error** — the stage goes ahead, calibration is reported as-is and sample MWs come out as `null` when fewer than two points exist; the result stays low confidence. If the user deleted the lines by accident, draw the missing `band <MW>` lines back. After the user fixes them, resume with `--entry=lanes-to-transform`. |
 | `Crop：`-prefixed items in the same list | The frame was distorted, stretched out of aspect, duplicated/deleted, or `photo` was touched. Relay the fix (undo the distort; scale with Shift only); conventions §5. |
