@@ -129,7 +129,7 @@ def build_export(document, model=None):
         "gel": {"width_cm": round(float(model["gel"]["width_cm"]), 4),
                 "height_cm": round(float(model["gel"]["height_cm"]), 4)},
         "lanes": lanes,
-        "marker_lane": int(model["marker_lane"]),
+        "marker_lane": None if model["marker_lane"] is None else int(model["marker_lane"]),
         "bands": [{"mw": float(b["mw"]), "y_cm": round(float(b["y_cm"]), 4)} for b in model["bands"]],
         "low_confidence": _low_confidence(meta),
     }
@@ -399,7 +399,11 @@ def validate_export(data, target_model):
                     errs.append("目标行映射模式不接受这组源几何：%s" % e)
 
     n_lanes = len(raw_lanes) if isinstance(raw_lanes, list) else 0
-    marker_lane = _int(_require(data, "marker_lane", "导出", errs), "marker_lane", errs)
+    raw_ml = _require(data, "marker_lane", "导出", errs)
+    if raw_ml is None:
+        marker_lane = None
+    else:
+        marker_lane = _int(raw_ml, "marker_lane", errs)
     if marker_lane is not None and n_lanes > 0 and not 1 <= marker_lane <= n_lanes:
         errs.append("marker_lane %d 超出 1–%d" % (marker_lane, n_lanes))
 
@@ -409,6 +413,8 @@ def validate_export(data, target_model):
         errs.append("bands 必须是数组")
     else:
         # 0 / 1 / 2 条 band 线都合法（ep-bdt）：标定点少 → 分子量估不出，报告标低置信，不是导出错误。
+        if marker_lane is None and raw_ml is None and raw_bands:
+            errs.append("marker_lane 为 null 时 bands 必须为空")
         prev_y = prev_mw = None
         for i, raw in enumerate(raw_bands, 1):
             if not isinstance(raw, dict):
@@ -584,6 +590,8 @@ def _trim_equal(current, lanes, X, Y, height_cm=None):
 
 
 def _band_specs(lanes, marker_lane, bands, height_cm=None, x_interval=None):
+    if marker_lane is None or not bands:
+        return []
     ml = lanes[marker_lane - 1]
     out = []
     for b in bands:
@@ -666,8 +674,10 @@ def plan_import(document, model, data):
 
     # ---- marker 带线：位置或 MW 变了就整组重建（线很短，重建比逐条配对稳）
     bnodes = sorted(_path_nodes(document, "marker bands"), key=lambda n: _mid(n)[1])
-    want_b = _band_specs(lanes, marker_lane, bands, GH,
-                         x_interval=x_ints[marker_lane - 1] if x_ints is not None else None)
+    want_b = _band_specs(
+        lanes, marker_lane, bands, GH,
+        x_interval=(x_ints[marker_lane - 1]
+                    if (x_ints is not None and marker_lane is not None) else None))
     same_b = len(bnodes) == len(want_b)
     if same_b:
         for n, sp in zip(bnodes, want_b):
@@ -771,6 +781,12 @@ def plan_import(document, model, data):
     merged["lane_names"] = names
     merged["prev_centres_cm"] = [round(_top_centre(ln), 4) for ln in lanes]
     merged["bands"] = [[float(b["mw"]), float(b["y_cm"])] for b in bands]
+    if data["marker_lane"] is None:
+        merged["no_marker"] = True
+        merged["marker_lane"] = None
+    elif merged.get("no_marker"):
+        merged.pop("no_marker", None)
+        merged["marker_lane"] = int(data["marker_lane"])
     if data["low_confidence"]:
         # 源导出是低置信：目标也标低置信；导入永远不“证明”标定，false 也不清除目标已有的标记
         mc = dict(merged.get("marker_confidence") or {})

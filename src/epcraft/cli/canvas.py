@@ -121,6 +121,8 @@ def add_commands(sub, probe=None):
     pn.set_defaults(longest=None, cue=None, no_rotate=None)
     pn.add_argument("--markers", help="marker 配置或预设库 JSON")
     pn.add_argument("--preset", help="marker 预设编号或关键字")
+    pn.add_argument("--no-marker", action="store_true",
+                    help="无 marker 模式：不做分子量标定，跳过 marker-band-detect，所有泳道按样品道出剖面")
     pn.add_argument("--lanes", help="泳道名配置 JSON")
     pn.add_argument("--trim-lanes", help="不进 Figure 的泳道号，如 1,15")
     pn.add_argument("--profiles", choices=("stack", "strips"), default=None, help="Profiles 版式")
@@ -166,6 +168,8 @@ def add_commands(sub, probe=None):
                    help="按 --anchor-count 重建锚点（改 K 或在旧工程上启用目标行映射时必须给）")
     p.add_argument("--markers", help="marker 配置或预设库 JSON（缺省用 ep-meta.marker_config）")
     p.add_argument("--preset", help="marker 预设编号或关键字")
+    p.add_argument("--no-marker", action="store_true",
+                   help="无 marker 模式：不做分子量标定，所有泳道按样品道出剖面")
     p.add_argument("--lanes", help="泳道名配置 JSON（缺省用 ep-meta.lane_names）")
     p.add_argument("--trim-lanes", help="不进 Figure 的泳道号，如 1,14-15")
     p.add_argument("--profiles", choices=("stack", "strips"), default=None,

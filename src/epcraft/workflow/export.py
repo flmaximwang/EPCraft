@@ -286,8 +286,9 @@ def cmd_export(args):
             print("[i] %s" % n)
         state = versions.require_transform(document, model, blobs, path)
         versions.require_boards(document, model, blobs, state, canvas_name, path)
-        calibrated = state is None or versions.marker_ok(model["meta"], state["version"])
-        if not calibrated:
+        no_marker = bool(model["meta"].get("no_marker"))
+        calibrated = (not no_marker) and (state is None or versions.marker_ok(model["meta"], state["version"]))
+        if not no_marker and not calibrated:
             print("[!] marker band 线不是在当前映射上检的（%s ≠ %s）：导出的报告不带 MW 标定"
                   "（mw_kda 为 null）；重跑 `epcraft transform marker-band-detect %s` 可恢复"
                   % (versions.short(model["meta"].get("marker_mapping_version")),

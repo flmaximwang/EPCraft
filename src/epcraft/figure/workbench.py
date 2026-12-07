@@ -554,13 +554,15 @@ def add_workbench(doc, layers, model, gel_key, gel_w_px, gel_h_px, x0, y0=0.0, p
                 doc, "tag %d" % i, X(lane_centre_at(ln, left[0][1], H)), gy - 4, str(i), size=6,
                 rgb=(0.35, 0.35, 0.35)))
     bx0, by0 = transformed_origin if transformed_origin is not None else (gx, gy)
-    mk_idx = model["marker_lane"] - 1
-    mk = model["lanes"][mk_idx]
-    mk_iv = x_intervals[mk_idx] if x_intervals is not None else None
-    for b in model["bands"]:
-        sp = band_spec(b, mk, bx0, by0, height_cm=H, x_interval=mk_iv)
-        kids(layers["marker bands"]).append(vc_file.line(doc, sp["name"], tuple(sp["a"]), tuple(sp["b"]),
-                                                         RGB["band"], LINE_W))
+    ml = model.get("marker_lane")
+    if model["bands"] and ml is not None:
+        mk_idx = ml - 1
+        mk = model["lanes"][mk_idx]
+        mk_iv = x_intervals[mk_idx] if x_intervals is not None else None
+        for b in model["bands"]:
+            sp = band_spec(b, mk, bx0, by0, height_cm=H, x_interval=mk_iv)
+            kids(layers["marker bands"]).append(vc_file.line(doc, sp["name"], tuple(sp["a"]), tuple(sp["b"]),
+                                                             RGB["band"], LINE_W))
     by_lane = {}
     for lane, y_cm in peaks:
         if int(lane) != model["marker_lane"]:
@@ -757,11 +759,12 @@ def from_document(document, check_mapping=True, exact=False):
         else:
             model["marker_lane"] = hits[0]
     elif not errs:
-        # 一条 band 线都没有：marker 泳道只能来自 ep-meta（没有线可量）。缺了就明确报错，
-        # 而不是让 sync 在一份刚 render 出来的低置信文档上失败。
+        # 一条 band 线都没有：无 marker 模式允许 marker_lane=None；否则只能来自 ep-meta。
         ml_meta = meta.get("marker_lane")
-        if isinstance(ml_meta, int) and 1 <= ml_meta <= len(lanes):
+        if isinstance(ml_meta, int) and not isinstance(ml_meta, bool) and 1 <= ml_meta <= len(lanes):
             model["marker_lane"] = ml_meta
+        elif meta.get("no_marker"):
+            model["marker_lane"] = None
         else:
             errs.append("marker bands 图层里一条 band 线都没有，ep-meta 也没记 marker 泳道 —— "
                         "重新 render，或在 ep-meta 里补 marker_lane")
@@ -962,8 +965,12 @@ def validate(model, structural_only=False, check_mapping=True):
             errs.append("条带线 band %s（y=%.2f cm）在 band %s（y=%.2f cm）下面，但分子量不更小 —— "
                         "检查名字或位置" % (_fmt_mw(b["mw"]), b["y_cm"], _fmt_mw(a["mw"]), a["y_cm"]))
     # marker 泳道可以在 trimmed 里：不进 Figure，标定照样用（同 --marker-policy calibrate-only）
+    # 无 marker 模式（meta.no_marker=True 且无 band 线）允许 marker_lane=None。
     ml = model.get("marker_lane")
-    if ml is None or not 1 <= ml <= len(lanes):
+    if ml is None:
+        if not (model.get("meta") or {}).get("no_marker") or bands:
+            errs.append("找不到 marker 泳道")
+    elif not 1 <= ml <= len(lanes):
         errs.append("找不到 marker 泳道")
     return errs
 

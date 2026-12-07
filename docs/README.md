@@ -28,6 +28,7 @@
 | [`fix-anchor-boundary-and-locked-move.md`](specs/fix-anchor-boundary-and-locked-move.md) | `src/epcraft` | Implemented | Boundary `1e-4` clamp tolerance, unlocking moved locked layers, and plain ordinal target labels |
 | [`lanes-label-targets.md`](specs/lanes-label-targets.md) | `src/epcraft` | Implemented | Lightweight `epcraft lanes label-targets` sync for `02 - Lanes` |
 | [`lanes-snap-and-add-target.md`](specs/lanes-snap-and-add-target.md) | `src/epcraft` + `skills/epcraft-label` | In Progress | `epcraft lanes snap-anchors` & `epcraft lanes add-target` (`ep-7at`) |
+| [`no-marker-profile.md`](specs/no-marker-profile.md) | `src/epcraft` | Implemented | No-marker mode (`--no-marker`) for generating `05 - Profiles`, `04 - Figure`, and `<stem>.mw.json` without a MW ladder (`ep-y8u`) |
 | [`densitometry.md`](specs/densitometry.md) | `src/epcraft` + `skills/epcraft-quantify` | Implemented | Offline SDS-PAGE densitometry & quantification chain |
 
 ## Archive
