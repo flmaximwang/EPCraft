@@ -422,6 +422,59 @@ def test_export_report_reuses_saved_peak_margins():
     assert seen[-1] == (profiles.PEAK_TOP_MARGIN_CM, profiles.PEAK_BOTTOM_MARGIN_CM), seen
 
 
+def test_replace_prefix_ops_skips_unchanged_groups():
+    """_replace_prefix_ops 按前缀各自比对：新增 tag / t-tag 时不得把未变的 edge 锚点连线删掉重画。"""
+    from epcraft.vc import file as vc_file
+    from epcraft.workflow import workbench as wworkbench
+
+    doc = vc_file.new_doc("prefix_diff")
+    vc_file.add_artboard(doc, "Lanes", 0, 0, 200, 200)
+    lay = vc_file.add_layer(doc, "analysis", printable=False)
+    edge1 = vc_file.line(doc, "edge 1.1", (10.0, 20.0), (30.0, 20.0), (0, 0.7, 1))
+    edge2 = vc_file.line(doc, "edge 1.2", (10.0, 80.0), (30.0, 80.0), (0, 0.7, 1))
+    vc_file.lay_children(lay).extend([edge1, edge2])
+
+    edge_specs = [
+        {"kind": "line", "layer": "analysis", "name": "edge 1.1",
+         "a": (10.0, 20.0), "b": (30.0, 20.0), "rgb": (0, 0.7, 1), "w": 0.6},
+        {"kind": "line", "layer": "analysis", "name": "edge 1.2",
+         "a": (10.0, 80.0), "b": (30.0, 80.0), "rgb": (0, 0.7, 1), "w": 0.6},
+    ]
+    tag_spec = {"kind": "text", "layer": "analysis", "name": "tag 1", "text": "1",
+                "size": 6.0, "x": 20.0, "y": 16.0, "justify": "Center", "rgb": (0.35, 0.35, 0.35)}
+    ttag_spec = {"kind": "text", "layer": "analysis", "name": "t-tag 1", "text": "1",
+                 "size": 6.0, "x": 20.0, "y": 240.0, "justify": "Center", "rgb": (0.35, 0.35, 0.35)}
+
+    ctx = {"document": doc["top"]["document"]}
+    prefixes = ("tag ", "edge ", "t-tag ")
+
+    # 1) lane-label 场景：新增 tag 1，已有 edge 不变 → 只建 tag 1，不动 edge
+    ops1 = wworkbench._replace_prefix_ops(ctx, "analysis", [tag_spec] + edge_specs, prefixes)
+    assert [op["op"] for op in ops1] == ["create"], ops1
+    assert ops1[0]["spec"]["name"] == "tag 1", ops1
+
+    # 2) lanes-to-transform 场景：已有 tag 1 + edge，新增 t-tag 1 → 只建 t-tag 1，不动 tag / edge
+    tag_node = vc_file.text(doc, "tag 1", 20.0, 16.0, "1", size=6.0, justify="Center", rgb=(0.35, 0.35, 0.35))
+    vc_file.lay_children(lay).append(tag_node)
+    ops2 = wworkbench._replace_prefix_ops(ctx, "analysis", [tag_spec] + edge_specs + [ttag_spec], prefixes)
+    assert [op["op"] for op in ops2] == ["create"], ops2
+    assert ops2[0]["spec"]["name"] == "t-tag 1", ops2
+
+    # 3) 仅 edge 变化（如拖了底锚点），tag / t-tag 不变 → 只替换 edge 组
+    ttag_node = vc_file.text(doc, "t-tag 1", 20.0, 240.0, "1", size=6.0, justify="Center", rgb=(0.35, 0.35, 0.35))
+    vc_file.lay_children(lay).append(ttag_node)
+    moved_edges = [edge_specs[0], dict(edge_specs[1], a=(12.0, 80.0), b=(32.0, 80.0))]
+    ops3 = wworkbench._replace_prefix_ops(ctx, "analysis", [tag_spec] + moved_edges + [ttag_spec], prefixes)
+    del_ids = {op["id"] for op in ops3 if op["op"] == "delete"}
+    add_names = [op["spec"]["name"] for op in ops3 if op["op"] == "create"]
+    assert del_ids == {edge1["id"], edge2["id"]}, ops3
+    assert add_names == ["edge 1.1", "edge 1.2"], ops3
+
+    # 4) 仅 t-tag 被移除 → 只删 t-tag，tag / edge 不动
+    ops4 = wworkbench._replace_prefix_ops(ctx, "analysis", [tag_spec] + edge_specs, prefixes)
+    assert ops4 == [{"op": "delete", "id": ttag_node["id"]}], ops4
+
+
 def run():
     tests = [test_export_all_dpi_rules, test_export_all_explicit_dpi_wins,
              test_export_reordered_artboards_use_names, test_export_preflight_is_all_or_nothing,
@@ -429,7 +482,8 @@ def run():
              test_crop_json_refuses_bad_live_frame, test_import_crop_validates_then_commits,
              test_import_crop_rejects_before_commit,
              test_import_lanes_single_undo_no_downstream, test_export_cli_error_boundary,
-             test_export_report_reuses_saved_peak_margins]
+             test_export_report_reuses_saved_peak_margins,
+             test_replace_prefix_ops_skips_unchanged_groups]
     for test in tests:
         test()
     print("test_workflow %d/%d passed" % (len(tests), len(tests)))

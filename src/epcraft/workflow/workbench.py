@@ -1267,15 +1267,47 @@ def _same_specs_like(current, want, layer):
 
 
 def _replace_prefix_ops(ctx, layer, want, prefixes=None):
-    """按前缀整组重建图层里的对象 → [delete…, create…]（内容一样就 []）。"""
+    """按前缀逐组重建图层里的对象 → [delete…, create…]（每组内容一样就跳过）。
+
+    传入多个前缀（如 `("tag ", "edge ", "t-tag ")`）时按前缀各自比对与替换，
+    避免新增或更新某一组（例如 `tag ` / `t-tag `）时把另一组未变的对象（例如 `edge `
+    锚点连线）一并删掉重画。
+    """
     document = ctx["document"]
-    cur = _lane_children(document, layer)
-    if prefixes is not None:
-        cur = [n for n in cur if any((n.get("name") or "").startswith(p) for p in prefixes)]
-    if _same_specs_like(cur, want, layer):
-        return []
-    ops = [{"op": "delete", "id": n["id"]} for n in cur]
-    ops += [{"op": "create", "layer": layer, "spec": sp} for sp in want]
+    all_cur = _lane_children(document, layer)
+    if prefixes is None:
+        if _same_specs_like(all_cur, want, layer):
+            return []
+        ops = [{"op": "delete", "id": n["id"]} for n in all_cur]
+        ops += [{"op": "create", "layer": layer, "spec": sp} for sp in want]
+        return ops
+    matched_cur = {p: [] for p in prefixes}
+    for n in all_cur:
+        name = n.get("name") or ""
+        for p in prefixes:
+            if name.startswith(p):
+                matched_cur[p].append(n)
+                break
+    matched_want = {p: [] for p in prefixes}
+    unmatched_want = []
+    for sp in want:
+        name = sp.get("name") or ""
+        for p in prefixes:
+            if name.startswith(p):
+                matched_want[p].append(sp)
+                break
+        else:
+            unmatched_want.append(sp)
+    ops = []
+    for p in prefixes:
+        cur_p = matched_cur[p]
+        want_p = matched_want[p]
+        if _same_specs_like(cur_p, want_p, layer):
+            continue
+        ops += [{"op": "delete", "id": n["id"]} for n in cur_p]
+        ops += [{"op": "create", "layer": layer, "spec": sp} for sp in want_p]
+    if unmatched_want:
+        ops += [{"op": "create", "layer": layer, "spec": sp} for sp in unmatched_want]
     return ops
 
 
