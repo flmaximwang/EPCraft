@@ -185,15 +185,33 @@ def crop_artboard(args, preset, stage1):
 
 # ---------------------------------------------------------------- 活文档
 
+def _title_matches_path(title, path):
+    """ui.inspect 的文档标题是否可能对应 path。
+
+    VectorCraft 0.25.3 打开旧格式（如 format v4）文档时，标题会去掉扩展名并加上
+    ` [Converted]`（例如 `fig [Converted]`），不再等于 `fig.vectorcraft`；
+    这里只做预筛，最终仍由 document.inspect 的真实路径判定。
+    """
+    if not isinstance(title, str) or not title:
+        return False
+    base = os.path.basename(path)
+    stem, _ext = os.path.splitext(base)
+    if title in (base, stem):
+        return True
+    if title.endswith("]") and (title.startswith(stem + " [") or title.startswith(base + " [")):
+        return True
+    return False
+
+
 def doc_state(client, path):
     """VectorCraft 里是否开着**这份**文件：→ (下标或 None, 是否有未存改动)。
 
     文档列表只给文件名：别的文件夹里同名的 fig.vectorcraft 也叫这个名字。所以名字对上的逐个激活，
     用 document.inspect 的 path 核对完整路径（会把命中的那份切到前台）。
     """
-    base, want = os.path.basename(path), os.path.realpath(path)
+    want = os.path.realpath(path)
     for i, d in enumerate(client.call("ui.inspect").get("documents") or []):
-        if d.get("title") != base:
+        if not _title_matches_path(d.get("title"), path):
             continue
         client.execute("document.activate", {"index": i})
         got = client.inspect(0).get("path")

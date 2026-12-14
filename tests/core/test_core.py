@@ -2545,7 +2545,8 @@ def run():
     # 检峰边距（spec peak-detection-margins）：默认 / 贴边 / 校验 / 吃光窗口 / IMG_1586 / 超大有限值
     for _fn in (test_peak_margins_bottom_and_top_bands, test_peak_margins_validation,
                 test_peak_margins_cropped_away_window, test_peak_margins_img1586_unchanged,
-                test_peak_margins_huge_finite, test_peak_margin_keywords_are_optional):
+                test_peak_margins_huge_finite, test_peak_margin_keywords_are_optional,
+                test_doc_state_matches_converted_title):
         _fn()
         ok += 1
 
@@ -3046,3 +3047,66 @@ def test_peak_margin_keywords_are_optional():
         for name in ("top_margin_cm", "bottom_margin_cm"):
             assert name in params, "%s 缺 %s" % (fn.__name__, name)
             assert params[name].default is None, (fn.__name__, name, params[name].default)
+
+
+def test_doc_state_matches_converted_title():
+    """VectorCraft 0.25.3 打开 format v4 文档时标题为 `<stem> [Converted]`：doc_state / ensure_open 必须认得出。"""
+    from epcraft.gel import session as gel_session
+
+    class _FakeClient:
+        def __init__(self, docs, paths):
+            self.docs = list(docs)
+            self.paths = list(paths)
+            self.active = None
+            self.activated = []
+            self.opened = []
+
+        def call(self, method, params=None):
+            assert method == "ui.inspect"
+            return {"documents": list(self.docs)}
+
+        def execute(self, cmd, params=None):
+            assert cmd == "document.activate"
+            idx = params["index"]
+            self.active = idx
+            self.activated.append(idx)
+            return {}
+
+        def inspect(self, depth=0):
+            return {"path": self.paths[self.active]}
+
+        def open(self, path):
+            self.opened.append(path)
+            stem = os.path.splitext(os.path.basename(path))[0]
+            self.docs.append({"title": stem + " [Converted]", "dirty": False})
+            self.paths.append(path)
+            return {}
+
+    target = "/tmp/dir_a/IMG_1935.vectorcraft"
+    c = _FakeClient(
+        docs=[
+            {"title": "other.vectorcraft", "dirty": False},
+            {"title": "IMG_1935_2 [Converted]", "dirty": False},
+            {"title": "IMG_1935 [Converted]", "dirty": False},
+            {"title": "IMG_1935 [Converted]", "dirty": True},
+        ],
+        paths=[
+            "/tmp/dir_a/other.vectorcraft",
+            "/tmp/dir_a/IMG_1935_2.vectorcraft",
+            "/tmp/dir_b/IMG_1935.vectorcraft",
+            target,
+        ],
+    )
+    idx, dirty = gel_session.doc_state(c, target)
+    assert (idx, dirty) == (3, True), (idx, dirty)
+    assert c.activated == [2, 3], c.activated
+
+    c2 = _FakeClient(docs=[], paths=[])
+    idx2 = gel_session.ensure_open(c2, target)
+    assert idx2 == 0 and c2.opened == [target], (idx2, c2.opened)
+    assert gel_session._title_matches_path("IMG_1935.vectorcraft", target)
+    assert gel_session._title_matches_path("IMG_1935", target)
+    assert gel_session._title_matches_path("IMG_1935 [Converted]", target)
+    assert gel_session._title_matches_path("IMG_1935.vectorcraft [Converted]", target)
+    assert not gel_session._title_matches_path("IMG_1935_2 [Converted]", target)
+    assert not gel_session._title_matches_path("", target)
