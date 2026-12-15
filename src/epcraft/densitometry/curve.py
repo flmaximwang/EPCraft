@@ -351,15 +351,18 @@ def _power_eval(x, u, b):
     return math.exp(exponent_arg)
 
 
-def _power_nls_fit(xs, ys):
-    """2-parameter nonlinear least squares y = k * x^b in linear mass space (ep-sy4).
+def _power_nls_fit(xs, ys, weights=None):
+    """2-parameter nonlinear least squares y = k * x^b in linear space (ep-sy4).
 
-    `xs` are non-negative fitted areas (blank points clamped to >= 0); `ys` are masses (>= 0)
-    with at least 2 positive points having at least 2 distinct positive areas.
-    Uses 2D Levenberg-Marquardt in (u = ln k, b) for k > 0, then computes linear-space r² and
-    Gauss-Newton covariance s² (J^T J)^-1 in physical (k, b) coordinates.
+    `xs` are non-negative fitted coordinates (blank points clamped to >= 0); `ys` are responses
+    (>= 0) with at least 2 positive points having at least 2 distinct positive x values.
+    Optional `weights` (positive per-point weights) runs weighted NLS (`Σ w_i (y_i - k x_i^b)^2`);
+    when omitted, all weights default to 1.0.  Uses 2D Levenberg-Marquardt in (u = ln k, b) for
+    k > 0, then computes (weighted) linear-space r² and Gauss-Newton covariance s² (J^T W J)^-1
+    in physical (k, b) coordinates.
     """
     n = len(xs)
+    ws = [1.0] * n if weights is None else [float(w) for w in weights]
     pos = [(x, y) for x, y in zip(xs, ys) if y > 0.0]
     init = _linfit([math.log10(x) for x, _ in pos], [math.log10(y) for _, y in pos])
     b = init["b"]
@@ -367,16 +370,16 @@ def _power_nls_fit(xs, ys):
 
     def _sse(u_val, b_val):
         total = 0.0
-        for x, y in zip(xs, ys):
+        for x, y, w in zip(xs, ys, ws):
             pred = _power_eval(x, u_val, b_val)
             if pred is None or not math.isfinite(pred):
                 return None
             r = y - pred
-            total += r * r
+            total += w * r * r
         return total
 
     sse = _sse(u, b)
-    if sse is None:
+    if sse is None or b <= 0.0:
         b = 1.0
         max_pos = max(pos, key=lambda pair: pair[0])
         u = math.log(max_pos[1] / max_pos[0])
@@ -385,7 +388,7 @@ def _power_nls_fit(xs, ys):
     lam = 1e-3
     for _ in range(200):
         a00 = a01 = a11 = g0 = g1 = 0.0
-        for x, y in zip(xs, ys):
+        for x, y, w in zip(xs, ys, ws):
             if x == 0.0:
                 continue
             pred = _power_eval(x, u, b)
@@ -394,11 +397,11 @@ def _power_nls_fit(xs, ys):
             r = y - pred
             j0 = pred
             j1 = pred * math.log(x)
-            a00 += j0 * j0
-            a01 += j0 * j1
-            a11 += j1 * j1
-            g0 += j0 * r
-            g1 += j1 * r
+            a00 += w * j0 * j0
+            a01 += w * j0 * j1
+            a11 += w * j1 * j1
+            g0 += w * j0 * r
+            g1 += w * j1 * r
         d0 = max(a00, 1e-12)
         d1 = max(a11, 1e-12)
         h00 = a00 + lam * d0
@@ -426,26 +429,27 @@ def _power_nls_fit(xs, ys):
                 break
 
     scale = math.exp(u)
-    my = sum(ys) / n
-    sst = sum((y - my) ** 2 for y in ys)
+    w_sum = sum(ws)
+    my = sum(w * y for w, y in zip(ws, ys)) / w_sum
+    sst = sum(w * (y - my) ** 2 for w, y in zip(ws, ys))
     r2 = 1.0 - (sse / sst) if sst > 0.0 else 1.0
 
-    # Gauss-Newton covariance in physical (k, b) coordinates: Σ = s² (J^T J)^-1
+    # Gauss-Newton covariance in physical (k, b) coordinates: Σ = s² (J^T W J)^-1
     # Points with fitted x == 0 (flat/clamped blank) satisfy f(0) ≡ 0 with Jacobian [0, 0]
     # and carry no residual degrees of freedom, so dof uses informative points (x > 0).
     n_eff = sum(1 for x in xs if x > 0.0)
     s = scale_sd = exponent_sd = cov_kb = None
     if n_eff > 2 and b > 0.0:
         j00 = j01 = j11 = 0.0
-        for x in xs:
+        for x, w in zip(xs, ws):
             if x <= 0.0:
                 continue
             xb = x ** b
             jk = xb
             jb = scale * xb * math.log(x)
-            j00 += jk * jk
-            j01 += jk * jb
-            j11 += jb * jb
+            j00 += w * jk * jk
+            j01 += w * jk * jb
+            j11 += w * jb * jb
         det = j00 * j11 - j01 * j01
         if det > 0.0 and math.isfinite(det):
             s2 = max(0.0, sse) / (n_eff - 2)

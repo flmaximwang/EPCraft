@@ -337,6 +337,93 @@ def _check_extrapolated_styling_and_footer():
         ), "dropped OOR member should stay orange cross"
 
 
+def _check_power_and_log_log_ratio_mode():
+    from epcraft import plotting as dens_plot
+    for sample_fit, space, extra in (
+        ("power", "nls", {"cov_scale_exponent": -0.0001, "residual_sd": 0.012}),
+        ("log-log", "log10", {"sxx": 0.45, "mean_x": 0.15, "residual_sd": 0.012}),
+    ):
+        q = {
+            "kind": densitometry.QUANT_KIND,
+            "version": 1,
+            "baseline": "flank",
+            "fit": "linear",
+            "sample_fit": sample_fit,
+            "unit": "mg/mL",
+            "load_cv_pct": 3.0,
+            "samples": [
+                {
+                    "name": "DilPower",
+                    "band_mw": None,
+                    "members": [
+                        {
+                            "lane": 5, "band": 1, "ratio": 0.5, "area": 13.78,
+                            "equiv": 0.345, "equiv_sd": 0.02,
+                            "conc": 0.690, "conc_sd": 0.04,
+                            "out_of_range": False, "used": True,
+                        },
+                        {
+                            "lane": 6, "band": 1, "ratio": 1.0, "area": 24.0,
+                            "equiv": 0.600, "equiv_sd": 0.02,
+                            "conc": 0.600, "conc_sd": 0.02,
+                            "out_of_range": False, "used": True,
+                        },
+                        {
+                            "lane": 7, "band": 1, "ratio": 2.0, "area": 41.79,
+                            "equiv": 1.045, "equiv_sd": 0.02,
+                            "conc": 0.522, "conc_sd": 0.01,
+                            "out_of_range": False, "used": True,
+                        },
+                        {
+                            "lane": 8, "band": 1, "ratio": 4.0, "area": 72.75,
+                            "equiv": 1.819, "equiv_sd": 0.03,
+                            "conc": 0.455, "conc_sd": 0.008,
+                            "out_of_range": False, "used": True,
+                        },
+                    ],
+                    "est": {
+                        "method": "ratio",
+                        "conc": 0.600,
+                        "conc_sd": 0.015,
+                        "sem": 0.050,
+                        "common_pct": 4.0,
+                        "n": 4,
+                        "n_used": 4,
+                        "mean": {"conc": 0.567, "sd": 0.100, "sem": 0.050},
+                        "ratio": {
+                            "fit": sample_fit,
+                            "space": space,
+                            "conc": 0.600,
+                            "scale": 0.600,
+                            "exponent": 0.800,
+                            "scale_sd": 0.015,
+                            "exponent_sd": 0.025,
+                            "r2": 0.9998,
+                            "nonlinear": False,
+                            "nonmonotonic": False,
+                            **extra,
+                        },
+                        "notes": [],
+                    },
+                }
+            ],
+        }
+        with tempfile.TemporaryDirectory() as td:
+            out = os.path.join(td, f"{sample_fit}.quant.png")
+            with _capture_figures() as cap:
+                w, h = dens_plot.plot_quant(q, out, width=1020)
+            assert w == 1020 and h > 400 and os.path.isfile(out)
+            fig, _ = cap[0]
+            ax = fig.axes[0]
+            texts = "\n".join(_fig_texts(fig))
+            assert f"Sample series: {sample_fit}" in texts, texts
+            assert "ratio^" in texts, texts
+            assert f"{sample_fit} ratio" in texts, texts
+            assert "0.6 ± 0.015" in texts, texts
+            leg_texts = [t.get_text() for t in ax.get_legend().get_texts()]
+            assert f"{sample_fit} fit" in leg_texts, leg_texts
+
+
 def run():
     checks = [
         _check_ratio_mode,
@@ -344,6 +431,7 @@ def run():
         _check_legacy_lanes_and_non_ascii_warning,
         _check_cli_and_errors,
         _check_extrapolated_styling_and_footer,
+        _check_power_and_log_log_ratio_mode,
     ]
     for fn in checks:
         fn()

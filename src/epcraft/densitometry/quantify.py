@@ -7,8 +7,13 @@ active (`used: true`) members per declared sample series:
 
     single (n_used == 1):  point estimate only (`conc_sd = None`, `sem = None`), plus `common_pct`
     mean   (n_used >= 2):  normalized inverse-variance weighted mean, sample SD, and SEM
-    ratio  (n_used >= 2, >= 2 distinct ratios): through-origin WLS slope C_equiv = conc * ratio,
-                           with free-intercept linearity check when n_used >= 3
+    ratio  (n_used >= 2, >= 2 distinct ratios):
+        sample_fit="linear":  through-origin WLS slope C_equiv = conc * ratio,
+                              with free-intercept linearity check when n_used >= 3
+        sample_fit="power":   2-parameter weighted NLS C_equiv = scale * ratio^exponent
+                              (conc = scale at ratio = 1)
+        sample_fit="log-log": log10-log10 OLS log10(C_equiv) = log10(scale) + exponent * log10(ratio)
+                              (conc = scale at ratio = 1)
 
 Common-mode relative uncertainty (`common_pct`) combines the shared calibration-line uncertainty
 (which does NOT shrink with replicate count) and optional `--load-cv` in quadrature.
@@ -28,9 +33,9 @@ from .contracts import (
     VERSION,
     _SKIP_NOTE_RE,
 )
-from .curve import _parse_band_spec
+from .curve import _linfit, _parse_band_spec, _power_nls_fit, _sig_or_none
 from .layout import _fmt_eq, _fmt_fixed, _fmt_sig, _fmt_trim, _fmt_value
-from .values import _area_of, _finite_number, _num, _runs
+from .values import _area_of, _finite_number, _num, _num_or_none, _runs
 
 
 # ------------------------------------------------------------------ parsers
@@ -409,8 +414,24 @@ def _weighted_mean(active):
     }
 
 
-def _ratio_regression(active):
-    """Through-origin WLS C_equiv = conc * ratio, plus free-intercept check when n >= 3."""
+def _round_conc_sd(sd):
+    """Round regression conc_sd to 3 dp without collapsing small positive SDs to 0.0."""
+    if sd is None or not _finite_number(sd):
+        return None
+    val = float(sd)
+    if val == 0.0:
+        return 0.0
+    if abs(val) >= 0.005:
+        return _num(val, 3)
+    return _sig_or_none(val, 3)
+
+
+def _ratio_regression(active, sample_fit="linear"):
+    """Fit a multi-ratio dilution series (`linear`, `power`, or `log-log`).
+
+    Returns `None` when fewer than 2 distinct ratios exist.  Otherwise returns the fit summary
+    dict for `est["ratio"]` with internal `_conc` / `_conc_sd` fields stripped before saving.
+    """
     ratios = [m["_ratio"] for m in active]
     if len({round(r, 9) for r in ratios}) < 2:
         return None
@@ -423,6 +444,70 @@ def _ratio_regression(active):
         weights = [1.0] * len(active)
 
     k = len(active)
+    if sample_fit == "power":
+        nls = _power_nls_fit(ratios, equivs, weights=weights)
+        scale = nls["scale"]
+        exponent = nls["exponent"]
+        r2 = nls["r2"]
+        nonmonotonic = (
+            not _finite_number(scale)
+            or not _finite_number(exponent)
+            or scale <= 0.0
+            or exponent <= 0.0
+        )
+        return {
+            "fit": "power",
+            "space": "nls",
+            "conc": _num(scale, 3) if _finite_number(scale) else None,
+            "scale": _num(scale, 3) if _finite_number(scale) else None,
+            "exponent": _num(exponent, 4) if _finite_number(exponent) else None,
+            "scale_sd": _sig_or_none(nls["scale_sd"], 6),
+            "exponent_sd": _sig_or_none(nls["exponent_sd"], 6),
+            "cov_scale_exponent": _sig_or_none(nls["cov_kb"], 6),
+            "residual_sd": _sig_or_none(nls["s"], 6),
+            "r2": _num(r2, 4) if _finite_number(r2) else None,
+            "nonlinear": False,
+            "nonmonotonic": nonmonotonic,
+            "_conc": scale,
+            "_conc_sd": nls["scale_sd"],
+        }
+
+    if sample_fit == "log-log":
+        line = _linfit([math.log10(r) for r in ratios], [math.log10(y) for y in equivs])
+        exponent = line["b"]
+        log_c = line["a"]
+        r2 = line["r2"]
+        scale = (10.0 ** log_c) if (-300.0 <= log_c <= 300.0) else math.inf
+        nonmonotonic = (
+            not _finite_number(scale)
+            or not _finite_number(exponent)
+            or scale <= 0.0
+            or exponent <= 0.0
+        )
+        scale_sd = (
+            None
+            if (line["se_a"] is None or not _finite_number(scale))
+            else scale * math.log(10.0) * line["se_a"]
+        )
+        stats_ok = line["s"] is not None
+        return {
+            "fit": "log-log",
+            "space": "log10",
+            "conc": _num(scale, 3) if _finite_number(scale) else None,
+            "scale": _num(scale, 3) if _finite_number(scale) else None,
+            "exponent": _num(exponent, 4) if _finite_number(exponent) else None,
+            "scale_sd": _num_or_none(scale_sd, 4),
+            "exponent_sd": _num_or_none(line["se_b"], 4),
+            "residual_sd": _num_or_none(line["s"], 4),
+            "sxx": _num_or_none(line["sxx"], 4) if stats_ok else None,
+            "mean_x": _num_or_none(line["mx"], 4) if stats_ok else None,
+            "r2": _num(r2, 4) if _finite_number(r2) else None,
+            "nonlinear": False,
+            "nonmonotonic": nonmonotonic,
+            "_conc": scale,
+            "_conc_sd": scale_sd,
+        }
+
     s_xx = sum(w * r * r for w, r in zip(weights, ratios))
     s_xy = sum(w * r * y for w, r, y in zip(weights, ratios, equivs))
     s_yy = sum(w * y * y for w, y in zip(weights, equivs))
@@ -459,6 +544,7 @@ def _ratio_regression(active):
                 nonlinear = True
 
     return {
+        "fit": "linear",
         "conc": _num(slope, 3),
         "slope_sd": _num(slope_sd, 3),
         "r2": _num(r2, 4),
@@ -490,10 +576,13 @@ def _common_pct(active, fit, stats, load_cv):
 
 # ------------------------------------------------------------------ main quantify
 
-def quantify(dens, curve, samples, *, drop_sample=(), sample_band=None, load_cv=None,
-             accept_extrapolation=False, dens_path="", curve_path=""):
+def quantify(dens, curve, samples, *, sample_fit="linear", drop_sample=(), sample_band=None,
+             load_cv=None, accept_extrapolation=False, dens_path="", curve_path=""):
     """dens.json + curve.json + sample series → quant.json (ep-srz)."""
     accept_extrapolation = bool(accept_extrapolation)
+    if sample_fit not in FITS:
+        raise RuntimeError("quantify：--sample-fit 只能是 linear、power 或 log-log（收到 %r）"
+                           % (sample_fit,))
     if not isinstance(dens, dict):
         raise RuntimeError("quantify：dens 不是 dict（收到 %s）" % type(dens).__name__)
     if not isinstance(curve, dict):
@@ -678,15 +767,28 @@ def quantify(dens, curve, samples, *, drop_sample=(), sample_band=None, load_cv=
                 }
             else:
                 mean_est = _weighted_mean(active)
-                ratio_est = _ratio_regression(active)
-                if ratio_est is not None and ratio_est["nonlinear"]:
+                ratio_est = _ratio_regression(active, sample_fit=sample_fit)
+                ratio_bad = False
+                if ratio_est is not None and ratio_est.get("nonmonotonic"):
+                    warn = "该系列稀释响应不单调（%s 拟合指数 ≤ 0），ratio 合并不可信" % sample_fit
+                    series_notes.append(warn)
+                    notes.append("样品 %s：%s" % (sname, warn))
+                    ratio_bad = True
+                elif ratio_est is not None and ratio_est.get("nonlinear"):
                     warn = "该系列上样比例不线性（截距显著偏离原点），ratio 合并不可信"
                     series_notes.append(warn)
                     notes.append("样品 %s：%s" % (sname, warn))
-                use_ratio = ratio_est is not None and not ratio_est["nonlinear"]
+                    ratio_bad = True
+                use_ratio = ratio_est is not None and not ratio_bad
                 method = "ratio" if use_ratio else "mean"
                 conc_val = ratio_est["conc"] if use_ratio else mean_est["conc"]
-                conc_sd_val = ratio_est["slope_sd"] if use_ratio else mean_est["sem"]
+                if use_ratio:
+                    if sample_fit == "linear":
+                        conc_sd_val = ratio_est["slope_sd"]
+                    else:
+                        conc_sd_val = _round_conc_sd(ratio_est.get("_conc_sd"))
+                else:
+                    conc_sd_val = mean_est["sem"]
                 cpct = _common_pct(active, fit, stats, load_cv)
                 est = {
                     "method": method,
@@ -717,6 +819,7 @@ def quantify(dens, curve, samples, *, drop_sample=(), sample_band=None, load_cv=
         "version": VERSION,
         "baseline": baseline,
         "fit": fit,
+        "sample_fit": sample_fit,
         "unit": unit,
         "load_cv_pct": None if load_cv is None else _num(load_cv, 2),
         "accept_extrapolation": accept_extrapolation,
@@ -724,6 +827,7 @@ def quantify(dens, curve, samples, *, drop_sample=(), sample_band=None, load_cv=
             "dens": dens_path,
             "curve": curve_path,
             "samples": [s["name"] for s in samples],
+            "sample_fit": sample_fit,
             "drop_sample": sorted(drop_set),
             "sample_band": list(sample_band) if sample_band is not None else None,
         },
@@ -765,8 +869,12 @@ def format_quant(quant, curve=None):
     """Terminal summary table for series-based quantification."""
     baseline = quant.get("baseline") or "flank"
     fit = quant.get("fit") or "linear"
+    sample_fit = quant.get("sample_fit") or "linear"
     unit = str(quant.get("unit") or "ug")
-    head = "[定量] 基线 %s · %s · %s" % (baseline, fit, unit)
+    if sample_fit == "linear":
+        head = "[定量] 基线 %s · %s · %s" % (baseline, fit, unit)
+    else:
+        head = "[定量] 基线 %s · 标曲 %s · 样品 %s · %s" % (baseline, fit, sample_fit, unit)
     bits = _curve_summary_bits(curve)
     if bits:
         head += "（%s）" % "，".join(bits)
@@ -788,10 +896,15 @@ def format_quant(quant, curve=None):
         else:
             sd = est.get("conc_sd")
             sd_txt = (" ± %s" % _fmt_sig(sd)) if _finite_number(sd) else ""
-            summary = "%s%s %s（%s, n=%d/%d）" % (_fmt_value(est["conc"]), sd_txt, unit, method, n_used, n_tot)
             ratio_info = est.get("ratio")
-            if isinstance(ratio_info, dict) and _finite_number(ratio_info.get("r2")):
-                summary += "，ratio r²=%s" % _fmt_fixed(ratio_info["r2"], 4)
+            rfit = (ratio_info.get("fit") if isinstance(ratio_info, dict) else None) or sample_fit
+            method_lbl = ("%s %s" % (method, rfit)) if (method == "ratio" and rfit != "linear") else method
+            summary = "%s%s %s（%s, n=%d/%d）" % (_fmt_value(est["conc"]), sd_txt, unit, method_lbl, n_used, n_tot)
+            if isinstance(ratio_info, dict):
+                if rfit in ("power", "log-log") and _finite_number(ratio_info.get("exponent")):
+                    summary += "，exponent=%s" % _fmt_fixed(ratio_info["exponent"], 3)
+                if _finite_number(ratio_info.get("r2")):
+                    summary += "，ratio r²=%s" % _fmt_fixed(ratio_info["r2"], 4)
         cpct = est.get("common_pct")
         if _finite_number(cpct):
             summary += "，共同模 ±%s%%" % _fmt_trim(cpct, 2)
@@ -853,11 +966,20 @@ def _curve_equation_md(curve):
     return "，".join(parts)
 
 
+def _sample_fit_desc(sample_fit):
+    if sample_fit == "power":
+        return "非线性最小二乘幂律拟合 `C_equiv = scale · ratio^exponent`（`conc = scale`，即 ratio=1 当量浓度）"
+    if sample_fit == "log-log":
+        return "双对数线性拟合 `log10(C_equiv) = log10(scale) + exponent · log10(ratio)`（`conc = scale`，即 ratio=1 当量浓度）"
+    return "过原点加权线性拟合 `C_equiv = conc · ratio`"
+
+
 def format_quant_report(quant, curve=None):
     """Standalone Markdown report (kind: ep-craft-densitometry-report) for `quantify --report`."""
     unit = str(quant.get("unit") or "ug")
     baseline = quant.get("baseline") or "flank"
     fit = quant.get("fit") or "linear"
+    sample_fit = quant.get("sample_fit") or "linear"
     accept_extrap = bool(quant.get("accept_extrapolation"))
     extrap_txt = "允许外推（`--accept-extrapolation`，超范围数值仅供参考）" if accept_extrap else "默认拒绝外推"
 
@@ -869,6 +991,7 @@ def format_quant_report(quant, curve=None):
         "",
         "- **基线 / 拟合**：`%s` / `%s`（单位：`%s`）" % (baseline, fit, unit),
         "- **标曲方程**：%s" % _curve_equation_md(curve),
+        "- **样品稀释拟合**：`%s`（%s）" % (sample_fit, _sample_fit_desc(sample_fit)),
         "- **换算口径**：`conc_i = C_equiv_i / sample_standard_ratio_i`（当量浓度直算，跳过质量中间步；默认 ratio=1 为等体积当量）",
         "- **外推口径**：%s" % extrap_txt,
         "",
@@ -881,15 +1004,21 @@ def format_quant_report(quant, curve=None):
     for s in quant.get("samples") or []:
         est = s.get("est") or {}
         method = est.get("method") or "—"
-        if est.get("extrapolated") and method != "—":
-            method = "%s（含外推）" % method
-        conc_txt = _fmt_value(est["conc"]) if _finite_number(est.get("conc")) else "—"
-        sem_txt = ("±%s" % _fmt_sig(est["sem"])) if _finite_number(est.get("sem")) else "—"
-        cpct_txt = ("±%s%%" % _fmt_trim(est["common_pct"], 2)) if _finite_number(est.get("common_pct")) else "—"
         rinfo = est.get("ratio")
+        rfit = (rinfo.get("fit") if isinstance(rinfo, dict) else None) or sample_fit
+        if method == "ratio" and rfit in ("power", "log-log"):
+            method_lbl = "ratio (%s)" % rfit
+        else:
+            method_lbl = method
+        if est.get("extrapolated") and method != "—":
+            method_lbl = "%s（含外推）" % method_lbl
+        conc_txt = _fmt_value(est["conc"]) if _finite_number(est.get("conc")) else "—"
+        err_val = est.get("conc_sd") if (method == "ratio" and rfit in ("power", "log-log")) else est.get("sem")
+        sem_txt = ("±%s" % _fmt_sig(err_val)) if _finite_number(err_val) else "—"
+        cpct_txt = ("±%s%%" % _fmt_trim(est["common_pct"], 2)) if _finite_number(est.get("common_pct")) else "—"
         r2_txt = _fmt_fixed(rinfo["r2"], 4) if isinstance(rinfo, dict) and _finite_number(rinfo.get("r2")) else "—"
         md.append("| %s | %d / %d | %s | %s | %s | %s | %s |"
-                  % (s["name"], est.get("n_used", 0), est.get("n", 0), method,
+                  % (s["name"], est.get("n_used", 0), est.get("n", 0), method_lbl,
                      conc_txt, sem_txt, cpct_txt, r2_txt))
 
     md.extend([

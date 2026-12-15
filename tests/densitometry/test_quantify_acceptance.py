@@ -611,6 +611,146 @@ def check_power_nls_and_legacy_log10():
     return 1
 
 
+def check_sample_fit_power_and_log_log():
+    """Sample dilution series supports `sample_fit='power'` and `sample_fit='log-log'`."""
+    dens = {
+        "kind": densitometry.KIND,
+        "version": densitometry.VERSION,
+        "y_cm": [0.0, 1.0, 2.0, 3.0],
+        "lanes": [
+            # Exact linear standard curve: C_equiv = 0.025 * area (area = 40 * C)
+            {"lane": 1, "label": "S1", "bands": [_band(1, 1.5, 66.0, 8.0)]},
+            {"lane": 2, "label": "S2", "bands": [_band(1, 1.5, 66.0, 20.0)]},
+            {"lane": 3, "label": "S3", "bands": [_band(1, 1.5, 66.0, 40.0)]},
+            {"lane": 4, "label": "S4", "bands": [_band(1, 1.5, 66.0, 80.0)]},
+            # Sub-linear power dilution series: C_equiv = 0.60 * ratio^0.80 (ratios 0.5, 1, 2, 4)
+            {"lane": 5, "label": "P05", "bands": [_band(1, 1.5, 66.0, 40.0 * 0.60 * (0.5 ** 0.80))]},
+            {"lane": 6, "label": "P10", "bands": [_band(1, 1.5, 66.0, 40.0 * 0.60 * (1.0 ** 0.80))]},
+            {"lane": 7, "label": "P20", "bands": [_band(1, 1.5, 66.0, 40.0 * 0.60 * (2.0 ** 0.80))]},
+            {"lane": 8, "label": "P40", "bands": [_band(1, 1.5, 66.0, 40.0 * 0.60 * (4.0 ** 0.80))]},
+            # Equal-ratio replicate pair (lanes 9, 10)
+            {"lane": 9, "label": "R1", "bands": [_band(1, 1.5, 66.0, 38.0)]},
+            {"lane": 10, "label": "R2", "bands": [_band(1, 1.5, 66.0, 42.0)]},
+            # Non-monotonic dilution series (area drops with increasing ratio)
+            {"lane": 11, "label": "NM1", "bands": [_band(1, 1.5, 66.0, 60.0)]},
+            {"lane": 12, "label": "NM2", "bands": [_band(1, 1.5, 66.0, 30.0)]},
+            {"lane": 13, "label": "NM3", "bands": [_band(1, 1.5, 66.0, 15.0)]},
+        ],
+    }
+    std = densitometry.parse_std("1=0.2,2=0.5,3=1.0,4=2.0")
+    curve = densitometry.build_curve(dens, std, unit="mg/mL", baseline="flank", fit="linear")
+
+    samples = [
+        densitometry.parse_sample("Dil=5@0.5,6@1,7@2,8@4"),
+        densitometry.parse_sample("Rep=9,10"),
+    ]
+
+    # 1. Power fit on 4-point dilution series
+    q_pow = densitometry.quantify(dens, curve, samples, sample_fit="power")
+    assert q_pow["sample_fit"] == "power"
+    assert q_pow["source"]["sample_fit"] == "power"
+    by_pow = {s["name"]: s for s in q_pow["samples"]}
+    dil_pow = by_pow["Dil"]["est"]
+    assert dil_pow["method"] == "ratio"
+    assert abs(dil_pow["conc"] - 0.60) < 0.005, dil_pow
+    assert dil_pow["conc_sd"] is not None and dil_pow["conc_sd"] > 0.0, dil_pow
+    assert dil_pow["ratio"]["fit"] == "power"
+    assert dil_pow["ratio"]["space"] == "nls"
+    assert abs(dil_pow["ratio"]["scale"] - 0.60) < 0.005
+    assert abs(dil_pow["ratio"]["exponent"] - 0.80) < 0.005
+    assert dil_pow["ratio"]["r2"] > 0.9999
+    assert dil_pow["ratio"]["scale_sd"] is not None
+    assert dil_pow["ratio"]["exponent_sd"] is not None
+    assert dil_pow["ratio"]["cov_scale_exponent"] is not None
+    assert dil_pow["ratio"]["residual_sd"] is not None
+    assert dil_pow["ratio"]["nonmonotonic"] is False
+    # Equal-ratio replicates still use weighted mean
+    assert by_pow["Rep"]["est"]["method"] == "mean"
+    assert by_pow["Rep"]["est"]["ratio"] is None
+
+    # 2. Log-log fit on 4-point dilution series
+    q_ll = densitometry.quantify(dens, curve, samples, sample_fit="log-log")
+    assert q_ll["sample_fit"] == "log-log"
+    by_ll = {s["name"]: s for s in q_ll["samples"]}
+    dil_ll = by_ll["Dil"]["est"]
+    assert dil_ll["method"] == "ratio"
+    assert abs(dil_ll["conc"] - 0.60) < 0.005, dil_ll
+    assert dil_ll["conc_sd"] is not None and dil_ll["conc_sd"] > 0.0, dil_ll
+    assert dil_ll["ratio"]["fit"] == "log-log"
+    assert dil_ll["ratio"]["space"] == "log10"
+    assert abs(dil_ll["ratio"]["scale"] - 0.60) < 0.005
+    assert abs(dil_ll["ratio"]["exponent"] - 0.80) < 0.005
+    assert dil_ll["ratio"]["r2"] > 0.9999
+    assert dil_ll["ratio"]["sxx"] is not None and dil_ll["ratio"]["mean_x"] is not None
+
+    # 3. 2-point dilution series (dof == 0): conc estimated, regression SD withheld (None)
+    two_pt = [densitometry.parse_sample("Two=5@0.5,8@4")]
+    for sf in ("power", "log-log"):
+        q_2 = densitometry.quantify(dens, curve, two_pt, sample_fit=sf)
+        est_2 = q_2["samples"][0]["est"]
+        assert est_2["method"] == "ratio"
+        assert abs(est_2["conc"] - 0.60) < 0.005, (sf, est_2)
+        assert est_2["conc_sd"] is None
+        assert est_2["ratio"]["scale_sd"] is None
+        assert est_2["ratio"]["exponent_sd"] is None
+        assert est_2["ratio"]["residual_sd"] is None
+
+    # 4. Non-monotonic series (exponent <= 0) falls back to mean with warning
+    nm = [densitometry.parse_sample("NM=11@1,12@2,13@4")]
+    for sf in ("power", "log-log"):
+        q_nm = densitometry.quantify(dens, curve, nm, sample_fit=sf)
+        est_nm = q_nm["samples"][0]["est"]
+        assert est_nm["method"] == "mean", (sf, est_nm)
+        assert est_nm["ratio"]["nonmonotonic"] is True
+        assert any("不单调" in note for note in est_nm["notes"])
+
+    # 5. Invalid sample_fit refused
+    _assert_raises_msg(
+        lambda: densitometry.quantify(dens, curve, samples, sample_fit="quadratic"),
+        "--sample-fit", "invalid sample_fit",
+    )
+
+    # 6. CLI (--sample-fit and --fit alias), format_quant, format_quant_report, and plot_quant
+    txt_pow = densitometry.format_quant(q_pow, curve=curve)
+    assert "样品 power" in txt_pow and "ratio power" in txt_pow and "exponent=0.800" in txt_pow, txt_pow
+    md_ll = densitometry.format_quant_report(q_ll, curve=curve)
+    assert "样品稀释拟合" in md_ll and "`log-log`" in md_ll and "ratio (log-log)" in md_ll, md_ll
+
+    with tempfile.TemporaryDirectory() as td:
+        dens_path = os.path.join(td, "fig.dens.json")
+        curve_path = os.path.join(td, "fig.curve.json")
+        densitometry.write_json(dens, dens_path)
+        densitometry.write_json(curve, curve_path)
+
+        rc, out, err = _run_cli([
+            "dens", "quantify",
+            "--dens", dens_path,
+            "--curve", curve_path,
+            "--sample", "Dil=5@0.5,6@1,7@2,8@4",
+            "--sample-fit", "power",
+            "--report",
+        ])
+        assert rc == 0, "CLI --sample-fit power failed rc=%r stderr=%r" % (rc, err)
+        assert "ratio power" in out
+        with open(os.path.join(td, "fig.quant.json"), encoding="utf-8") as fh:
+            q_disk = json.load(fh)
+        assert q_disk["sample_fit"] == "power"
+
+        rc2, out2, err2 = _run_cli([
+            "dens", "quantify",
+            "--dens", dens_path,
+            "--curve", curve_path,
+            "--sample", "Dil=5@0.5,6@1,7@2,8@4",
+            "--fit", "log-log",
+        ])
+        assert rc2 == 0, "CLI --fit log-log failed rc=%r stderr=%r" % (rc2, err2)
+        assert "ratio log-log" in out2
+        with open(os.path.join(td, "fig.quant.json"), encoding="utf-8") as fh:
+            q_disk2 = json.load(fh)
+        assert q_disk2["sample_fit"] == "log-log"
+    return 1
+
+
 def run():
     checks = [
         check_parsers,
@@ -620,6 +760,7 @@ def run():
         check_no_scatter_and_reports_and_cli,
         check_accept_extrapolation,
         check_power_nls_and_legacy_log10,
+        check_sample_fit_power_and_log_log,
     ]
     passed = 0
     for fn in checks:

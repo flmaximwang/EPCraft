@@ -217,10 +217,41 @@ def _panel_summary_lines(panel, unit_str):
 
     if method == "ratio":
         rinfo = est.get("ratio") or {}
-        slope_sd = rinfo.get("slope_sd") if rinfo.get("slope_sd") is not None else est.get("conc_sd")
+        rfit = rinfo.get("fit") or "linear"
         r2 = rinfo.get("r2")
         r2_str = f" · r² = {float(r2):.4f}" if r2 is not None and math.isfinite(float(r2)) else ""
         nl_str = " · nonlinear warning" if rinfo.get("nonlinear") else ""
+        if rfit in ("power", "log-log"):
+            scale = rinfo.get("scale") if rinfo.get("scale") is not None else conc
+            exp_val = rinfo.get("exponent")
+            scale_sd = rinfo.get("scale_sd") if rinfo.get("scale_sd") is not None else est.get("conc_sd")
+            exp_sd = rinfo.get("exponent_sd")
+            if scale_sd is not None and math.isfinite(float(scale_sd)):
+                scale_term = f"({_fmt_val(scale)} ± {_fmt_sd(scale_sd)})"
+            else:
+                scale_term = _fmt_val(scale)
+            if exp_val is not None and math.isfinite(float(exp_val)):
+                if exp_sd is not None and math.isfinite(float(exp_sd)):
+                    exp_term = f"^({_fmt_val(exp_val, 3)} ± {_fmt_sd(exp_sd)})"
+                else:
+                    exp_term = f"^{_fmt_val(exp_val, 3)}"
+            else:
+                exp_term = "^?"
+            formula = f"C_equiv = {scale_term} · ratio{exp_term}{r2_str}"
+            err_val = est.get("conc_sd")
+            if err_val is not None and math.isfinite(float(err_val)):
+                result = (
+                    f"Conc = {_fmt_val(conc)} ± {_fmt_sd(err_val)}{unit_sfx} "
+                    f"({rfit} ratio, n={n_used}/{n_tot}){common_str}{nl_str}{extrap_str}"
+                )
+            else:
+                result = (
+                    f"Conc = {_fmt_val(conc)}{unit_sfx} "
+                    f"({rfit} ratio, n={n_used}/{n_tot}){common_str}{nl_str}{extrap_str}"
+                )
+            return [formula, result]
+
+        slope_sd = rinfo.get("slope_sd") if rinfo.get("slope_sd") is not None else est.get("conc_sd")
         if slope_sd is not None and math.isfinite(float(slope_sd)):
             formula = f"C_equiv = ({_fmt_val(conc)} ± {_fmt_sd(slope_sd)}) · ratio{r2_str}"
         else:
@@ -275,11 +306,14 @@ def quant_layout(quant, width=1020, cols=2):
     unit_str = _unit_text(quant.get("unit") or "")
     baseline = quant.get("baseline") or "flank"
     fit = quant.get("fit") or "linear"
+    sample_fit = quant.get("sample_fit") or "linear"
     load_cv = quant.get("load_cv_pct")
     sub_parts = [
         f"{str(baseline).capitalize()} baseline",
         f"{str(fit).capitalize()} standard curve",
     ]
+    if sample_fit != "linear":
+        sub_parts.append(f"Sample series: {sample_fit}")
     if unit_str:
         sub_parts.append(f"Unit: {unit_str}")
     if load_cv is not None and math.isfinite(float(load_cv)) and float(load_cv) > 0:
@@ -365,12 +399,13 @@ def quant_layout(quant, width=1020, cols=2):
             x_range = (-0.06 * max_r, max_r + x_pad)
             y_vals = [0.0]
             slope = float(est["conc"]) if est and est.get("conc") is not None else None
-            slope_sd = None
-            if est:
-                rinfo = est.get("ratio") or {}
-                slope_sd = rinfo.get("slope_sd") if rinfo.get("slope_sd") is not None else est.get("conc_sd")
-            if slope is not None:
-                y_vals.append(slope * (max_r + 0.08 * max_r))
+            rinfo = (est.get("ratio") or {}) if est else {}
+            rfit = rinfo.get("fit") or "linear"
+            max_curve_x = max_r + 0.08 * max_r
+            if rfit in ("power", "log-log") and rinfo.get("scale") is not None and rinfo.get("exponent") is not None:
+                y_vals.append(float(rinfo["scale"]) * (max_curve_x ** float(rinfo["exponent"])))
+            elif slope is not None:
+                y_vals.append(slope * max_curve_x)
             for m in plotted_members:
                 if m["equiv"] is not None:
                     sd = m["equiv_sd"] or 0.0
@@ -499,18 +534,72 @@ def _draw_quant_panel(fig, geo, panel):
         ax.axvline(0.0, color=_mcolor(GUIDE_RGB), linewidth=0.8, linestyle=(0, (4, 4)), zorder=1)
 
         if est and est.get("conc") is not None:
-            slope = float(est["conc"])
             rinfo = est.get("ratio") or {}
-            slope_sd = rinfo.get("slope_sd") if rinfo.get("slope_sd") is not None else est.get("conc_sd")
+            rfit = rinfo.get("fit") or "linear"
             max_x = xhi * 0.98
-            xs = [0.0, max_x]
-            ys = [0.0, slope * max_x]
-            if slope_sd is not None and math.isfinite(float(slope_sd)) and float(slope_sd) > 0:
-                sd = float(slope_sd)
-                ax.fill_between(xs, [0.0, (slope - sd) * max_x], [0.0, (slope + sd) * max_x],
-                                color=_mcolor(SAMPLE_RGB), alpha=0.10, linewidth=0, zorder=1)
-            fit_handle, = ax.plot(xs, ys, color=_mcolor(LINE_RGB), linewidth=1.8,
-                                  solid_capstyle="round", zorder=3)
+            if rfit in ("power", "log-log") and rinfo.get("scale") is not None and rinfo.get("exponent") is not None:
+                k = float(rinfo["scale"])
+                b = float(rinfo["exponent"])
+                n_pts = 120
+                xs = [max_x * i / float(n_pts - 1) for i in range(n_pts)]
+                ys = [0.0 if x == 0.0 else k * (x ** b) for x in xs]
+                y_lo_band = y_hi_band = None
+                space = rinfo.get("space")
+                if space == "nls" and all(
+                    rinfo.get(key) is not None and math.isfinite(float(rinfo[key]))
+                    for key in ("scale_sd", "exponent_sd", "cov_scale_exponent")
+                ):
+                    sk = float(rinfo["scale_sd"])
+                    sb = float(rinfo["exponent_sd"])
+                    cov = float(rinfo["cov_scale_exponent"])
+                    y_lo_band, y_hi_band = [], []
+                    for x, y in zip(xs, ys):
+                        if x <= 0.0:
+                            y_lo_band.append(0.0)
+                            y_hi_band.append(0.0)
+                        else:
+                            xb = x ** b
+                            gk = xb
+                            gb = k * xb * math.log(x)
+                            var = max(0.0, gk * gk * sk * sk + 2.0 * gk * gb * cov + gb * gb * sb * sb)
+                            sd_y = math.sqrt(var)
+                            y_lo_band.append(max(0.0, y - sd_y))
+                            y_hi_band.append(y + sd_y)
+                elif space == "log10" and all(
+                    rinfo.get(key) is not None and math.isfinite(float(rinfo[key]))
+                    for key in ("residual_sd", "sxx", "mean_x")
+                ) and float(rinfo["sxx"]) > 0.0 and est.get("n_used", 0) > 2:
+                    s_log = float(rinfo["residual_sd"])
+                    sxx = float(rinfo["sxx"])
+                    mx = float(rinfo["mean_x"])
+                    n_used = float(est["n_used"])
+                    y_lo_band, y_hi_band = [], []
+                    for x, y in zip(xs, ys):
+                        if x <= 0.0:
+                            y_lo_band.append(0.0)
+                            y_hi_band.append(0.0)
+                        else:
+                            u = math.log10(x)
+                            sd_log = s_log * math.sqrt(1.0 / n_used + ((u - mx) ** 2) / sxx)
+                            sd_y = y * math.log(10.0) * sd_log
+                            y_lo_band.append(max(0.0, y - sd_y))
+                            y_hi_band.append(y + sd_y)
+                if y_lo_band is not None and y_hi_band is not None:
+                    ax.fill_between(xs, y_lo_band, y_hi_band,
+                                    color=_mcolor(SAMPLE_RGB), alpha=0.10, linewidth=0, zorder=1)
+                fit_handle, = ax.plot(xs, ys, color=_mcolor(LINE_RGB), linewidth=1.8,
+                                      solid_capstyle="round", zorder=3)
+            else:
+                slope = float(est["conc"])
+                slope_sd = rinfo.get("slope_sd") if rinfo.get("slope_sd") is not None else est.get("conc_sd")
+                xs = [0.0, max_x]
+                ys = [0.0, slope * max_x]
+                if slope_sd is not None and math.isfinite(float(slope_sd)) and float(slope_sd) > 0:
+                    sd = float(slope_sd)
+                    ax.fill_between(xs, [0.0, (slope - sd) * max_x], [0.0, (slope + sd) * max_x],
+                                    color=_mcolor(SAMPLE_RGB), alpha=0.10, linewidth=0, zorder=1)
+                fit_handle, = ax.plot(xs, ys, color=_mcolor(LINE_RGB), linewidth=1.8,
+                                      solid_capstyle="round", zorder=3)
 
         for m in panel["members"]:
             if m["equiv"] is None:
@@ -623,7 +712,15 @@ def _draw_quant_panel(fig, geo, panel):
         labels.append("dropped sample")
     if fit_handle is not None:
         handles.append(fit_handle)
-        labels.append("through-origin fit" if panel["mode"] == "ratio" else "weighted mean")
+        if panel["mode"] == "ratio":
+            rfit = ((panel["est"] or {}).get("ratio") or {}).get("fit") or "linear"
+            fit_lbl = {
+                "power": "power fit",
+                "log-log": "log-log fit",
+            }.get(rfit, "through-origin fit")
+            labels.append(fit_lbl)
+        else:
+            labels.append("weighted mean")
     if has_err:
         handles.append(_bar_handle())
         labels.append("±1 SD")

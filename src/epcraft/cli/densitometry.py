@@ -641,6 +641,7 @@ def cmd_quantify(args):
     drop_sample = densitometry.parse_drop_sample(args.drop_sample)
     quant = densitometry.quantify(
         dens, curve, samples,
+        sample_fit=args.sample_fit,
         drop_sample=drop_sample,
         sample_band=sample_band,
         load_cv=args.load_cv,
@@ -674,6 +675,10 @@ def _add_quantify(actions):
                    metavar="NAME=LANE[:BAND|:B1+B2][@RATIO],...",
                    help="sample series to quantify (repeatable); :B1+B2 sums those bands' areas, "
                         "@RATIO is sample_standard_ratio")
+    p.add_argument("--sample-fit", "--fit", dest="sample_fit",
+                   choices=list(densitometry.FITS), default="linear",
+                   help="sample dilution series fit: linear (through-origin WLS, default), "
+                        "power (2-param NLS), or log-log (log10-log10 OLS); alias: --fit")
     p.add_argument("--sample-band", metavar="LO,HI",
                    help="kDa window to pick the target band when :BAND is omitted, e.g. 55,80")
     p.add_argument("--drop-sample", action="append", default=[], metavar="LANES",
