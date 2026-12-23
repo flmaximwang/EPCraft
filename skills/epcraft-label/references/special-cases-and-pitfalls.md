@@ -102,7 +102,7 @@ stage 1 改用 `N × lane_pitch_cm` 推可见宽度并据此定标，种子梳�
 
 全部实测记录在 `references/vectorcraft.md` §2。用到控制口时最常踩的：
 
-- 没带 `--control` 启动的 VectorCraft 连不上，只能请用户存盘退出，再由 skill 带端口重启（不替用户关，会丢未存改动）。
+- 没带 `--control` 启动的 VectorCraft 连不上（不监听任何控制口），但不必请用户关掉它：`epcraft launch` 在没有受控实例时会在 `7797` 新开一个带 `--control` 的受控实例与原窗口并存，不替用户关原窗口、不丢未存改动；已有其它受控实例时则默认复用那个控制口（`--new` 或不同的 `--port` 才另开独立实例）。
 - `document.find` 是**子串**匹配：`label lane 1` 会命中 `label lane 10`–`15`。按完整名字在 `document.json` 里找。
 - 在锁定或隐藏的当前图层里 `text.create` 会把对象放进**别的**图层。新建标签只在 `labels`（不锁、可见）里做。
 - 拿掉泳道 = 在 `trimmed` 里画一条短线落在那条泳道里；泳道线本身留在 `lanes`（把竖线挪进 `trimmed` 会被校验拒绝）。`trimmed` 必须保持不锁。

@@ -5,9 +5,9 @@
 协议：TCP 上一行一个 JSON 请求 `{"id","method","params"}`，回一行 `{"ok","result"|"error"}`。
 0.25 每个连接先发 `auth`。文档编辑走 `engine.execute`，桌面文件操作走 `app.*`。
 实测依据与坑见 references/vectorcraft.md §2–§3：
-- 没带 `--control` 的实例连不上 → 只能让用户存盘、退出，再由本模块带端口重启。
-  已经带 `--control <别的端口>` 的实例不挡路：`uncontrolled_app_running()` 只认没有控制口的进程，
-  所以可以并用 `epcraft launch --new` 起第二个独立实例。
+- 没带 `--control` 的普通 VectorCraft 实例连不上，但**不挡路**：`connect(..., launch=True)` 会在目标端口上
+  另起一个带 `--control <port>` 的受控实例与它并存（不替用户关原窗口，不丢未存改动）；已有别的
+  `--control <端口>` 实例同样可以多开。`--control <port>` 与 `--control=<port>` 两种写法都认。
 - 控制口的前台焦点操作（启动握手、undo_group、prepare/commit、live 读取、export_png）都在
   `locks.port_lock(port)` 里，同端口排队、不同端口并行；文件锁永远先于端口锁。
 - 打开文件可能弹对话框（缺链接等），不关掉后续调用全卡 → open() 后先 clear_dialogs()。
@@ -87,6 +87,15 @@ def default_port():
 
     显式 `--port` 由调用方先判断，不会走到这里。环境变量给了非正整数 → 清晰报错。
     """
+    port = env_port()
+    return DEFAULT_PORT if port is None else port
+
+
+def env_port():
+    """环境变量指定的控制端口（`EPCRAFT_PORT` > `VECTORCRAFT_CONTROL_PORT`）；都没给 → None。
+
+    给了值但不是 1–65535 的整数 → `VCError`（消息带变量名与原值，与 `default_port()` 同文案）。
+    """
     for name in ("EPCRAFT_PORT", "VECTORCRAFT_CONTROL_PORT"):
         raw = (os.environ.get(name) or "").strip()
         if not raw:
@@ -98,7 +107,7 @@ def default_port():
         if not 1 <= port <= 65535:
             raise VCError("%s=%r 不是有效端口；要 1–65535" % (name, raw))
         return port
-    return DEFAULT_PORT
+    return None
 
 
 def pick_free_port(start=None, limit=200):
@@ -155,52 +164,109 @@ def app_running():
         return False
 
 
-def uncontrolled_app_running():
-    """有没有**没带 `--control`** 的 VectorCraft 在跑。
+def _control_port_of(args):
+    """解析一个 VectorCraft 进程的 argv 里 `--control` 指定的端口；没带 / 值非法 → None。
 
-    带 `--control <port>` 的实例不挡新端口：它们各自有控制口，可以多开。只有用户
-    自己从 Finder 打开、没有控制口的实例才必须请他先存盘退出（换端口也抢不过来）。
-    `ps` 不可用时保守回退到 `app_running()`。
+    支持 `--control <port>` 与 `--control=<port>` 两种写法；值必须是 1–65535 的整数。
     """
+    for i, arg in enumerate(args):
+        if arg == "--control":
+            raw = args[i + 1] if i + 1 < len(args) else None
+        elif arg.startswith("--control="):
+            raw = arg.split("=", 1)[1]
+        else:
+            continue
+        try:
+            port = int(raw)
+        except (TypeError, ValueError):
+            return None
+        return port if 1 <= port <= 65535 else None
+    return None
+
+
+def _has_control_arg(args):
+    """argv 里是否出现 `--control` 旗标（`--control <port>` 或 `--control=<port>` 任一种写法）。"""
+    return any(arg == "--control" or arg.startswith("--control=") for arg in args)
+
+
+def _vectorcraft_processes():
+    """`ps -ax -o args=` 里所有 VectorCraft 进程的 argv 列表；`ps` 不可用/失败 → None。"""
     try:
         result = subprocess.run(["ps", "-ax", "-o", "args="], capture_output=True, text=True,
                                 timeout=5)
     except (OSError, subprocess.SubprocessError):
-        return app_running()
+        return None
     if result.returncode != 0:
-        return app_running()
+        return None
+    procs = []
     for line in (result.stdout or "").splitlines():
         args = line.split()
         if not args:
             continue
         if os.path.basename(args[0]) != "VectorCraft":
             continue
-        if "--control" not in args:
+        procs.append(args)
+    return procs
+
+
+def uncontrolled_app_running():
+    """有没有**没带 `--control`** 的 VectorCraft 在跑。
+
+    `--control <port>` 与 `--control=<port>` 两种写法都算带控制口。未受控实例不再挡路：
+    `connect(..., launch=True)` 会在目标端口另起受控实例与它并存。
+    `ps` 不可用时保守回退到 `app_running()`。
+    """
+    procs = _vectorcraft_processes()
+    if procs is None:
+        return app_running()
+    for args in procs:
+        if not _has_control_arg(args):
             return True
     return False
 
 
+def controlled_app_ports(verify_listening=True):
+    """正在跑的受控 VectorCraft 实例的控制端口（升序、去重）。
+
+    识别 `--control <port>` 与 `--control=<port>`；`verify_listening=True` 时再用 `listening(port)` 过滤
+    （防残留/僵尸参数）。`ps` 不可用/失败 → `[]`（不报错，由上层按「无受控实例」处理）。
+    """
+    procs = _vectorcraft_processes()
+    if not procs:
+        return []
+    ports = set()
+    for args in procs:
+        port = _control_port_of(args)
+        if port is not None:
+            ports.add(port)
+    found = sorted(ports)
+    if verify_listening:
+        found = [port for port in found if listening(port)]
+    return found
+
+
 def connect(port=None, path=None, launch=True, wait=30.0, app=APP,
-            _running=None, _popen=subprocess.Popen):
+            require_new=False, _running=None, _popen=subprocess.Popen):
     """→ (Client, 是否本次启动)。端口上有实例就复用；没有就（launch 时）带 --control 起一个。
 
-    整个「查监听 → 查未受控实例 → 写 token → 启动 → 等监听」都在 `port_lock(port)` 里：
+    整个「查监听 → 写 token → 启动 → 等监听」都在 `port_lock(port)` 里：
     两个 agent 同时启动同一端口时只有一个会真正拉起 app，另一个等它起来后直接复用，
     不会互相覆写 `control-<port>.token`。
 
-    已有**未带 --control** 的 VectorCraft 在跑 = 抢不过来：不替用户关它（会丢未存改动），
-    报错说怎么办。已有别的 `--control <其他端口>` 实例则完全允许。
+    `require_new=True`（`epcraft launch --new`）要求端口未在监听：已在监听 → 抛 `VCError`，不复用；
+    在 `port_lock(port)` 内原子校验，同端口并发 `--new` 只有一个能启动。
+
+    已有**未带 --control** 的 VectorCraft 或别的受控实例在跑都不挡新开：不替用户关原窗口（不丢未存改动），
+    直接在目标端口另起受控实例与它们并存。`_running` 仅为兼容旧调用点保留，已不参与判定。
     """
     port = default_port() if port is None else int(port)
-    running = _running if _running is not None else uncontrolled_app_running
     with locks.port_lock(port):
         c = Client(port)
         if listening(port):
+            if require_new:
+                raise VCError("端口 %d 上已有 VectorCraft 控制口在监听；--new 需要未使用的端口"
+                              "（换一个 --port，或去掉 --new 复用 %d）" % (port, port))
             return c, False
-        if running():
-            raise VCError("VectorCraft 在运行，但端口 %d 上没有控制口（它不是用 --control 启动的）。\n"
-                          "请在 VectorCraft 里存盘并退出，再重跑本命令；本 skill 会用 --control %d 重新打开。"
-                          % (port, port))
         if not launch:
             raise VCError("端口 %d 上没有 VectorCraft 控制口；先运行：\n  %s --control %d <文件>"
                           % (port, app_exe(app), port))

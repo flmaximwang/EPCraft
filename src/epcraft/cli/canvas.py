@@ -5,7 +5,7 @@
 本模块只注册命令树与参数；每个阶段的实现都在 `stages.py`，`epcraft pipeline` 复用同一批
 处理函数，所以「一条命令跑到底」与「单阶段命令」走的是同一份代码。
 
-    epcraft launch [DOC] [--port]
+    epcraft launch [DOC] [--port] [--new]
     epcraft pipeline TARGET [--out] [--mode] [--entry]
     epcraft canvas {init-canvas,img-to-crop,crop-to-lanes,lanes-to-transform,transform-to-figure,transform-to-profile}
     epcraft crop {detect,probe}
@@ -34,19 +34,43 @@ def _ensure_open(client, path):
 def cmd_launch(args):
     """连上控制口；没有就带 --control 启动 VectorCraft。给了 DOC 就打开/激活它。
 
-    `--new`：没显式给 `--port` 时自动挑一个空闲端口，拉起独立的第二个 VectorCraft
-    实例（多个 agent / 多份文档各用各的控制口，互不切 tab）。显式 `--port` 优先。
+    端口选择（spec `docs/specs/launch-multi-instance.md` §3）：
+    - 已有受控实例在监听控制口（7797 或 `controlled_app_ports()` 发现的最小端口）→ 默认复用，不另开；
+      两者都没有（含只有未受控窗口）→ 在 7797 默认新开，不关原窗口。
+    - 显式 `--port P` 或环境变量 `EPCRAFT_PORT` / `VECTORCRAFT_CONTROL_PORT` → 目标端口 P：
+      P 在监听就复用，没听就新开。
+    - `--new`：没显式给 `--port` 时自动挑一个空闲端口拉起独立实例；给了 `--port P` 则在
+      `port_lock(P)` 内校验 P 未被占用，已监听 → 报错（不再静默复用）。
     """
     path = os.path.abspath(args.doc) if args.doc else None
     if path and not os.path.exists(path):
         raise RuntimeError("找不到 %s" % path)
-    port = int(args.port)
     fresh = bool(getattr(args, "new", False))
-    if fresh and not getattr(args, "port_explicit", False):
+    port_explicit = bool(getattr(args, "port_explicit", False))
+    reuse_ports = None
+    require_new = False
+    if fresh and not port_explicit:
         port = vc_control.pick_free_port()
+        require_new = True
     elif fresh:
-        print("[i] --new 与显式 --port %d 同时给出：按显式端口启动独立实例" % port)
-    client, launched = vc_control.connect(port, path=path, launch=True)
+        port = int(args.port)
+        require_new = True
+    elif port_explicit:
+        port = int(args.port)
+    else:
+        env = vc_control.env_port()
+        if env is not None:
+            port = env
+        elif vc_control.listening(vc_control.DEFAULT_PORT):
+            port = vc_control.DEFAULT_PORT
+        else:
+            ports = vc_control.controlled_app_ports()
+            if ports:
+                port = ports[0]
+                reuse_ports = ports
+            else:
+                port = vc_control.DEFAULT_PORT
+    client, launched = vc_control.connect(port, path=path, launch=True, require_new=require_new)
     if path:
         _ensure_open(client, path)
     else:
@@ -54,8 +78,13 @@ def cmd_launch(args):
     print("[i] VectorCraft 控制口 %d 已就绪（%s）%s" % (
         port, "本次启动" if launched else "复用已有实例",
         "，已打开 %s" % path if path else ""))
-    if fresh:
+    if fresh or (not launched and reuse_ports):
         print("[i] 其他 agent 用同一实例：export EPCRAFT_PORT=%d（或每条命令加 --port %d）" % (port, port))
+    if reuse_ports and len(reuse_ports) > 1:
+        others = "、".join(str(p) for p in reuse_ports[1:])
+        print("[i] 另检测到控制口 %s（用 --port <P> 指定已有实例，或用 epcraft launch --new 另开独立实例）" % others)
+    elif reuse_ports:
+        print("[i] 可用 --port <P> 指定其它控制口，或 `epcraft launch --new` 另开独立实例")
     return 0
 
 
@@ -102,11 +131,13 @@ def add_commands(sub, probe=None):
     """
     from . import stages
 
-    lp = sub.add_parser("launch", help="启动或连接 VectorCraft 控制口；可选打开一份文档")
+    lp = sub.add_parser("launch", help="启动或连接 VectorCraft 控制口；可选打开一份文档"
+                        "（已有控制口默认复用，指定不同 --port/--new 另开，无控制口默认新开）")
     lp.add_argument("doc", nargs="?", help="要打开的 fig.vectorcraft（省略则只启动/连接）")
     _port(lp)
     lp.add_argument("--new", action="store_true",
-                    help="自动挑一个空闲端口，拉起独立的第二个 VectorCraft 实例（未给 --port 时生效）")
+                    help="自动挑一个空闲端口，拉起独立的 VectorCraft 实例（未给 --port 时）；"
+                         "给了 --port 且端口已在监听会报错")
     lp.set_defaults(func=cmd_launch)
 
     pn = sub.add_parser("pipeline", help="从 --entry 一路跑到终点（阶段名与 canvas/crop/lanes/transform 同名）")

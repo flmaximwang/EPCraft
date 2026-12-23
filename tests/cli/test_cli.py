@@ -343,16 +343,32 @@ def test_launch():
     fake.call = inspected.append
     calls = {}
 
-    def connect(port, path=None, launch=True):
-        calls.update(port=port, path=path, launch=launch)
+    def connect(port, path=None, launch=True, require_new=False):
+        calls.update(port=port, path=path, launch=launch, require_new=require_new)
         return fake, True
 
     with _patched(vc_control, "connect", connect), \
             _patched(canvas_cli, "_ensure_open", lambda client, path: 0):
         rc, out, err = _run(["launch", "--port", "7801"])
-        assert rc == 0 and calls == {"port": 7801, "path": None, "launch": True}, (rc, calls, err)
+        assert rc == 0 and calls == {"port": 7801, "path": None, "launch": True,
+                                     "require_new": False}, (rc, calls, err)
         assert "7801" in out
         assert inspected == ["ui.inspect"]
+
+        # --new --port 7810 → require_new=True；端口被占（connect 抛 VCError）→ 退出 2 单行 [!]
+        rc, out, err = _run(["launch", "--new", "--port", "7810"])
+        assert rc == 0 and calls == {"port": 7810, "path": None, "launch": True,
+                                     "require_new": True}, (rc, calls, err)
+
+        def busy(port, path=None, launch=True, require_new=False):
+            calls.update(port=port, path=path, launch=launch, require_new=require_new)
+            raise vc_control.VCError("端口 %d 上已有 VectorCraft 控制口在监听；--new 需要未使用的端口" % port)
+
+        with _patched(vc_control, "connect", busy):
+            rc, out, err = _run(["launch", "--new", "--port", "7810"])
+        assert rc == 2 and out == "" and calls["require_new"] is True, (rc, out, err)
+        assert err.startswith("[!] ") and "\n" not in err.rstrip("\n"), err
+        assert "7810" in err and "--new" in err and "按显式端口启动独立实例" not in err, err
 
         with tempfile.TemporaryDirectory() as td:
             doc = os.path.join(td, "fig.vectorcraft")

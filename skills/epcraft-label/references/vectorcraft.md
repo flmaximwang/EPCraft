@@ -67,7 +67,7 @@ measured from it, so any angle — not just multiples of 90° — lands correctl
 
 Protocol: TCP, one JSON line per request `{"id":N,"method":M,"params":P}` → `{"ok":true,"result":…}` / `{"ok":false,"error":"…"}`. Top-level methods we use: `ui.inspect`, `engine.execute {command, params}`, `engine.commands` (1090 commands with parameter docs; grep it before guessing).
 
-A running instance **without** `--control` can't be reached. Launch with `VectorCraft --control 7797 <file>`.
+A running instance **without** `--control` cannot be reached (it listens on no control port), and EPCraft never attaches to or closes it. Run `epcraft launch` instead: when a controlled instance is already listening on a control port it reuses that port; when none is listening — including when only an uncontrolled VectorCraft window is open — it starts a new controlled instance (`VectorCraft --control <port> <file>`) on `7797` **alongside** the existing window, without asking the user to close it. `epcraft launch --port <port>` (or `EPCRAFT_PORT=<port>`) targets another control port, and `epcraft launch --new` picks a free port for a separate instance. Both `--control <port>` and `--control=<port>` are recognized when EPCraft looks for running controlled instances (see `docs/specs/launch-multi-instance.md`).
 
 ### Reading
 

@@ -32,7 +32,7 @@ The public entry point is the single executable `epcraft`, shared by both skills
 
 | Command | Does |
 |---|---|
-| `epcraft launch [DOC] [--port 7797]` | Attach to (or launch) VectorCraft with `--control`; optionally open `DOC`. |
+| `epcraft launch [DOC] [--port 7797] [--new]` | Attach to (or launch) VectorCraft with `--control`; optionally open `DOC`. By default it reuses a controlled instance already listening on `7797` or another control port (printing `export EPCRAFT_PORT=<PORT>` when reusing a non-default port) and opens no new instance; if none is listening — including when only a normal VectorCraft window without `--control` is open — it starts a new controlled instance on `7797` alongside that window without closing it. Pass a different `--port <PORT>` / `EPCRAFT_PORT=<PORT>` or `--new` (auto-picks a free port; `--new --port <PORT>` refuses if the port is already listening) to open a separate instance. |
 | `epcraft pipeline TARGET [--out DOC] [--mode label] [--entry STAGE]` | Run the stages from `--entry` (default `init-canvas`) to the end: detection, canvas transitions, lane work, Profiles, Figure, PNG and MW report. `TARGET` is the photo for `init-canvas`, the document afterwards. Requires VectorCraft on the control port; it never launches the app. |
 | `epcraft canvas init-canvas DOC` | Create the five empty artboards (`Crop`, `Lanes`, `Transformation`, `Figure`, `Profiles`) offline; refuses an existing document and does not start VectorCraft. |
 | `epcraft canvas img-to-crop IMAGE --doc DOC ...` | Place the photo on `Crop`; takes the photo detection flags (`--gel-size` on the first run). The document must already be open in a VectorCraft tab. |
@@ -68,7 +68,7 @@ All stage commands accept `--port 7797` and `--dpi` (defaults to the value remem
 
 ### Staged workflow
 
-`epcraft` exposes the pipeline at two levels. `epcraft canvas <transition>` moves state from one canvas to the next, `epcraft crop` / `epcraft lanes` / `epcraft transform` edit the state inside one canvas, and `epcraft pipeline` runs the stages from `--entry` to the end. The one-shot run needs VectorCraft already listening on the control port (`epcraft launch` starts it; `pipeline` never launches the app):
+`epcraft` exposes the pipeline at two levels. `epcraft canvas <transition>` moves state from one canvas to the next, `epcraft crop` / `epcraft lanes` / `epcraft transform` edit the state inside one canvas, and `epcraft pipeline` runs the stages from `--entry` to the end. The one-shot run needs VectorCraft already listening on the control port (`epcraft launch` reuses a controlled instance, or starts one on `7797` when none is listening — even if an uncontrolled window is open; `pipeline` never launches the app):
 
 ```bash
 epcraft launch

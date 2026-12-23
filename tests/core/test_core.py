@@ -731,7 +731,8 @@ def run():
     ok += 1
 
     # 59) 撤销组 / batch / connect（V2）：成功 = begin…end{}；块里出错 = end{cancel:true} 并把原错抛出；
-    #     batch 参数形状；端口没人听但 app 在跑 → 报「存盘并退出」；launch 时带 --control 起进程并等到监听。
+    #     batch 参数形状；端口没人听时（即使有未受控实例）launch=True 直接带 --control 起新进程并等到监听；
+    #     require_new=True 且端口在听 → 报错含 --new；launch=False 永不启动 app。
     with _FakeVC() as fv:
         c = vc_control.Client(fv.port, timeout=5)
         cmds = lambda: [(r["params"]["command"], r["params"]["params"]) for r in fv.log
@@ -757,14 +758,14 @@ def run():
             {"command": "edit.clear", "params": {"ids": [4]}}]})], cmds()
         cl, launched = vc_control.connect(fv.port, _running=lambda: True)
         assert launched is False and cl.port == fv.port, "端口在听却没复用"
+        try:
+            vc_control.connect(fv.port, require_new=True, _running=lambda: True)
+            raise AssertionError("require_new=True 在听端口没报错")
+        except vc_control.VCError as e:
+            assert "--new" in str(e) and str(fv.port) in str(e), e
     free = _free_port()
     try:
-        vc_control.connect(free, _running=lambda: True)
-        raise AssertionError("没带 --control 的实例没报错")
-    except vc_control.VCError as e:
-        assert "存盘并退出" in str(e), e
-    try:
-        vc_control.connect(free, launch=False, _running=lambda: False)
+        vc_control.connect(free, launch=False, _running=lambda: True)
         raise AssertionError("launch=False 没报错")
     except vc_control.VCError as e:
         assert "--control %d" % free in str(e), e
@@ -777,8 +778,9 @@ def run():
         def fake_popen(cmd, **kw):
             started.append(cmd)
             started.append(_FakeVC(port=free).__enter__())
+        # 未受控实例在跑（_running=lambda: True）也不再拒绝：照常带 --control 起新进程
         cl, launched = vc_control.connect(free, path="fig.vectorcraft", app=app, wait=5,
-                                          _running=lambda: False, _popen=fake_popen)
+                                          _running=lambda: True, _popen=fake_popen)
         try:
             assert launched is True and cl.port == free
             assert started[0] == [vc_control.app_exe(app), "--control", str(free),

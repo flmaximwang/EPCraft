@@ -83,7 +83,7 @@
       "id": "should-trigger-11",
       "type": "should_trigger",
       "prompt": "帮我把这个 skill 跑起来的环境装好。",
-      "expected_behavior": "先跑 `epcraft doctor`：要系统 python3（只用标准库）+ ImageMagick 7 + VectorCraft 0.14.x（/Applications/VectorCraft.app；fig.png 由它导出，没有就不能 render）。缺 magick 就装（brew install imagemagick）；缺 VectorCraft 就停下来请用户装。doctor 若说 VectorCraft 在跑但控制口没人听，请用户存盘退出，skill 会带 `--control 7797` 重启它。不建 Python 环境、不装第三方包。",
+      "expected_behavior": "先跑 `epcraft doctor`：要系统 python3（只用标准库）+ ImageMagick 7 + VectorCraft 0.14.x（/Applications/VectorCraft.app；fig.png 由它导出，没有就不能 render）。缺 magick 就装（brew install imagemagick）；缺 VectorCraft 就停下来请用户装。doctor 若说 VectorCraft 在跑但控制口没人听：不用请用户存盘退出——`epcraft launch` 会直接在 7797 新开一个带 `--control` 的受控实例，原来那个普通窗口保留不动；若 doctor 提示已有其它控制口上的受控实例，`epcraft launch` 默认复用它并打印 `export EPCRAFT_PORT=<PORT>`（要独立实例才用 `--new` 或不同的 `--port`）。不建 Python 环境、不装第三方包。",
       "notes": "环境位置是每台机器的事：要问、要记住，但不进 skill（用户 2026-10-13 明确）。"
     },
     {
@@ -195,7 +195,7 @@
       "id": "edge-case-27",
       "type": "edge_case",
       "prompt": "sync 报错：VectorCraft 在运行，但端口 7797 上没有控制口。",
-      "expected_behavior": "用户是双击打开的 VectorCraft（没带 `--control`），skill 连不上，也不会替用户关掉它（会丢未存改动）。请用户在 VectorCraft 里存盘并退出，再重跑 sync；skill 会用 `--control 7797` 重新打开这份文档。",
+      "expected_behavior": "用户是双击打开的 VectorCraft（没带 `--control`），这个窗口连不上，也不会替用户关掉它（会丢未存改动）。不要请用户存盘退出：直接跑 `epcraft launch DOC`——若没有受控实例在听，它会在 7797 新开一个带 `--control` 的受控实例（原窗口保留不动）并打开这份文档；若已有受控实例（如 7798）在听，默认复用那个控制口并打印 `export EPCRAFT_PORT=<PORT>`（要另开独立实例用 `epcraft launch --new` 或 `--port <PORT>`），再带同一端口重跑本阶段。",
       "notes": ""
     },
     {

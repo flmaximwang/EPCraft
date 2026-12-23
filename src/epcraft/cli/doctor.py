@@ -46,10 +46,16 @@ def cmd_doctor(args):
                 print("         控制口 %d：%s" % (port, error))
             else:
                 print("         控制口 %d：在听，连接正常" % port)
-        elif vc_control.uncontrolled_app_running():
-            print("         控制口 %d：没人听，但 VectorCraft 在跑（没带 --control）。请存盘退出，再运行 epcraft launch" % port)
         else:
-            print("         控制口 %d：没人听（用 epcraft launch 启动）" % port)
+            ports = vc_control.controlled_app_ports()
+            if ports:
+                print("         控制口 %d：没人听；检测到受控实例 %s（epcraft launch 会默认复用；要另开用 --new）"
+                      % (port, "、".join(str(p) for p in ports)))
+            elif vc_control.uncontrolled_app_running():
+                print("         控制口 %d：没人听；检测到未带 --control 的 VectorCraft"
+                      "（epcraft launch 会默认新开带控制口的实例，不影响原窗口）" % port)
+            else:
+                print("         控制口 %d：没人听（用 epcraft launch 启动）" % port)
     from .. import package_root
     skill = str(package_root())
     for rel in ("data/markers.json", "data/gel_size.json"):
