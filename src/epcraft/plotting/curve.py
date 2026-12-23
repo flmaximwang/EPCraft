@@ -216,22 +216,27 @@ def _quant_lanes(quant):
 
 
 def _band_key(band):
-    """A band selector → its canonical key: `None`, an `int`, or a `'2+3'` multi-band string.
+    """A band selector → its canonical key: `None`, an `int`, a `'2+3'` multi-band string, or
+    the ROI token `'roi'` (ep-3jv §5.3).
 
     `quant.json` stores a multi-band member's summed bands as `'2+3'`; the CLI's selected pairs
-    carry the same string, so both sides compare equal after this normalisation.
+    carry the same string, so both sides compare equal after this normalisation.  In ROI mode a
+    member's band is the string `'roi'` (a continuous integral, no single band index).
     """
     if band is None:
         return None
     if isinstance(band, str):
+        text = band.strip().lower()
+        if text == "roi":
+            return "roi"
         try:
             return "+".join(str(index) for index in sorted(int(part) for part in band.split("+")))
         except (TypeError, ValueError):
-            raise ValueError("带号必须是整数、2+3 这种多带和或 None（收到 %r）" % (band,))
+            raise ValueError("带号必须是整数、2+3 这种多带和、roi 或 None（收到 %r）" % (band,))
     try:
         return int(band)
     except (TypeError, ValueError):
-        raise ValueError("带号必须是整数、2+3 这种多带和或 None（收到 %r）" % (band,))
+        raise ValueError("带号必须是整数、2+3 这种多带和、roi 或 None（收到 %r）" % (band,))
 
 
 def _selected_pairs(selected_bands):
@@ -277,6 +282,8 @@ def _select_quant(quants, selected):
             idx = band["index"]
             if isinstance(idx, bool) or idx is None:
                 key = None
+            elif isinstance(idx, str) and idx.strip().lower() == "roi":
+                key = "roi"
             else:
                 try:
                     key = _band_key(idx)
@@ -287,6 +294,16 @@ def _select_quant(quants, selected):
         if keep:
             out.append((lane, keep))
     return out
+
+
+def _region_text(region):
+    """The English ASCII annotation line for a curve region (§5.3): ``ROI: MW >=40 kDa`` or
+    ``Peaks: MW >=40 kDa``; empty when the region has no label."""
+    label = region.get("label") if isinstance(region, dict) else None
+    if not isinstance(label, str) or not label.strip():
+        return ""
+    prefix = "Peaks" if region.get("mode") == "peaks" else "ROI"
+    return "%s: %s" % (prefix, _safe_ascii(label.strip(), 60))
 
 
 def _used_range(curve, rng):
@@ -517,6 +534,8 @@ def curve_layout(curve, quant=None, width=1020, *, selected_bands=None):
                "%d %s%s" % (n_used, "point" if n_used == 1 else "points",
                              (" (%d dropped)" % n_drop) if n_drop else ""),
                "%s baseline" % base_txt.capitalize()]
+    region = curve.get("region") if isinstance(curve.get("region"), dict) else None
+    region_header = _region_text(region) if region is not None else None
     if "±" in eqn:
         details.append("Coefficients ± SE")
     try:
@@ -527,7 +546,9 @@ def curve_layout(curve, quant=None, width=1020, *, selected_bands=None):
     except (KeyError, TypeError, ValueError):
         details.append(unit_txt)
 
-    lines = [eqn]
+    # ep-3jv §5.3: when the curve has a region, its ASCII label leads its own annotation line
+    # above the equation; without a region the lines are exactly the classic ones.
+    body = [eqn]
     available = w - LEFT_PAD - CURVE_RIGHT_PAD
     row = details[0]
     for detail in details[1:]:
@@ -535,9 +556,11 @@ def curve_layout(curve, quant=None, width=1020, *, selected_bands=None):
         if _text_width(font, ANN_FONT, candidate) <= available:
             row = candidate
         else:
-            lines.append(row)
+            body.append(row)
             row = detail
-    lines.append(row)
+    body.append(row)
+    annotation_lines = [region_header] + body if region_header else body
+    lines = annotation_lines
 
     # Canvas height depends only on the requested width.
     top_h = TOP_PAD + CURVE_TITLE_FONT + 22
@@ -598,7 +621,7 @@ def curve_layout(curve, quant=None, width=1020, *, selected_bands=None):
             "residuals": out_res, "samples": samples,
             "gap": float(gap), "footer_y": footer_y,
             "guide_note": guide_note, "guide_note_at": guide_note_at,
-            "annotation": "\n".join(lines), "annotation_lines": lines,
+            "annotation": "\n".join(annotation_lines), "annotation_lines": annotation_lines,
             "title": title, "legend": legend,
             "x_label": "Area (gray·cm)",
             "y_label": "%s (%s)" % ("Concentration" if concentration else "Mass", unit_txt),

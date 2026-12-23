@@ -23,6 +23,8 @@ the contracts and helpers they share:
     curve.py      §2.6, §2.7, §2.9, §4.5: dens.json + `--std` → curve.json
     layout.py     display width and number formatters shared by the two terminal tables (§5)
     quantify.py   §2.8, §3.3, §4.6: dens.json + curve.json + `--load` → quant.json
+    roi.py        ep-3jv: interval grammar, `y_of_mw` inverse, `measure_roi_lane` continuous
+                  integral, ROI-vs-peaks diagnostic (docs/specs/roi-quantification.md)
 
 One baseline, flank, per band (decision §2.2; ep-30o removed the global one): a straight ramp in
 y through the median gray of the rows beside the band (§2.3).  It is integrated over its own
@@ -48,8 +50,8 @@ from .bands import (_flank_levels, _ramp_at, _ramp_dict, area_of, flank_ramp, pe
                     smooth, walk_window)
 from .contracts import (BASELINES, CURVE_KIND, CURVE_SUFFIX, DOC_SUFFIX, FITS, FLANK_CM, FUZZ,
                         KIND, MAX_DY_SPREAD, MIN_INK, NO_SCATTER_NOTE, QUANT_KIND, QUANT_SUFFIX,
-                        REPORT_KIND, REPORT_PATH_KEY, REPORT_SUFFIX, SKIP_NOTE, SMOOTH_CM, UNITS,
-                        VERSION, WINDOW_TEXT)
+                        REGION_MODES, REPORT_KIND, REPORT_PATH_KEY, REPORT_SUFFIX, ROI_DIFF_WARN_PCT,
+                        ROI_KINDS, SKIP_NOTE, SMOOTH_CM, UNITS, VERSION, WINDOW_TEXT)
 from .curve import _linfit, _profile_arrays, build_curve, format_curve, parse_std
 from .deconv import fit_gaussians
 from .json_io import load_json, load_report, report_path, write_json
@@ -58,16 +60,25 @@ from .layout import _dwidth
 from .measure import measure
 from .quantify import (format_quant, format_quant_report, parse_drop_sample, parse_sample,
                        parse_sample_band, quantify)
+from .roi import (MW_RANGE_FLAG, RF_RANGE_FLAG, ROI_FLAGS, Y_RANGE_FLAG, format_region_label,
+                  inherit_dens_roi, measure_roi_lane, normalize_region, parse_range,
+                  parse_roi_flag, region_diagnostic_note, region_for_output, region_window_cm,
+                  resolve_region_window, round_roi_result, y_of_mw)
 
 __all__ = [
     "BASELINES", "CURVE_KIND", "CURVE_SUFFIX", "DOC_SUFFIX", "FITS", "FLANK_CM", "FUZZ", "KIND",
-    "MAX_DY_SPREAD", "MIN_INK", "NO_SCATTER_NOTE", "QUANT_KIND", "QUANT_SUFFIX", "REPORT_KIND",
-    "REPORT_PATH_KEY", "REPORT_SUFFIX", "SKIP_NOTE", "SMOOTH_CM", "UNITS", "VERSION", "WINDOW_TEXT",
+    "MAX_DY_SPREAD", "MIN_INK", "NO_SCATTER_NOTE", "QUANT_KIND", "QUANT_SUFFIX", "REGION_MODES",
+    "REPORT_KIND", "REPORT_PATH_KEY", "REPORT_SUFFIX", "ROI_DIFF_WARN_PCT", "ROI_KINDS",
+    "SKIP_NOTE", "SMOOTH_CM", "UNITS", "VERSION", "WINDOW_TEXT",
     "area_of", "build_curve", "fit_gaussians", "flank_ramp", "format_curve", "format_quant",
     "format_quant_report",
     "load_json", "load_report", "measure", "parse_drop_sample", "parse_lanes", "parse_sample",
     "parse_sample_band", "parse_std", "peak_clusters", "quantify", "report_path", "smooth",
     "walk_window",
     "write_json",
+    "MW_RANGE_FLAG", "RF_RANGE_FLAG", "ROI_FLAGS", "Y_RANGE_FLAG", "format_region_label",
+    "inherit_dens_roi", "measure_roi_lane", "normalize_region", "parse_range", "parse_roi_flag",
+    "region_diagnostic_note", "region_for_output", "region_window_cm", "resolve_region_window",
+    "round_roi_result", "y_of_mw",
     "_dwidth", "_flank_levels", "_linfit", "_profile_arrays", "_ramp_at", "_ramp_dict",
 ]

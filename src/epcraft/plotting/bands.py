@@ -1,7 +1,7 @@
 """
 bands — plot-bands: local band-peak traces of a dens.json (spec §4.7).
 
-``plot_bands(dens, out, baseline="flank", lanes=None, cols=2, width=1120, *, groups=None)``
+``plot_bands(dens, out, baseline="flank", lanes=None, cols=2, width=1120, *, groups=None, roi=None)``
     Local band-peak traces, one tile per lane (or per named group).  The x axis is the true
     migration distance from the dens.json profile (``y_cm``), the y axis is the flank
     baseline minus the raw gray value (a signed ink trace).  All traces in the figure share a
@@ -12,6 +12,17 @@ bands — plot-bands: local band-peak traces of a dens.json (spec §4.7).
     A member naming a lane without detected bands (a blank standard lane, §4.5) is drawn on
     that lane's own profile through the window the group's measured members share, and its
     legend row reads ``(blank)`` — it has no local peak to name.
+
+ROI mode (``docs/specs/roi-quantification.md`` §5.1-§5.2): ``roi=None`` inherits ``dens["roi"]``
+when the dens was measured with an interval; ``roi=False`` forces the classic per-band picture
+even when ``dens["roi"]`` exists (``--no-roi``); a region dict (``parse_roi_flag`` /
+``dens["roi"]`` / ``curve["region"]``) resolves the gel-level window ``[y0, y1]`` and draws the
+continuous ``ink_roi = roi_ramp - gray`` trace in each tile: a translucent ``axvspan`` over the
+window, a fill between zero and the trace inside ``[y0, y1]``, dashed boundary rules with an
+ASCII edge label, solid dots for bands inside the window and hollow/muted dots for bands in
+view but outside it.  Grouped tiles draw the span and the boundary rules once, overlay each
+member's continuous trace (coolwarm by concentration, dark backing stroke), and add the window
+label to the tile title.
 
 The renderer is importable without matplotlib: the Figure classes are loaded lazily by
 ``plot_bands`` itself, and ``band_layout`` only computes geometry.  Output validation (a
@@ -216,6 +227,181 @@ def _rows(lane, window):
     return [k for k, v in enumerate(y) if a <= float(v) <= b]
 
 
+# ---------------------------------------------------------------- ROI context (§5)
+
+ROI_WINDOW_FUZZ = 1e-4            # stored `roi["window_cm"]` matches the resolved window
+
+
+def _region_active_roi(dens, roi):
+    """The region dict to draw for `plot_bands` / `band_layout`, or None for the classic view.
+
+    `roi=None` inherits `dens["roi"]` when the dens carries one; `roi=False` (or any other
+    non-dict sentinel) explicitly disables the ROI view; a dict (``parse_roi_flag`` ||
+    ``dens["roi"]`` / ``curve["region"]``) is normalised and returned.
+    """
+    if roi is False:
+        return None
+    if roi is None:
+        stored = dens.get("roi") if isinstance(dens, dict) else None
+        if not isinstance(stored, dict):
+            return None
+        region = densitometry.normalize_region(stored)
+    elif isinstance(roi, dict):
+        region = densitometry.normalize_region(roi)
+    else:
+        raise ValueError("roi 必须是 region dict、None（继承 dens.roi）或 False（禁用；收到 %r）"
+                         % (roi,))
+    return region
+
+
+def _region_window(dens, region):
+    """Region dict → gel-level (y0, y1) in cm for this dens (§2.3; window_cm if already stored)."""
+    stored = region.get("window_cm")
+    if isinstance(stored, (list, tuple)) and len(stored) == 2:
+        try:
+            a, b = float(stored[0]), float(stored[1])
+        except (TypeError, ValueError):
+            a, b = 0.0, 0.0
+        if math.isfinite(a) and math.isfinite(b) and a < b:
+            return a, b
+    source = dens.get("source") if isinstance(dens.get("source"), dict) else {}
+    calibration = source.get("calibration") if isinstance(source.get("calibration"), dict) \
+        else None
+    profile_y = None
+    for ln in dens.get("lanes") or []:
+        prof = ln.get("profile") if isinstance(ln, dict) else None
+        if isinstance(prof, dict) and isinstance(prof.get("y_cm"), list) and prof["y_cm"]:
+            profile_y = prof["y_cm"]
+            break
+    return densitometry.resolve_region_window(region, calibration=calibration,
+                                              window=source.get("window"), y=profile_y)
+
+
+def _roi_span_ends(region):
+    """The two boundary labels of a region window, in drawn data units (ASCII).
+
+    `mw`: the finite MW bound(s) printed as ``40 kDa`` (an open side shows the profile edge in
+    cm); `y`: cm values; `rf`: Rf values.  An open y end (the gel top / bottom) falls back to
+    the window's own resolved cm value.  Returns ``(y0_label, y1_label)``.
+    """
+    kind = region.get("kind")
+    lo, hi = region.get("lo"), region.get("hi")
+
+    def _mw_text(value):
+        return "%s kDa" % densitometry.roi._fmt_bound(value)
+
+    def _cm_text(value):
+        return "%s cm" % densitometry.roi._fmt_bound(value)
+
+    if kind == "mw":
+        # top boundary (small y) is the high-MW side; bottom boundary is the low-MW side
+        top = _mw_text(hi) if hi is not None else None
+        bottom = _mw_text(lo) if lo is not None else None
+        return top, bottom
+    if kind == "y":
+        top = _cm_text(lo) if lo is not None else None
+        bottom = _cm_text(hi) if hi is not None else None
+        return top, bottom
+    if kind == "rf":
+        top = "Rf %s" % densitometry.roi._fmt_bound(lo) if lo is not None else None
+        bottom = "Rf %s" % densitometry.roi._fmt_bound(hi) if hi is not None else None
+        return top, bottom
+    return None, None
+
+
+def _roi_regions_match(a, b):
+    """Two stored windows [y0, y1] agree within ROI_WINDOW_FUZZ."""
+    try:
+        return (abs(float(a[0]) - float(b[0])) <= ROI_WINDOW_FUZZ
+                and abs(float(a[1]) - float(b[1])) <= ROI_WINDOW_FUZZ)
+    except (TypeError, ValueError, IndexError):
+        return False
+
+
+def _roi_flank_cm(dens):
+    """The flank width the integral uses: dens.params.flank_cm (default FLANK_CM)."""
+    params = dens.get("params") if isinstance(dens.get("params"), dict) else {}
+    try:
+        value = float(params.get("flank_cm"))
+    except (TypeError, ValueError):
+        value = densitometry.FLANK_CM
+    return value if value > 0.0 else densitometry.FLANK_CM
+
+
+def _roi_window_for(dens, lane, y0, y1, flank_cm):
+    """`measure_roi_lane` for one lane over [y0, y1], reusing a matching stored `lane["roi"]`."""
+    stored = lane.get("roi")
+    if isinstance(stored, dict) and _roi_regions_match(stored.get("window_flank") or [], (y0, y1)):
+        return stored
+    return densitometry.measure_roi_lane(lane, y0, y1, flank_cm)
+
+
+def _roi_trace(lane, lane_no, roi_result, y0, y1, x_min, x_max):
+    """The continuous ``ink_roi = ramp(y) - gray`` trace of one lane across the panel x range.
+
+    The ramp is the ROI window's own flank ramp (`roi_result["ramp"]`); the trace runs over the
+    whole local panel (not just [y0, y1]) so adjacent bands stay visible for visual QC.  All
+    detected bands in view are marked: ``dots_in`` are solid (inside [y0, y1]), ``dots_out``
+    are hollow/muted (in view, outside the window).  Returns the trace dict.
+    """
+    prof = lane["profile"]
+    ys = [float(v) for v in prof["y_cm"]]
+    gray = [float(v) for v in prof["gray"]]
+    ramp = roi_result.get("ramp") if isinstance(roi_result.get("ramp"), dict) else {}
+    if not ramp:
+        ramp = {"left": [y0, 0.0], "right": [y1, 0.0], "source": "global"}
+    rows = [k for k, y in enumerate(ys) if x_min - 1e-9 <= y <= x_max + 1e-9]
+    if len(rows) < 2:                                  # a window outside the profile: nearest rows
+        centre = 0.5 * (y0 + y1)
+        rows = sorted(sorted(range(len(ys)), key=lambda k: abs(ys[k] - centre))[:2])
+    rows = sorted(rows, key=lambda k: ys[k])
+    xs = [ys[k] for k in rows]
+    ink = [densitometry._ramp_at(ramp, ys[k]) - gray[k] for k in rows]
+    dots_in, dots_out = [], []
+    for idx, band in _bands(lane):
+        try:
+            yb = float(band.get("y_cm"))
+        except (TypeError, ValueError):
+            continue
+        if not (x_min - 1e-9 <= yb <= x_max + 1e-9):
+            continue
+        k = min(range(len(ys)), key=lambda j: abs(ys[j] - yb))
+        point = (ys[k], densitometry._ramp_at(ramp, ys[k]) - gray[k])
+        if y0 - 1e-9 <= yb <= y1 + 1e-9:
+            dots_in.append(point)
+        else:
+            dots_out.append(point)
+    # The flank baseline itself (the ramp the ROI integral subtracts): the trace above is
+    # `ramp(y) - gray`, so raw - ramp is that same trace relative to zero.  It is a straight
+    # line between its two flank endpoints, drawn over the window's span so a sloped flank
+    # baseline is visible as a slope (not a horizontal zero line).
+    try:
+        (yl, gl), (yr, gr) = ramp["left"], ramp["right"]
+        yl, gl, yr, gr = float(yl), float(gl), float(yr), float(gr)
+    except (KeyError, TypeError, ValueError):
+        yl = yr = y0
+        gl = gr = 0.0
+    notes = [_safe_ascii(n, 48)
+             for n in (roi_result.get("notes") or []) if isinstance(n, str) and n.strip()]
+    return {
+        "lane": lane_no, "band": "roi",
+        "window": (y0, y1), "x": xs, "ink": ink,
+        "peak": None,                       # no single local peak: the window edges are marked
+        "dots_in": dots_in, "dots_out": dots_out,
+        "flank_line": [((yl, gl), (yr, gr))] if yr > yl else [],
+        "area": float(roi_result.get("area_flank") or 0.0),
+        "mw": None,
+        "clipped": bool(roi_result.get("clipped")),
+        "flat_top": bool(roi_result.get("flat_top")),
+        "notes": notes, "baseline": "flank",
+        "deconv": None,
+        "bands_in_roi": list(roi_result.get("bands_in_roi") or []),
+        "peaks_area": float(roi_result.get("peaks_area") or 0.0),
+        "diff_pct": roi_result.get("diff_pct"),
+        "roi": True,
+    }
+
+
 # ---------------------------------------------------------------- group normalisation
 
 
@@ -265,9 +451,20 @@ def _blank_band(dens, lane, lane_no, measured, baseline):
 
 
 def _pick_band(lane, lane_no, band_index, baseline, group_name):
-    """Resolve ``None`` to the strongest flank band; validate an explicit index."""
+    """Resolve ``None`` to the strongest flank band; validate an explicit index.
+
+    In ROI mode (``roi_active``) ``None`` keeps the lane's own ROI trace (it needs no local
+    band), and the explicit ``"roi"`` token asks for the same continuous trace (§5.2).
+    """
     bands = _bands(lane)
+    if isinstance(band_index, str):
+        if band_index.strip().lower() == "roi":
+            return None, None
+        raise ValueError("group %r 的带号必须是整数、2+3 这种多带和或 roi（收到 %r）"
+                         % (group_name, band_index))
     if not bands:
+        if band_index is None:
+            return None, None                # ROI mode: a lane without bands still has a trace
         raise ValueError("group %r 的泳道 %d 没有带，不能画局部峰" % (group_name, lane_no))
     if band_index is None:
         key = "area_" + baseline
@@ -297,11 +494,14 @@ def _pick_band(lane, lane_no, band_index, baseline, group_name):
                         ", ".join(str(i) for i, _b in bands) or "无"))
 
 
-def _normalize_groups(dens, groups, baseline, lanes):
+def _normalize_groups(dens, groups, baseline, lanes, roi_active=False):
     """Validate `groups` / `lanes` into ordered tile specifications.
 
     Each group is ``(english_name, [(lane_no, band_index_or_None), ...])``.  Members are
     resolved and validated against the report; duplicate members inside one group are rejected.
+    With ``roi_active`` (ROI mode, §5.2) a member band may be ``None`` or ``"roi"`` even on a
+    lane with no detected bands: it draws that lane's continuous ROI trace.  A lane tile in ROI
+    mode holds one member per lane (or one per explicitly listed band) — never "no bands".
     """
     if groups is not None and lanes is not None:
         raise ValueError("lanes 与 groups 不能同时使用（groups 自己指定泳道和带）")
@@ -311,8 +511,13 @@ def _normalize_groups(dens, groups, baseline, lanes):
         tiles = []
         for no, lane in selected:
             bands = _bands(lane)
-            members = [{"lane": no, "lane_dict": lane, "band": band, "index": idx}
-                       for idx, band in bands]
+            if roi_active:
+                members = [{"lane": no, "lane_dict": lane, "band": band, "index": idx}
+                           for idx, band in bands] or [
+                    {"lane": no, "lane_dict": lane, "band": None, "index": None}]
+            else:
+                members = [{"lane": no, "lane_dict": lane, "band": band, "index": idx}
+                           for idx, band in bands]
             tiles.append({"kind": "lane", "name": None, "lane": no,
                           "lane_dict": lane, "members": members})
         return tiles
@@ -359,7 +564,15 @@ def _normalize_groups(dens, groups, baseline, lanes):
             if lane is None:
                 raise ValueError("group %r 要求泳道 %d，但 dens 只有 %s"
                                  % (name, lane_no, ", ".join(str(n) for n in by_no) or "无"))
-            if raw_band is None and not _bands(lane):
+            roi_token = isinstance(raw_band, str) and raw_band.strip().lower() == "roi"
+            if roi_active and (raw_band is None or roi_token):
+                # ROI mode: any lane is a valid member — its own continuous ROI trace is the
+                # trace; a lane with no detected band is not a "blank" in the false sense.
+                idx, band, blank = None, None, False
+            elif roi_token:
+                raise ValueError("group %r 的 :roi 只在 ROI 模式下可用（先带区间旗标或 dens.roi）"
+                                 % (name,))
+            elif raw_band is None and not _bands(lane):
                 # A blank standard lane (§4.5): no detected band and no band selector.  It is a
                 # real member — its own profile is integrated inside the window its measured
                 # peers in this group provide — so the virtual band is filled in after the loop.
@@ -369,13 +582,15 @@ def _normalize_groups(dens, groups, baseline, lanes):
                 blank = False
             key = (lane_no, idx)
             if key in seen:
+                if roi_active:
+                    raise ValueError("group %r 重复选择了泳道 %d 的 ROI 轨迹" % (name, lane_no))
                 if blank:
                     raise ValueError("group %r 重复选择了泳道 %d 的空白标准道" % (name, lane_no))
                 raise ValueError("group %r 重复选择了泳道 %d 的带 %d" % (name, lane_no, idx))
             seen.add(key)
             members.append({"lane": lane_no, "lane_dict": lane, "band": band,
                             "index": idx, "concentration": conc, "blank": blank})
-        if all(m["blank"] for m in members):
+        if not roi_active and all(m["blank"] for m in members):
             raise ValueError("group %r 的成员全是空白标准道（没有检出带），没有可画的峰" % name)
         measured = [m for m in members if not m["blank"]]
         for member in members:
@@ -450,7 +665,34 @@ def _trace_for(lane, lane_no, band, idx, baseline, x_min, x_max, domain=None):
         # §4.5: a band measured with split="gaussian" carries its fitted component; single-lane
         # tiles overlay it, grouped overlays stay untouched.
         "deconv": band.get("deconv") if isinstance(band.get("deconv"), dict) else None,
+        "flank_line": _flank_line(band, w0, w1),
     }
+
+
+def _flank_line(band, w0, w1):
+    """The band's flank ramp as a sloped baseline segment across its window, if it has one.
+
+    The trace is `ramp(y) - gray`; the ramp itself (flank gray level at the window edges) is
+    what the integral subtracts.  Drawn as a thin segment over the window it makes a sloped
+    flank baseline visible — a flat ramp is horizontal, a rising one shows its slope.
+    """
+    ramp = band.get("ramp") if isinstance(band, dict) else None
+    if not isinstance(ramp, dict):
+        return []
+    try:
+        (yl, gl), (yr, gr) = ramp["left"], ramp["right"]
+        yl, gl, yr, gr = float(yl), float(gl), float(yr), float(gr)
+    except (KeyError, TypeError, ValueError):
+        return []
+    if not (math.isfinite(yl) and math.isfinite(yr) and math.isfinite(gl) and math.isfinite(gr)):
+        return []
+    if yr <= yl:
+        return [((w0, gl), (w1, gl))]
+    lo = max(min(w0, w1), yl)
+    hi = min(max(w0, w1), yr)
+    if hi <= lo:
+        lo, hi = yl, yr
+    return [((lo, densitometry._ramp_at(ramp, lo)), (hi, densitometry._ramp_at(ramp, hi)))]
 
 
 def _lane_color_map(lane_numbers):
@@ -516,8 +758,54 @@ def _fmt_conc(value):
     return _trim_num(text)
 
 
-def _band_legend_row(member, display, baseline):
+def _roi_legend_row(member, display, baseline, roi_label):
+    """One ROI legend row (all ASCII): lane, label, [conc], ROI area, peaks (d%), flags.
+
+    A member with no band inside the window and mass 0 is a blank standard lane: its label
+    reads ``(blank)`` and the peaks cell is ``(blank)``.
+    """
+    lane_no = int(member["lane"])
+    trace = member["traces"][baseline]
+    is_blank = member.get("blank") or (not trace.get("bands_in_roi")
+                                       and member.get("concentration") == 0.0)
+    if is_blank:
+        label = "(blank)"
+        peaks_text = "(blank)"
+    elif display and display != "Lane %d" % lane_no:
+        label = display
+        peaks_text = "-"
+    else:
+        label = "Lane %d" % lane_no
+        peaks_text = "-"
+    area_text = "%.1f" % float(trace.get("area") or 0.0)
+    flags = []
+    if trace.get("flat_top"):
+        flags.append("flat")
+    if trace.get("clipped"):
+        flags.append("clip")
+    if not is_blank:
+        peaks_area = float(trace.get("peaks_area") or 0.0)
+        diff_pct = trace.get("diff_pct")
+        if diff_pct is None:
+            peaks_text = "%.1f (-)" % peaks_area
+        else:
+            peaks_text = "%.1f (%+.1f%%)" % (peaks_area, float(diff_pct))
+    conc_text = _fmt_conc(member.get("concentration"))
+    # `lane.roi`: the member's band key within the window (`1+2`, or `roi` when empty)
+    in_roi = trace.get("bands_in_roi") or []
+    lane_band = "%d.%s" % (lane_no, ("+".join(str(i) for i in in_roi) if in_roi else "roi"))
+    text = "%s  %s  %s  %s  %s  %s" % (lane_band, label, conc_text, area_text, peaks_text,
+                                      ",".join(flags))
+    return {"lane_band": lane_band, "label": label, "conc": conc_text,
+            "mw": peaks_text, "area": area_text, "flags": ",".join(flags), "text": text,
+            "color": member.get("color"), "linestyle": member.get("linestyle"),
+            "roi": True, "peaks": peaks_text, "roi_label": roi_label}
+
+
+def _band_legend_row(member, display, baseline, roi_label=None):
     """One compact legend-table row: lane.band, label, MW, flank area, flags."""
+    if roi_label is not None:
+        return _roi_legend_row(member, display, baseline, roi_label)
     lane_no = int(member["lane"])
     index = member.get("index")
     lane_band = str(lane_no) if index is None else "%d.%d" % (lane_no, int(index))
@@ -580,18 +868,45 @@ def _tile_subtitle(tile, baseline):
         count = len(tile["members"])
         text = "%d band%s" % (count, "" if count == 1 else "s") if count else "no bands"
     text += " · baseline flank"
+    if isinstance(tile.get("roi"), dict):
+        text += " · ROI %s" % tile["roi"]["label"]
     return text
 
 
-def band_layout(dens, baseline="flank", lanes=None, cols=2, width=1120, groups=None):
+def band_layout(dens, baseline="flank", lanes=None, cols=2, width=1120, groups=None, *,
+                roi=None):
     """Geometry and trace data for plot-bands.
 
     Returns a dict with the canvas size, one entry per *tile* (a lane or a named group), the
     pixel box of the tile's flank sub-panel and the extracted local traces.  A tile contains
     exactly one plot (flank is the only baseline since ep-30o).
+
+    ``roi`` (§5.1): ``None`` inherits ``dens["roi"]``; ``False`` forces the classic per-band
+    view; a region dict switches every tile to the continuous ROI trace over the resolved
+    ``[y0, y1]`` window.
     """
     cols, width = _check_options(baseline, cols, width)
-    tiles = _normalize_groups(dens, groups, baseline, lanes)
+    region = _region_active_roi(dens, roi)
+    roi_active = region is not None
+    roi_win = None
+    roi_span = None
+    if roi_active:
+        win = _region_window(dens, region)
+        roi_win = win
+        y0, y1 = win
+        context = max(0.20, min(0.45, 0.25 * (y1 - y0)))
+        roi_span = (y0 - context, y1 + context)
+        top_label, bottom_label = _roi_span_ends(region)
+        if top_label is None:
+            top_label = densitometry.roi._fmt_bound(y0) + " cm"
+        if bottom_label is None:
+            bottom_label = densitometry.roi._fmt_bound(y1) + " cm"
+        roi_span = {"window": (y0, y1), "context": context, "clip": roi_span,
+                    "labels": (_safe_ascii(top_label, 24),
+                               _safe_ascii(bottom_label, 24)),
+                    "label": _safe_ascii(region.get("label") or "", 40),
+                    "mode": region.get("mode")}
+    tiles = _normalize_groups(dens, groups, baseline, lanes, roi_active=roi_active)
     n_tiles = len(tiles)
     rows = (n_tiles + cols - 1) // cols
 
@@ -609,9 +924,21 @@ def band_layout(dens, baseline="flank", lanes=None, cols=2, width=1120, groups=N
             if m["lane"] not in all_lane_numbers:
                 all_lane_numbers.append(m["lane"])
     colors = _lane_color_map(all_lane_numbers)
+    flank_cm = _roi_flank_cm(dens) if roi_active else None
 
     def _tile_x_range(tile):
         """Local x limits: union of this tile's band contexts, no full profile."""
+        if roi_active:
+            # §5.2: [y0 - ctx, y1 + ctx] clamped to the tile's lane profile span, so adjacent
+            # non-target bands and the dye front outside the window stay visible for visual QC.
+            ys = []
+            for member in tile["members"]:
+                ys.extend(float(v) for v in member["lane_dict"]["profile"]["y_cm"])
+            lo, hi = (min(ys), max(ys)) if ys else roi_span["clip"]
+            a, b = max(lo, roi_span["clip"][0]), min(hi, roi_span["clip"][1])
+            if b <= a:                           # window outside every profile: show the window
+                a, b = roi_span["clip"]
+            return (a, b)
         xs = []
         for member in tile["members"]:
             xs.extend(_context_span(member["band"], member["lane"], baseline))
@@ -627,6 +954,8 @@ def band_layout(dens, baseline="flank", lanes=None, cols=2, width=1120, groups=N
 
     for tile in tiles:
         tile["x_range"] = _tile_x_range(tile)
+        if roi_active:
+            tile["roi"] = roi_span
     x_range = (min(t["x_range"][0] for t in tiles), max(t["x_range"][1] for t in tiles))
 
     # resolve members and traces before fixing the y range
@@ -645,16 +974,21 @@ def band_layout(dens, baseline="flank", lanes=None, cols=2, width=1120, groups=N
             lane_seen[lane_no] = busy + 1
             m["linestyle"] = ("-", "--", "-.", ":")[busy % 4]
             m["traces"] = {}
-            if tile.get("kind") == "group":
+            if roi_active:
+                roi_result = _roi_window_for(dens, lane, roi_win[0], roi_win[1], flank_cm)
+                tr = _roi_trace(lane, lane_no, roi_result, roi_win[0], roi_win[1],
+                                tile["x_range"][0], tile["x_range"][1])
+            elif tile.get("kind") == "group":
                 # Every member shares the tile-local x domain so no trace is cut short.
                 trace_domain = tile["x_range"]
+                tr = _trace_for(lane, lane_no, m["band"], m["index"], baseline,
+                                tile["x_range"][0], tile["x_range"][1], domain=trace_domain)
             else:
                 # Per member, not per band window: the trace does not wander through this
                 # lane's other bands.
                 span = _context_span(m["band"], lane_no, baseline)
-                trace_domain = span
-            tr = _trace_for(lane, lane_no, m["band"], m["index"], baseline,
-                            tile["x_range"][0], tile["x_range"][1], domain=trace_domain)
+                tr = _trace_for(lane, lane_no, m["band"], m["index"], baseline,
+                                tile["x_range"][0], tile["x_range"][1], domain=span)
             tr["color"] = m["color"]
             tr["linestyle"] = m["linestyle"]
             m["traces"][baseline] = tr
@@ -683,6 +1017,7 @@ def band_layout(dens, baseline="flank", lanes=None, cols=2, width=1120, groups=N
 
     plot_x0 = MARGIN + GUTTER
     plot_x1 = MARGIN + tile_w - RIGHT_PAD
+    roi_label = roi_span["label"] if roi_active else None
     for k, tile in enumerate(tiles):
         col, row = k % cols, k // cols
         cx = MARGIN + col * (tile_w + COL_GAP)
@@ -691,6 +1026,8 @@ def band_layout(dens, baseline="flank", lanes=None, cols=2, width=1120, groups=N
         tile["title"] = (tile["name"] if tile["kind"] == "group"
                          else _lane_header(tile["lane_dict"], _display_label(
                              tile["lane_dict"].get("label"))))
+        if roi_active:
+            tile["title"] += "  ·  ROI %s" % roi_label
         tile["subtitle"] = ""
         tile["legend_box"] = (cx + 4.0,
                               cy + TILE_HEADER_H + n_plots * sub_h
@@ -704,8 +1041,10 @@ def band_layout(dens, baseline="flank", lanes=None, cols=2, width=1120, groups=N
         plot = {"baseline": baseline, "box": box, "axes": axes,
                 "title": baseline, "x_range": tile["x_range"],
                 "traces": [m["traces"][baseline] for m in tile["members"]]}
+        if roi_active:
+            plot["roi"] = roi_span
         tile["plots"].append(plot)
-        tile["legend_rows"] = [_band_legend_row(m, m["display"], baseline)
+        tile["legend_rows"] = [_band_legend_row(m, m["display"], baseline, roi_label)
                                for m in tile["members"]]
         # Both names carry the SAME dict rows: _draw_band_legend reads row["color"] /
         # row["linestyle"]; `legend_text` is the flat-string view for callers that want text.
@@ -730,6 +1069,8 @@ def band_layout(dens, baseline="flank", lanes=None, cols=2, width=1120, groups=N
         "x_range": x_range, "y_range": y_range,
         "lane_order": [m["lane"] for tile in tiles for m in tile["members"]],
         "title": title, "params_line": params_line, "legend": legend,
+        "roi": roi_span if roi_active else None,
+        "roi_region": region,
         "font": _font(),
     }
 
@@ -804,6 +1145,25 @@ def _draw_gaussian_component(ax, tr, color, x_range):
     ax.plot(gx, gy, color=color, linewidth=1.15, linestyle=(0, (4, 2)), alpha=0.95, zorder=3.4)
 
 
+def _draw_roi_overlay(ax, geo, roi):
+    """The once-per-panel ROI backdrop: translucent span over [y0, y1] plus boundary rules.
+
+    Drawn in every tile (lane or group): the span shading marks the integrated window from zero
+    to the trace; the dashed rules mark its exact edges with compact ASCII edge labels at the
+    top of the panel (the white label plate keeps them readable over traces).
+    """
+    y0, y1 = roi["window"]
+    ax.axvspan(y0, y1, color=_mcolor(FLANK_RGB), alpha=0.08, zorder=1.1, linewidth=0)
+    for boundary, label, align in ((y0, roi["labels"][0], "left"),
+                                   (y1, roi["labels"][1], "right")):
+        ax.axvline(boundary, color=_mcolor(FLANK_RGB), linestyle="--", linewidth=1.1,
+                   alpha=0.85, zorder=2.6)
+        ax.text(boundary, 0.985, " %s " % label, transform=ax.get_xaxis_transform(),
+                ha=align, va="top", color=_mcolor(TEXT_RGB),
+                fontproperties=_font_prop(TRACE_TICK_FONT, geo["font"]), zorder=7,
+                bbox={"facecolor": "white", "edgecolor": "none", "alpha": 0.78, "pad": 0.6})
+
+
 def _draw_band_plot(fig, geo, tile, plot, show_y_label, show_x_label):
     """Draw one tile's flank sub-panel.
 
@@ -812,6 +1172,10 @@ def _draw_band_plot(fig, geo, tile, plot, show_y_label, show_x_label):
     same-colour integration endpoint ticks and zero line.  Coolwarm's midpoint is nearly
     white, so grouped lines/ticks get a thin dark backing stroke; the actual colormap colour
     stays on top and the table swatch uses the same colour.
+
+    ROI mode (§5.2) replaces the per-band fill/dots/ticks with one span + dashed boundary
+    rules per panel, the continuous ``ink_roi`` trace (filled inside [y0, y1] on lane tiles),
+    and solid/hollow band dots inside/outside the window.
     """
     ax = fig.add_axes(_fig_rect(plot["box"], geo["width"], geo["height"]))
     ax.set_xlim(plot["x_range"])
@@ -824,6 +1188,57 @@ def _draw_band_plot(fig, geo, tile, plot, show_y_label, show_x_label):
             bbox={"facecolor": "white", "edgecolor": "none", "alpha": 0.68, "pad": 1.0})
     ax.axhline(0.0, color=_mcolor(ZERO_RGB), linewidth=1.0, zorder=1.4)
     grouped = tile.get("kind") == "group"
+    roi = plot.get("roi")
+    if isinstance(roi, dict):
+        _draw_roi_overlay(ax, geo, roi)
+        w0, w1 = roi["window"]
+        for tr in plot["traces"]:
+            color = _mcolor(tr["color"])
+            xs, ys = tr["x"], tr["ink"]
+            if not grouped:
+                inside = [(w0 - 1e-9 <= x <= w1 + 1e-9) for x in xs]
+                ax.fill_between(xs, 0.0, ys,
+                                where=[inside[k] and v >= 0.0 for k, v in enumerate(ys)],
+                                interpolate=True, color=color, alpha=0.26, linewidth=0,
+                                zorder=1.8)
+                ax.fill_between(xs, 0.0, ys,
+                                where=[inside[k] and v < 0.0 for k, v in enumerate(ys)],
+                                interpolate=True, color=color, alpha=0.12, linewidth=0,
+                                zorder=1.7)
+            if grouped:
+                ax.plot(xs, ys, color=_mcolor((38, 38, 38)), linewidth=3.5,
+                        alpha=0.42, linestyle=tr["linestyle"], solid_capstyle="round",
+                        zorder=2.9)
+            ax.plot(xs, ys, color=color, linewidth=1.7, linestyle=tr["linestyle"],
+                    solid_capstyle="round", zorder=3)
+            for (ax0, ay0), (ax1, ay1) in tr.get("flank_line") or []:
+                ax.plot([ax0, ax1], [ay0, ay1], color=_mcolor(FLANK_RGB),
+                        linewidth=1.3, linestyle=(0, (4, 2)), alpha=0.9, zorder=2.2)
+            for px, py in tr.get("dots_in") or []:
+                ax.plot([px], [py], marker="o", markersize=4.5, color=color,
+                        markeredgecolor=_mcolor((42, 42, 42)) if grouped else "white",
+                        markeredgewidth=0.9 if grouped else 0.7, zorder=4)
+            for px, py in tr.get("dots_out") or []:
+                ax.plot([px], [py], marker="o", markersize=4.2,
+                        markerfacecolor="none", markeredgecolor=_mcolor(MUTED_RGB),
+                        markeredgewidth=0.9, alpha=0.85, zorder=4)
+        # tick sets: always include zero in the y ticks.
+        yticks = sorted(set([0.0] + [v for v in _ticks(geo["y_range"][0], geo["y_range"][1], 4)]))
+        yticks = [v for v in yticks if geo["y_range"][0] - 1e-9 <= v <= geo["y_range"][1] + 1e-9]
+        ax.set_yticks(yticks)
+        ax.set_yticklabels([_eqnum(v, 0 if abs(v) >= 10 else 1) for v in yticks])
+        xticks = _ticks(plot["x_range"][0], plot["x_range"][1], 5)
+        ax.set_xticks(xticks)
+        if show_x_label:
+            ax.set_xticklabels([_eqnum(v, 2 if (plot["x_range"][1] - plot["x_range"][0]) < 10
+                                       else 1) for v in xticks])
+        else:
+            ax.tick_params(axis="x", labelbottom=False)
+        for label in ax.get_xticklabels() + ax.get_yticklabels():
+            label.set_fontproperties(_font_prop(TRACE_TICK_FONT, geo["font"]))
+            label.set_color(_mcolor(MUTED_RGB))
+        ax.set_xlim(plot["x_range"])
+        return
     if not grouped:
         # Peak clusters share one outer-flank ramp and split at the real valley (ep-adl.1): mark
         # the shared valley row with a faint vertical rule, once per boundary even though the two
@@ -864,6 +1279,9 @@ def _draw_band_plot(fig, geo, tile, plot, show_y_label, show_x_label):
                     zorder=2.9)
         ax.plot(xs, ys, color=color, linewidth=1.7, linestyle=tr["linestyle"],
                 solid_capstyle="round", zorder=3)
+        for (ax0, ay0), (ax1, ay1) in tr.get("flank_line") or []:
+            ax.plot([ax0, ax1], [ay0, ay1], color=_mcolor(FLANK_RGB),
+                    linewidth=1.3, linestyle=(0, (4, 2)), alpha=0.9, zorder=2.2)
         if not grouped:
             _draw_gaussian_component(ax, tr, color, plot["x_range"])
         tick_h = max(0.35, 0.035 * (geo["y_range"][1] - geo["y_range"][0]))
@@ -912,8 +1330,10 @@ def _draw_band_legend(fig, geo, tile, baseline="flank"):
                   linewidth=0.7, zorder=5)
     fig.add_artist(rule)
     rows = tile.get("legend_rows") or tile.get("legend_lines") or []
+    roi_mode = bool(rows) and all(isinstance(row, dict) and row.get("roi") for row in rows)
     if not rows:
-        _fig_text(fig, lx0 + 4.0, ly0 + LEGEND_PAD + 10.0, "no bands measured",
+        _fig_text(fig, lx0 + 4.0, ly0 + LEGEND_PAD + 10.0,
+                  "no ROI traces" if isinstance(tile.get("roi"), dict) else "no bands measured",
                   TRACE_TICK_FONT, MUTED_RGB, va="center", font=geo["font"])
         return
     width = max(1.0, lx1 - lx0)
@@ -924,6 +1344,14 @@ def _draw_band_legend(fig, geo, tile, baseline="flank"):
     x_mw = lx0 + (0.51 if has_conc else 0.50) * width
     x_area = lx0 + 0.69 * width
     x_flags = lx0 + 0.92 * width
+    if roi_mode:
+        # ROI table: lane, label, [conc], peaks (d%), ROI area, flags
+        x_lane = lx0 + 16.0
+        x_label = lx0 + (60.0 if has_conc else 74.0)
+        x_conc = lx0 + 0.27 * width
+        x_mw = lx0 + (0.40 if has_conc else 0.44) * width
+        x_area = lx0 + (0.68 if has_conc else 0.72) * width
+        x_flags = lx0 + 0.895 * width
     hy = ly0 + LEGEND_PAD + 10.0
     header_size = 16
     area_header = "area (gray·cm)"
@@ -933,10 +1361,20 @@ def _draw_band_legend(fig, geo, tile, baseline="flank"):
                     ("label", x_label, (x_conc if has_conc else x_mw) - x_label - 6.0)]
     if has_conc:
         header_cells.append(("conc", x_conc, x_mw - x_conc - 4.0))
-    header_cells.extend([
-        ("MW (kDa)", x_mw, x_area - x_mw - 4.0),
-        (area_header, x_area, x_flags - x_area - 4.0),
-        ("flags", x_flags, lx1 - x_flags)])
+    if roi_mode:
+        roi_header = "ROI area"
+        peaks_header = "peaks (d%)"
+        if _text_width(geo["font"], header_size, roi_header) > x_flags - x_area - 4.0:
+            roi_header = "ROI"
+        header_cells.extend([
+            (peaks_header, x_mw, x_area - x_mw - 4.0),
+            (roi_header, x_area, x_flags - x_area - 4.0),
+            ("flags", x_flags, lx1 - x_flags)])
+    else:
+        header_cells.extend([
+            ("MW (kDa)", x_mw, x_area - x_mw - 4.0),
+            (area_header, x_area, x_flags - x_area - 4.0),
+            ("flags", x_flags, lx1 - x_flags)])
     for text, x, clip in header_cells:
         _fig_text(fig, x, hy, text, header_size, MUTED_RGB, va="center",
                   font=geo["font"], clip_width=max(0.0, clip))
@@ -958,17 +1396,27 @@ def _draw_band_legend(fig, geo, tile, baseline="flank"):
         fig.add_artist(swatch)
         _fig_text(fig, x_lane, cy, row["lane_band"], TRACE_TICK_FONT, TEXT_RGB,
                   va="center", font=geo["font"])
-        _fig_text(fig, x_label, cy, row["label"], TRACE_TICK_FONT, TEXT_RGB,
-                  va="center", font=geo["font"],
-                  clip_width=max(0.0, (x_conc if has_conc else x_mw) - x_label - 8.0))
         if has_conc:
             _fig_text(fig, x_conc, cy, row["conc"], TRACE_TICK_FONT, TEXT_RGB,
                       va="center", font=geo["font"],
                       clip_width=max(0.0, x_mw - x_conc - 4.0))
-        _fig_text(fig, x_mw, cy, row["mw"], TRACE_TICK_FONT, TEXT_RGB,
-                  va="center", font=geo["font"], clip_width=max(0.0, x_area - x_mw - 6.0))
-        _fig_text(fig, x_area, cy, row["area"], TRACE_TICK_FONT, TEXT_RGB,
-                  va="center", font=geo["font"], clip_width=max(0.0, x_flags - x_area - 6.0))
+        if roi_mode:
+            label_right = (x_conc if has_conc else x_mw) - 8.0
+            _fig_text(fig, x_label, cy, row["label"], TRACE_TICK_FONT, TEXT_RGB,
+                      va="center", font=geo["font"],
+                      clip_width=max(0.0, label_right - x_label))
+            _fig_text(fig, x_mw, cy, row["peaks"], TRACE_TICK_FONT, TEXT_RGB,
+                      va="center", font=geo["font"], clip_width=max(0.0, x_area - x_mw - 6.0))
+            _fig_text(fig, x_area, cy, row["area"], TRACE_TICK_FONT, TEXT_RGB,
+                      va="center", font=geo["font"], clip_width=max(0.0, x_flags - x_area - 6.0))
+        else:
+            _fig_text(fig, x_label, cy, row["label"], TRACE_TICK_FONT, TEXT_RGB,
+                      va="center", font=geo["font"],
+                      clip_width=max(0.0, (x_conc if has_conc else x_mw) - x_label - 8.0))
+            _fig_text(fig, x_mw, cy, row["mw"], TRACE_TICK_FONT, TEXT_RGB,
+                      va="center", font=geo["font"], clip_width=max(0.0, x_area - x_mw - 6.0))
+            _fig_text(fig, x_area, cy, row["area"], TRACE_TICK_FONT, TEXT_RGB,
+                      va="center", font=geo["font"], clip_width=max(0.0, x_flags - x_area - 6.0))
         _fig_text(fig, x_flags, cy, row["flags"], TRACE_TICK_FONT, MUTED_RGB,
                   va="center", font=geo["font"], clip_width=max(0.0, lx1 - x_flags))
 
@@ -983,7 +1431,8 @@ def _draw_bands_title(fig, geo):
               va="top", font=geo["font"], clip_width=geo["width"] - 2 * MARGIN)
 
 
-def plot_bands(dens, out, baseline="flank", lanes=None, cols=2, width=1120, *, groups=None):
+def plot_bands(dens, out, baseline="flank", lanes=None, cols=2, width=1120, *, groups=None,
+               roi=None):
     """Render dens.json as local band-peak traces → (width, height).
 
     ``groups=None`` preserves the lane view: one tile per selected lane, all of that lane's
@@ -998,13 +1447,20 @@ def plot_bands(dens, out, baseline="flank", lanes=None, cols=2, width=1120, *, g
     the signed area shading.  ``baseline`` must be ``"flank"`` (the only baseline since
     ep-30o); ``--cols`` counts tiles.
 
+    ``roi`` (§5.1): ``None`` inherits ``dens["roi"]`` when the dens was measured with an
+    interval; ``False`` forces the classic per-band picture even when ``dens["roi"]`` exists
+    (``--no-roi``); a region dict (``parse_roi_flag`` / ``dens["roi"]`` / ``curve["region"]``)
+    draws the continuous ROI view over its resolved ``[y0, y1]`` window (§5.2).  In ROI mode
+    a member band may be ``None`` or ``"roi"`` on any lane, including one with no detected
+    bands.
+
     The returned tuple is the actual PNG size.  Output validation and the non-English lane
     warning follow the module docstring; no report file is read or written.
     """
     Figure, FigureCanvasAgg = _load_mpl()
     target = _check_out(out)
     geo = band_layout(dens, baseline=baseline, lanes=lanes, cols=cols, width=width,
-                      groups=groups)
+                      groups=groups, roi=roi)
     _warn_lane_labels(geo["tiles"])
     fig = Figure(figsize=(geo["width"] / float(DPI), geo["height"] / float(DPI)), dpi=DPI)
     FigureCanvasAgg(fig)

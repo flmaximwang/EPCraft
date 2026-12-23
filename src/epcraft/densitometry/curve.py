@@ -21,28 +21,39 @@ import math
 import re
 
 from .bands import _flank_levels, _ramp_at, _ramp_dict, area_of
-from .contracts import BASELINES, CURVE_KIND, FITS, FLANK_CM, FUZZ, VERSION
+from .contracts import (BASELINES, CURVE_KIND, FITS, FLANK_CM, FUZZ, REGION_MODES,
+                        ROI_DIFF_WARN_PCT, VERSION)
 from .values import _area_of, _num, _num_or_none, _runs
 from .layout import _dwidth, _fmt_eq, _fmt_fixed, _fmt_signed, _fmt_trim, _pad_left, _pad_right
+from .roi import (diagnostic_subset, inherit_dens_roi, measure_roi_lane, normalize_region,
+                  parse_roi_flag, region_for_output, region_diagnostic_note,
+                  resolve_region_window)
 
 def _parse_band_spec(text, label, token):
-    """One `LANE[:BAND]` band selector → `None` is the caller's job; here `1`, `'*'` or `'2+3'`.
+    """One `LANE[:BAND]` band selector → `None` is the caller's job; here `1`, `'*'`, `'2+3'`,
+    `'roi'` or `'peaks'`.
 
     `:1` is a single 1-based band index (an `int`, the stored form kept by every JSON schema);
     `:2+3` is a multi-band sum, stored canonically as a `'+'`-joined string of SORTED distinct
     positive indices (`3:3+2` and `3:2+3` both normalize to `'2+3'`); `:*` is the whole lane.
-    `label` names the option whose parser is calling (e.g. `--std`), `token` the offending entry.
+    ep-3jv adds the two region tokens `:roi` (continuous ROI integral of that lane) and `:peaks`
+    (auto-merge of the bands inside the ROI window); both are single tokens and are never mixed
+    with `+`/`*`.  `label` names the option whose parser is calling (e.g. `--std`), `token` the
+    offending entry.
 
     Every malformed selector is one RuntimeError in that parser's voice: an empty selector or an
-    empty `+` part (`1+`, `+2`, `1++2`), a non-integer / `<= 0` index, `*` mixed with `+`, and a
-    repeated index.
+    empty `+` part (`1+`, `+2`, `1++2`), a non-integer / `<= 0` index, `*` mixed with `+`, a
+    region token mixed with `+`/`*`, and a repeated index.
     """
     raw = str(text).strip()
     if not raw:
         raise RuntimeError("%s 里 %r 的冒号后面是空的（写带序号、* 或 2+3）" % (label, token))
     if raw == "*":
         return "*"
-    if "+" not in raw:
+    lowered = raw.lower()
+    if "+" not in raw and "*" not in raw:
+        if lowered in ("roi", "peaks"):
+            return lowered
         if not re.fullmatch(r"[0-9]+", raw):
             raise RuntimeError("%s 里带序号只能是 1、2 …、2+3 或 *：%r（那段是 %r）"
                                % (label, raw, token))
@@ -50,12 +61,18 @@ def _parse_band_spec(text, label, token):
         if value < 1:
             raise RuntimeError("%s 里带序号必须 ≥ 1：%r（那段是 %r）" % (label, raw, token))
         return value
+    if lowered in ("roi", "peaks"):
+        raise RuntimeError("%s 里 %s 不能和 + 或 * 混用：%r（%s 是单独一个 token）"
+                           % (label, lowered, raw, lowered))
     if "*" in raw:
         raise RuntimeError("%s 里 * 不能和 + 混用：%r（整条泳道 * 与带序号和 2+3 二选一）"
                            % (label, raw))
     parts = raw.split("+")
     indices = []
     for part in parts:
+        if part.lower() in ("roi", "peaks"):
+            raise RuntimeError("%s 里 %s 不能和 + 混用：%r（%s 是单独一个 token）"
+                               % (label, part.lower(), raw, part.lower()))
         if not re.fullmatch(r"[0-9]+", part):
             raise RuntimeError("%s 里多带和的每一段都必须是正整数：%r（那段是 %r，"
                                "写成 2+3 这种）" % (label, raw, token))
@@ -149,6 +166,10 @@ def _band_indices(lane, lane_no, band):
     bands = lane.get("bands") or []
     if not isinstance(bands, list):
         raise RuntimeError("泳道 %d 的 bands 不是列表" % lane_no)
+    if isinstance(band, str) and band in ("roi", "peaks"):
+        raise RuntimeError("标准道泳道 %d 的 :%s 需要区间（--mw-range / --y-range / --rf-range，或 "
+                           "dens.json 由 measure 带区间生成；:%s 是单独 token，不能和带序号混用）"
+                           % (lane_no, band, band))
     if not bands:
         if band is None:
             raise RuntimeError("标准道泳道 %d 没有带（--std 写成 %d:*=质量 取整条泳道）"
@@ -487,8 +508,84 @@ def _not_monotonic(fit, what, value):
                         "看面积和标准点顺序）" % (fit, what, value))
 
 
+def _resolve_curve_region(dens, mode, region):
+    """Resolve the active region and the effective mode (§4.2 steps 1-4) → (region, mode).
+
+    An explicit `region` (a §2.4 dict, or raw text via `parse_roi_flag`) overrides `dens["roi"]`;
+    without one `dens.get("roi")` is inherited.  `mode` is one of REGION_MODES: "auto" → "roi"
+    when a region is active else "band"; "roi"/"peaks" need an active region (Chinese
+    RuntimeError otherwise); "band" ignores `dens["roi"]` entirely (region → None).
+    """
+    if mode not in REGION_MODES:
+        raise ValueError("--mode 只能是 auto、roi、peaks 或 band（收到 %r）" % (mode,))
+    if mode == "band":
+        return None, "band"
+    explicit = region
+    if isinstance(explicit, str):
+        explicit = parse_roi_flag(mw_range=explicit)  # a raw --mw-range text string
+    active = normalize_region(explicit) if explicit is not None else inherit_dens_roi(dens)
+    if mode == "auto":
+        return active, ("roi" if active is not None else "band")
+    if active is None:
+        raise RuntimeError("--mode %s 需要区间（--mw-range / --y-range / --rf-range，或 dens.json "
+                           "由 measure 带区间生成）" % mode)
+    return active, mode
+
+
+def _gel_window(dens, region):
+    """The gel-level window [y0, y1] from `dens` (§2.3): source.window, calibration and the
+    first lane's profile for the y-range clamp / rf fallback.  → (y0, y1) or None if no profile."""
+    lanes = dens.get("lanes") or []
+    prof = None
+    for lane in lanes:
+        if isinstance(lane, dict) and isinstance(lane.get("profile"), dict):
+            prof = lane["profile"]
+            break
+    source = dens.get("source") if isinstance(dens.get("source"), dict) else {}
+    calibration = source.get("calibration") if isinstance(source.get("calibration"), dict) else None
+    win = source.get("window")
+    try:
+        return resolve_region_window(region, calibration=calibration, window=win,
+                                     y=(prof.get("y_cm") if prof else None))
+    except RuntimeError as exc:
+        raise RuntimeError("curve：%s" % exc)
+
+
+def _roi_result(dens, lane, lane_no, y0, y1):
+    """`measure_roi_lane` for one dens lane at the gel-level window [y0, y1] (§3.1).
+
+    The flank width comes from `dens.params.flank_cm` (default FLANK_CM); the profile's own
+    `area_factor` (only on warped lanes) is applied through `measure_roi_lane`'s default.
+    """
+    flank_cm = float((dens.get("params") or {}).get("flank_cm") or FLANK_CM)
+    return measure_roi_lane(lane, y0, y1, flank_cm)
+
+
+def _peaks_key(bands_in_roi):
+    """`bands_in_roi` → the stored band key: `int` for one band, canonical `'1+2+3'` for several."""
+    if len(bands_in_roi) == 1:
+        return int(bands_in_roi[0])
+    return "+".join(str(i) for i in bands_in_roi)
+
+
+def _peaks_key_checked(bands_in_roi, lane_no, mass):
+    """Active `:peaks` key for one standard lane, or None for a legal blank standard lane.
+
+    `bands_in_roi == []`: a blank standard lane (mass 0, no detected band inside the ROI
+    window) returns None and takes the ROI-window integral path (§4.2: the blank standard's
+    `bands_in_roi == []` special path); any other lane is refused (Chinese RuntimeError
+    pointing at --mode roi).
+    """
+    if bands_in_roi:
+        return _peaks_key(bands_in_roi)
+    if mass == 0.0:
+        return None
+    raise RuntimeError("curve：泳道 %d 的区间内没有检出条带，--mode peaks 无法合并；请改 --mode roi 做"
+                       "连续积分" % lane_no)
+
+
 def build_curve(dens, std, unit="ug", fit="linear", baseline="flank", drop=(),
-                *, dens_path="", std_text=""):
+                *, dens_path="", std_text="", mode="auto", region=None):
     """dens.json + standard lanes → curve.json (§4.5).  Pure: no I/O, no rounding before the math.
 
     `std` = the list from `parse_std`; `drop` = lanes to keep with `used: false` (point level:
@@ -497,8 +594,15 @@ def build_curve(dens, std, unit="ug", fit="linear", baseline="flank", drop=(),
     verbatim in `source` (ruling R6, passed by the CLI as the user typed them; a dens dict built in
     memory leaves them empty).
 
-    ValueError for a bad `fit` / `baseline` / `unit`; every data problem raises one Chinese
-    RuntimeError (marker lane, unknown lane, missing band, non-monotonic fit, …).
+    ep-3jv (`docs/specs/roi-quantification.md` §4.2): `mode` ∈ auto|roi|peaks|band and `region` (a
+    §2.4 dict from `parse_range` / `parse_roi_flag`, or None) switch the standard lanes to the
+    continuous ROI integral (`roi`) or the auto-merged peaks inside the window (`peaks`); an
+    explicit `region` overrides `dens["roi"]`, which is otherwise inherited.  In band mode (the
+    default when neither is present) `region` and `diagnostics` are not written at all — the
+    classic curve.json is byte-for-byte unchanged.
+
+    ValueError for a bad `fit` / `baseline` / `unit` / `mode`; every data problem raises one
+    Chinese RuntimeError (marker lane, unknown lane, missing band, non-monotonic fit, …).
     """
     if baseline not in BASELINES:
         raise ValueError("--baseline 只能是 flank（global 基线已移除；收到 %r）" % (baseline,))
@@ -506,6 +610,7 @@ def build_curve(dens, std, unit="ug", fit="linear", baseline="flank", drop=(),
         raise ValueError("--fit 只能是 linear、power 或 log-log（收到 %r）" % (fit,))
     if not isinstance(unit, str) or not unit.strip():
         raise ValueError("--unit 不能是空的（默认 ug）")
+    active_region, eff_mode = _resolve_curve_region(dens, mode, region)
 
     dropped = []
     for value in (drop or ()):
@@ -521,6 +626,8 @@ def build_curve(dens, std, unit="ug", fit="linear", baseline="flank", drop=(),
     if not isinstance(std, (list, tuple)) or not std:
         raise RuntimeError("curve：--std 是空的（没有标准道就没有曲线）")
     by_no = _curve_lanes(dens)
+    region_mode = eff_mode in ("roi", "peaks")
+    gel_window = _gel_window(dens, active_region) if region_mode else None
     entries, std_lanes, specs = [], set(), []
     for item in std:
         if not isinstance(item, (list, tuple)) or len(item) != 3:
@@ -552,44 +659,86 @@ def build_curve(dens, std, unit="ug", fit="linear", baseline="flank", drop=(),
         # the window its measured peers provide.  A lane that does show bands is not blank — a
         # band there would be a real peak carrying mass 0, which bends the line towards the origin.
         lane_bands = lane.get("bands")
-        if mass == 0.0 and lane_bands:
+        if mass == 0.0 and lane_bands and not region_mode:
+            # in region modes (roi/peaks) the blank rule is about the bands INSIDE the ROI
+            # window (`bands_in_roi == []`), checked below; any band in the lane is only refused
+            # for the classic band mode here.
             if not isinstance(lane_bands, list):
                 raise RuntimeError("泳道 %d 的 bands 不是列表" % no)
             raise RuntimeError("curve：泳道 %d 的质量是 0，但这条泳道检出了 %d 条带；质量 0 只能给"
                                "没有带的标准道（空白标准道），这条泳道要按普通标准道给质量"
                                % (no, len(lane_bands)))
-        blank = mass == 0.0 and band is None and not lane_bands
         specs.append({"lane": no, "band": band, "mass": mass,
-                      "lane_dict": lane, "blank": blank})
+                      "lane_dict": lane, "blank": False, "lane_bands": lane_bands})
         std_lanes.add(no)
 
-    # The blank lanes inherit the average window of the measured single-band standards, on the
-    # same baseline the curve is fitted on (their own peaks do not exist to walk).
-    windows = []
-    blank_nos = [s["lane"] for s in specs if s["blank"]]
-    if blank_nos:
+    # ep-3jv §4.2: the region modes first validate every lane's selector against the active
+    # window (a `:roi` / `:peaks` token is only legal with a region; `:peaks` needs bands inside
+    # the window), then compute each standard's volume there.
+    roi_results = {}
+    if region_mode:
         for spec in specs:
-            if spec["blank"] or spec["band"] == "*":
-                continue
-            for index in _band_indices(spec["lane_dict"], spec["lane"], spec["band"]):
-                src_band = spec["lane_dict"]["bands"][index - 1]
-                win = src_band.get("window_" + baseline) if isinstance(src_band, dict) else None
-                try:
-                    windows.append((float(win[0]), float(win[1])))
-                except (TypeError, ValueError, IndexError):
-                    raise RuntimeError("curve：标准道泳道 %d 的带 %d 没有 window_%s（dens.json 由 "
-                                       "measure 生成）" % (spec["lane"], index, baseline))
-        if not windows:
-            raise RuntimeError("curve：空白标准道（泳道 %s）需要至少一个非空白的单带标准道提供窗口；"
-                               "--std 里只有空白道或整道点" % _runs(blank_nos))
-
-    for spec in specs:
-        if spec["blank"]:
-            area = _blank_area(dens, spec["lane_dict"], spec["lane"], windows, baseline)
-        else:
-            area = _std_area(spec["lane_dict"], spec["lane"], spec["band"], baseline)
-        entries.append({"lane": spec["lane"], "band": spec["band"],
-                        "mass": spec["mass"], "volume": area})
+            no = spec["lane"]
+            lane = spec["lane_dict"]
+            result = _roi_result(dens, lane, no, gel_window[0], gel_window[1])
+            roi_results[no] = result
+            in_roi = result["bands_in_roi"]
+            if spec["mass"] == 0.0 and in_roi and spec["band"] in (None, "roi", "peaks"):
+                raise RuntimeError("curve：泳道 %d 的质量是 0，但这条泳道的区间内检出了 %d 条带；"
+                                   "质量 0 只能给区间内没有带的标准道（空白标准道），这条泳道"
+                                   "要按普通标准道给质量" % (no, len(in_roi)))
+            if spec["band"] == "roi":
+                # explicit :roi — the lane's continuous integral; a blank lane is allowed
+                spec["blank"] = False
+            elif spec["band"] == "peaks":
+                spec["band"] = _peaks_key_checked(in_roi, no, spec["mass"])
+                spec["blank"] = spec["band"] is None
+            elif spec["band"] is None:
+                if eff_mode == "roi":
+                    # bare entry: ROI continuous integral of that lane; a blank (mass 0, no
+                    # band in the ROI) is legal and integrated over the same [y0, y1] window
+                    spec["band"] = "roi"
+                else:  # peaks: bare selector auto-merges the bands inside the window
+                    key = _peaks_key_checked(in_roi, no, spec["mass"])
+                    spec["blank"] = key is None
+                    spec["band"] = key
+        for spec in specs:
+            if spec["band"] in ("roi", None):
+                area = roi_results[spec["lane"]]["area_flank"]
+            else:
+                area = _std_area(spec["lane_dict"], spec["lane"], spec["band"], baseline)
+            entries.append({"lane": spec["lane"], "band": spec["band"],
+                            "mass": spec["mass"], "volume": area})
+    else:
+        for spec in specs:
+            if spec["mass"] == 0.0 and spec["band"] is None and not spec["lane_bands"]:
+                spec["blank"] = True
+        # The blank lanes inherit the average window of the measured single-band standards, on the
+        # same baseline the curve is fitted on (their own peaks do not exist to walk).
+        windows = []
+        blank_nos = [s["lane"] for s in specs if s["blank"]]
+        if blank_nos:
+            for spec in specs:
+                if spec["blank"] or spec["band"] == "*":
+                    continue
+                for index in _band_indices(spec["lane_dict"], spec["lane"], spec["band"]):
+                    src_band = spec["lane_dict"]["bands"][index - 1]
+                    win = src_band.get("window_" + baseline) if isinstance(src_band, dict) else None
+                    try:
+                        windows.append((float(win[0]), float(win[1])))
+                    except (TypeError, ValueError, IndexError):
+                        raise RuntimeError("curve：标准道泳道 %d 的带 %d 没有 window_%s（dens.json 由 "
+                                           "measure 生成）" % (spec["lane"], index, baseline))
+            if not windows:
+                raise RuntimeError("curve：空白标准道（泳道 %s）需要至少一个非空白的单带标准道提供窗口；"
+                                   "--std 里只有空白道或整道点" % _runs(blank_nos))
+        for spec in specs:
+            if spec["blank"]:
+                area = _blank_area(dens, spec["lane_dict"], spec["lane"], windows, baseline)
+            else:
+                area = _std_area(spec["lane_dict"], spec["lane"], spec["band"], baseline)
+            entries.append({"lane": spec["lane"], "band": spec["band"],
+                            "mass": spec["mass"], "volume": area})
 
     unknown = [no for no in dropped if no not in std_lanes]
     if unknown:
@@ -738,7 +887,7 @@ def build_curve(dens, std, unit="ug", fit="linear", baseline="flank", drop=(),
             notes.append("泳道 %s 的重复 CV %.0f%% > 15%%"
                          % ("/".join(str(v) for v in shown["lanes"]), point["cv_pct"]))
 
-    return {
+    out = {
         "version": VERSION,
         "kind": CURVE_KIND,
         "unit": unit,
@@ -751,6 +900,36 @@ def build_curve(dens, std, unit="ug", fit="linear", baseline="flank", drop=(),
         "residuals": residuals,
         "notes": notes,
     }
+    if region_mode:
+        # ep-3jv §4.2: region + per-standard ROI-vs-peaks diagnostics; 15 % notes in `notes`.
+        # Only written when the effective mode is roi / peaks; band mode is byte-for-byte classic.
+        dropped_set = set(dropped)
+        diagnostics = []
+        for spec in specs:
+            no = spec["lane"]
+            result = roi_results[no]
+            diag = diagnostic_subset(no, result, window_cm=gel_window, mass=spec["mass"],
+                                     used=no not in dropped_set)
+            diagnostics.append(diag)
+            if diag["diff_pct"] is not None and abs(diag["diff_pct"]) >= ROI_DIFF_WARN_PCT \
+                    and result["area_flank"] > 0.0:
+                notes.append(region_diagnostic_note(no, result["area_flank"], result["peaks_area"],
+                                                    result["diff_area"], diag["diff_pct"]))
+        diagnostics.sort(key=lambda d: d["lane"])
+        out["region"] = region_for_output(active_region, y=gel_window_profile_y(dens),
+                                         window=(dens.get("source") or {}).get("window"),
+                                         calibration=(dens.get("source") or {}).get("calibration"),
+                                         mode=eff_mode)
+        out["diagnostics"] = diagnostics
+    return out
+
+
+def gel_window_profile_y(dens):
+    """The y_cm array of the first dens lane that has a profile (for the §2.3 window)."""
+    for lane in dens.get("lanes") or []:
+        if isinstance(lane, dict) and isinstance(lane.get("profile"), dict):
+            return lane["profile"].get("y_cm")
+    return None
 
 def format_curve(curve):
     """Terminal table (§5): the equation line, one line per point, then `  注：` lines.
@@ -808,10 +987,47 @@ def format_curve(curve):
     width_paren = max((_dwidth(r[2]) for r in rows), default=0)
     body_width = _dwidth("面积 ") + width_volume + width_paren
     lines = [head]
+    region = curve.get("region")
+    if isinstance(region, dict):
+        lines.append(_region_head_line(region))
     for mass_text, volume_text, paren, column in rows:
         body = "面积 " + _pad_left(volume_text, width_volume) + paren
         lines.append("  " + _pad_left(mass_text, width_mass) + "   " +
                      _pad_right(body, body_width) + "  " + column)
+    if isinstance(region, dict):
+        for diag in curve.get("diagnostics") or []:
+            if isinstance(diag, dict):
+                lines.append(_curve_diag_line(diag))
     for note in curve.get("notes") or []:
         lines.append("  注：%s" % note)
     return "\n".join(lines)
+
+
+def _region_head_line(region):
+    """`区间：MW >=40 kDa（ROI 连续积分）· 窗 0.15–2.85 cm` (§4.2 format_curve)."""
+    label = str(region.get("label") or "")
+    mode = region.get("mode")
+    mode_txt = "ROI 连续积分" if mode == "roi" else ("窗内检出峰自动合并" if mode == "peaks" else "")
+    win = region.get("window_cm")
+    text = "区间：%s" % label
+    if mode_txt:
+        text += "（%s）" % mode_txt
+    if isinstance(win, (list, tuple)) and len(win) == 2:
+        text += " · 窗 %s–%s cm" % (_fmt_trim(win[0], 4), _fmt_trim(win[1], 4))
+    return text
+
+
+def _curve_diag_line(diag):
+    """`诊断 泳道 2：ROI 123.4 vs 峰和 101.2 [3带]，Δ +22.2 / +18.0%` + 15 % flag (§4.2)."""
+    bands = diag.get("bands_in_roi") or []
+    text = ("诊断 泳道 %s：ROI %s vs 峰和 %s [%d带]"
+            % (diag.get("lane"), _fmt_trim(diag.get("roi_area"), 1),
+               _fmt_trim(diag.get("peaks_area"), 1), len(bands)))
+    pct = diag.get("diff_pct")
+    if pct is None:
+        text += "，Δ %s / —" % _fmt_signed(diag.get("diff_area"), 1)
+    else:
+        text += "，Δ %s / %s%%" % (_fmt_signed(diag.get("diff_area"), 1), _fmt_signed(pct, 1))
+        if abs(float(pct)) >= ROI_DIFF_WARN_PCT:
+            text += " [!] 漏峰/拖尾" if float(pct) > 0 else " [!] 核对边界/基线"
+    return text

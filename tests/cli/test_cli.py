@@ -746,13 +746,149 @@ def test_peak_margin_flags_and_config():
             raise AssertionError("边距 %r 没被拒绝" % (bad,))
 
 
+# ---------------------------------------------------------------- ROI interval flags (ep-3jv)
+
+def test_roi_interval_flags_and_mode():
+    """`--mw-range` / `--y-range` / `--rf-range` (mutually exclusive) + `--mode` + `--no-roi`.
+
+    The parser must accept each flag on measure / curve / quantify / plot-bands; a single
+    argparse group refuses two of them at once (exit 2, argparse error); `--mode` is limited
+    to auto/roi/peaks/band; `--no-roi` exists only on plot-bands and is in the same group as
+    the range flags; defaults are None / auto / False.
+    """
+    ap = gel_photo.build_parser(canvas=True)
+
+    def parse(argv):
+        return ap.parse_args(list(argv))
+
+    def rejected(argv, needle):
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err):
+            try:
+                parse(argv)
+            except SystemExit as exc:
+                assert exc.code == 2, (argv, exc.code)
+            else:
+                raise AssertionError("%r 应该被 argparse 拒绝" % (argv,))
+        assert needle in err.getvalue(), (argv, err.getvalue()[-200:])
+
+    # defaults: no range, mode auto, no_roi False
+    ns = parse(["dens", "measure", "r.mw.json"])
+    assert (ns.mw_range, ns.y_range, ns.rf_range) == (None, None, None)
+    ns = parse(["dens", "curve", "--dens", "d.dens.json", "--std", "2=1"])
+    assert (ns.mw_range, ns.y_range, ns.rf_range, ns.mode) == (None, None, None, "auto")
+    ns = parse(["dens", "quantify", "--dens", "d.dens.json", "--curve", "c.curve.json",
+                "--sample", "A=2"])
+    assert (ns.mw_range, ns.y_range, ns.rf_range, ns.mode) == (None, None, None, "auto")
+    ns = parse(["dens", "plot-bands", "--dens", "d.dens.json"])
+    assert (ns.mw_range, ns.y_range, ns.rf_range, ns.no_roi) == (None, None, None, False)
+
+    # each flag accepted verbatim on every command that takes the group
+    for argv, flag in (
+            (["dens", "measure", "r.mw.json"], "--mw-range"),
+            (["dens", "curve", "--dens", "d.json", "--std", "2=1"], "--mw-range"),
+            (["dens", "quantify", "--dens", "d.json", "--curve", "c.json", "--sample", "A=2"], "--mw-range"),
+            (["dens", "plot-bands", "--dens", "d.json"], "--mw-range")):
+        ns = parse(argv + [flag, "40:inf"])
+        assert ns.mw_range == "40:inf", argv
+        ns = parse(argv + ["--y-range", ":3.5"])
+        assert ns.y_range == ":3.5", argv
+        ns = parse(argv + ["--rf-range", "0.2:0.8"])
+        assert ns.rf_range == "0.2:0.8", argv
+
+    # --mode choices on curve / quantify
+    for cmd in (["dens", "curve", "--dens", "d.json", "--std", "2=1"],
+                ["dens", "quantify", "--dens", "d.json", "--curve", "c.json", "--sample", "A=2"]):
+        for mode in ("auto", "roi", "peaks", "band"):
+            assert parse(cmd + ["--mode", mode]).mode == mode, (cmd, mode)
+        rejected(cmd + ["--mode", "bogus"], "--mode")
+
+    # mutual exclusion: any two of the three flags are refused by argparse
+    for cmd in (["dens", "measure", "r.json"],
+                ["dens", "curve", "--dens", "d.json", "--std", "2=1"],
+                ["dens", "quantify", "--dens", "d.json", "--curve", "c.json", "--sample", "A=2"],
+                ["dens", "plot-bands", "--dens", "d.json"]):
+        rejected(cmd + ["--mw-range", "40:inf", "--y-range", ":3.5"], "not allowed with argument")
+        rejected(cmd + ["--y-range", ":3.5", "--rf-range", "0.2:0.8"], "not allowed with argument")
+        rejected(cmd + ["--mw-range", "40:inf", "--rf-range", "0.2:0.8"], "not allowed with argument")
+
+    # --no-roi exists only on plot-bands and excludes the range flags
+    assert parse(["dens", "plot-bands", "--dens", "d.json", "--no-roi"]).no_roi is True
+    rejected(["dens", "plot-bands", "--dens", "d.json", "--mw-range", "40:inf", "--no-roi"],
+             "not allowed with argument")
+    for cmd in (["dens", "measure", "r.json"],
+                ["dens", "curve", "--dens", "d.json", "--std", "2=1"],
+                ["dens", "quantify", "--dens", "d.json", "--curve", "c.json", "--sample", "A=2"]):
+        assert not hasattr(parse(cmd), "no_roi"), "只有 plot-bands 有 --no-roi"
+
+    # the error boundary: a bad range flag value (parse-time OK, parse_range-time Chinese error)
+    # reaches the one-line `[!] …` handler with exit 2 on measure / curve / quantify
+    from ..densitometry import test_densitometry
+    with tempfile.TemporaryDirectory() as td:
+        rep = test_densitometry._synthetic_report([
+            {"label": "S1", "bands": [(3.0, 30.0, 0.03)]},
+            {"label": "S2", "bands": [(3.0, 60.0, 0.03)]},
+            {"label": "Sample", "bands": [(3.0, 45.0, 0.03)]},
+        ])
+        report = os.path.join(td, "fig.mw.json")
+        test_densitometry.densitometry.write_json(rep, report)
+        rc, _o, err = _run(["dens", "measure", report, "--mw-range", "0:inf"])
+        assert rc == 2 and err.startswith("[!] ") and "两端都开放" in err, (rc, err)
+        assert "\n" not in err.rstrip("\n"), err
+        dens = os.path.join(td, "fig.dens.json")
+        rc, _o, err = _run(["dens", "measure", report])
+        assert rc == 0 and os.path.isfile(dens), err
+        curve = os.path.join(td, "fig.curve.json")
+        # the dens has no calibration points (synthetic report v2 without one) -> --mw-range
+        # refused with the no-marker message (--y-range / --rf-range suggested)
+        rc, _o, err = _run(["dens", "measure", report, "--mw-range", "40:inf",
+                            "--out", os.path.join(td, "r.dens.json")])
+        assert rc == 2 and "marker" in err, (rc, err)
+        # --y-range works without calibration: build a dens with the y range, curve + quantify
+        rc, out, err = _run(["dens", "measure", report, "--y-range", ":4.0",
+                             "--out", os.path.join(td, "y.dens.json")])
+        assert rc == 0 and err == "", (out, err)
+        y_dens = os.path.join(td, "y.dens.json")
+        rc, out, err = _run(["dens", "curve", "--dens", y_dens, "--std", "1=1.0",
+                             "--out", curve])
+        assert rc == 2 and "至少需要 2 个标准点" in err, (rc, err)
+        # a bad --mode value is refused by argparse (SystemExit 2 with a usage message)
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err), contextlib.redirect_stdout(io.StringIO()):
+            try:
+                gel_photo.main(["dens", "curve", "--dens", y_dens, "--std", "1=1.0",
+                                "--mode", "bogus"])
+            except SystemExit as exc:
+                assert exc.code == 2, exc.code
+            else:
+                raise AssertionError("--mode bogus 应该被 argparse 拒绝")
+        assert "--mode" in err.getvalue(), err.getvalue()[-200:]
+        # --mode roi without any region (the plain dens has no dens.roi) reaches the library's
+        # one-line error (exit 2); the same call against the ROI dens is accepted
+        rc, _o, err = _run(["dens", "curve", "--dens", dens, "--std", "1=1.0,2=2.0",
+                            "--mode", "roi"])
+        assert rc == 2 and err.startswith("[!] ") and "需要区间" in err, (rc, err)
+        rc, out, err = _run(["dens", "curve", "--dens", y_dens, "--std", "1=1.0,2=2.0",
+                             "--mode", "roi", "--out", curve])
+        assert rc == 0 and err == "", (rc, out, err)
+        # the curve with the ROI region is accepted by quantify (region inherited)
+        rc, out, err = _run(["dens", "quantify", "--dens", y_dens, "--curve", curve,
+                             "--sample", "S=3", "--mode", "roi",
+                             "--out", os.path.join(td, "q.json")])
+        assert rc == 0 and err == "", (rc, out, err)
+        q = test_densitometry.densitometry.load_json(os.path.join(td, "q.json"),
+                                                     test_densitometry.densitometry.QUANT_KIND)
+        assert q["region"]["mode"] == "roi" and q["samples"][0]["members"][0]["band"] == "roi"
+
+
 # ---------------------------------------------------------------- 入口
 
 def run():
     tests = [test_parser_hierarchy, test_removed_commands, test_removed_flag_notices,
              test_export_import_dispatch, test_error_boundary, test_launch,
              test_densitometry_cli, test_densitometry_curve_cli,
-             test_peak_margin_flags_and_config, test_public_entry]
+             test_peak_margin_flags_and_config, test_roi_interval_flags_and_mode,
+             test_public_entry]
     for t in tests:
         t()
     print("test_cli %d/%d 通过" % (len(tests), len(tests)))

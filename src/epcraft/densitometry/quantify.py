@@ -25,17 +25,23 @@ import re
 from .contracts import (
     BASELINES,
     FITS,
+    FLANK_CM,
     FUZZ,
     NO_SCATTER_NOTE,
     QUANT_KIND,
+    REGION_MODES,
     REPORT_KIND,
+    ROI_DIFF_WARN_PCT,
     SKIP_NOTE,
     VERSION,
     _SKIP_NOTE_RE,
 )
 from .curve import _linfit, _parse_band_spec, _power_nls_fit, _sig_or_none
-from .layout import _fmt_eq, _fmt_fixed, _fmt_sig, _fmt_trim, _fmt_value
+from .layout import _fmt_eq, _fmt_fixed, _fmt_sig, _fmt_signed, _fmt_trim, _fmt_value
 from .values import _area_of, _finite_number, _num, _num_or_none, _runs
+from .roi import (diagnostic_subset, inherit_dens_roi, measure_roi_lane, normalize_region,
+                  parse_roi_flag, region_diagnostic_note, region_for_output,
+                  resolve_region_window)
 
 
 # ------------------------------------------------------------------ parsers
@@ -64,6 +70,8 @@ def _member_indices(band_spec):
 def _member_band_key(band_spec, bands):
     """The `members[].band` value: a single band's index (`int`) or the canonical `'2+3'` sum."""
     if band_spec is not None and isinstance(band_spec, (str, list, tuple)):
+        if band_spec in ("roi", "peaks"):
+            return band_spec
         return "+".join(str(index) for index in sorted(_member_indices(band_spec)))
     return bands[0].get("index")
 
@@ -73,9 +81,12 @@ def parse_sample(text):
 
     `:BAND` is one 1-based index (`:2`) or a multi-band sum (`:2+3`), stored canonically as
     `'2+3'` only when it really sums several bands; the same grammar as `--std` (`*` is not a
-    sample selector).  Within a series, `@RATIO` (`sample_standard_ratio > 0`) must be either
-    omitted for every member (defaulting to `1.0`) or given for every member; mixing is refused.
-    Duplicate lanes in the same series are refused.
+    sample selector).  ep-3jv also accepts the region tokens `:roi` (that lane's continuous ROI
+    integral) and `:peaks` (auto-merge of the bands inside the ROI window), single tokens never
+    mixed with `+`; `quantify` validates that a region is active for them.  Within a series,
+    `@RATIO` (`sample_standard_ratio > 0`) must be either omitted for every member (defaulting to
+    `1.0`) or given for every member; mixing is refused.  Duplicate lanes in the same series are
+    refused.
     """
     raw = "" if text is None else str(text).strip()
     if not raw or "=" not in raw:
@@ -574,11 +585,121 @@ def _common_pct(active, fit, stats, load_cv):
     return _num(math.sqrt(total_sq), 2)
 
 
+# ------------------------------------------------------------------ region / mode (§4.3)
+
+def _curve_region_key(region):
+    """Comparable identity of a region for the inheritance conflict check: (kind, lo, hi)."""
+    return (region.get("kind"), region.get("lo"), region.get("hi"))
+
+
+def _resolve_quant_region(dens, curve, mode, region):
+    """Resolve the active region + effective mode for `quantify` (§4.3 items 1-4).
+
+    → (active_region or None, eff_mode ∈ {"band", "roi", "peaks"}, notes).
+
+    * `curve["region"]` (a roi/peaks curve) is inherited automatically; an explicit flag/mode
+      that disagrees with it is refused (single-line Chinese RuntimeError).
+    * Without a curve region: `--mode auto` + no flag → classic band; a flag with `--mode
+      peaks` (or auto) uses peaks; `--mode roi` without a curve region is allowed but carries an
+      explicit warning note (standards and samples use different scales); `--mode peaks`/`roi`
+      with no region at all is refused like `curve`.
+    """
+    if mode not in REGION_MODES:
+        raise RuntimeError("quantify：--mode 只能是 auto、roi、peaks 或 band（收到 %r）" % (mode,))
+    explicit_region = region
+    if explicit_region is not None and not isinstance(explicit_region, dict):
+        explicit_region = parse_roi_flag(mw_range=explicit_region)
+    explicit_region = normalize_region(explicit_region) if explicit_region is not None else None
+
+    curve_region = None
+    curve_region_mode = None
+    if isinstance(curve.get("region"), dict):
+        cr = curve["region"]
+        curve_region = normalize_region(cr)
+        curve_region_mode = cr.get("mode") if cr.get("mode") in ("roi", "peaks") else "roi"
+
+    if curve_region is not None and curve_region_mode is not None:
+        # 1. inherit the curve's region and mode; refuse any disagreement
+        if explicit_region is not None and _curve_region_key(explicit_region) != _curve_region_key(curve_region):
+            raise RuntimeError(
+                "curve 已用区间 %s / 模式 %s；标准道与样品道必须用同一区间和模式"
+                "（去掉区间旗标/--mode，或重新 curve）"
+                % (curve_region.get("label") or curve_region.get("spec"), curve_region_mode))
+        if mode not in ("auto", curve_region_mode):
+            raise RuntimeError(
+                "curve 已用区间 %s / 模式 %s；标准道与样品道必须用同一区间和模式"
+                "（去掉区间旗标/--mode，或重新 curve）"
+                % (curve_region.get("label") or curve_region.get("spec"), curve_region_mode))
+        return curve_region, curve_region_mode, []
+
+    # no roi/peaks region on the curve (classic band curve, or a curve without region)
+    if mode == "band":
+        return None, "band", []
+    if explicit_region is not None:
+        eff = "roi" if mode == "auto" else mode
+        if eff == "band":  # unreachable, kept for clarity
+            return None, "band", []
+        notes = []
+        if eff == "roi":
+            notes.append("标曲是单带模式而样品按 ROI 连续积分：标准与样品口径不同，仅作参考；"
+                         "建议用同一区间重新 curve")
+        return explicit_region, eff, notes
+    if mode == "roi":
+        raise RuntimeError("--mode roi 需要区间（--mw-range / --y-range / --rf-range，或 dens.json "
+                           "由 measure 带区间生成）")
+    if mode == "peaks":
+        raise RuntimeError("--mode peaks 需要区间（--mw-range / --y-range / --rf-range，或 dens.json "
+                           "由 measure 带区间生成）")
+    return None, "band", []
+
+
+def _roi_result_for_lane(dens, lane, lane_no, y0, y1):
+    """`measure_roi_lane` at the gel-level window [y0, y1] for one dens lane (§3.1)."""
+    flank_cm = float((dens.get("params") or {}).get("flank_cm") or FLANK_CM)
+    return measure_roi_lane(lane, y0, y1, flank_cm)
+
+
+def _peaks_bands(lane, y0, y1, lane_no):
+    """The bands of `lane` inside [y0 − FUZZ, y1 + FUZZ] (dicts, by index) → list."""
+    bands = [b for b in lane.get("bands") or [] if isinstance(b, dict)]
+    hits = []
+    for band in bands:
+        index = band.get("index")
+        if not isinstance(index, int) or isinstance(index, bool):
+            continue
+        try:
+            yb = float(band.get("y_cm"))
+        except (TypeError, ValueError):
+            continue
+        if y0 - FUZZ <= yb <= y1 + FUZZ:
+            hits.append(band)
+    hits.sort(key=lambda b: b["index"])
+    return hits
+
+
+def _peaks_member_key(hits, lane_no):
+    """`:peaks` auto-merge key: `int` for one band, canonical `'1+2+3'` for several."""
+    if not hits:
+        raise RuntimeError("quantify：泳道 %d 的区间内没有检出条带，--mode peaks 无法合并；"
+                           "请改 --mode roi 做连续积分" % lane_no)
+    if len(hits) == 1:
+        return int(hits[0]["index"])
+    return "+".join(str(int(b["index"])) for b in hits)
+
+
 # ------------------------------------------------------------------ main quantify
 
 def quantify(dens, curve, samples, *, sample_fit="linear", drop_sample=(), sample_band=None,
-             load_cv=None, accept_extrapolation=False, dens_path="", curve_path=""):
-    """dens.json + curve.json + sample series → quant.json (ep-srz)."""
+             load_cv=None, accept_extrapolation=False, dens_path="", curve_path="",
+             mode="auto", region=None, mw_range=None, y_range=None, rf_range=None):
+    """dens.json + curve.json + sample series → quant.json (ep-srz).
+
+    ep-3jv (`docs/specs/roi-quantification.md` §4.3): `mode` ∈ auto|roi|peaks|band and the three
+    mutually exclusive interval flags (`mw_range` / `y_range` / `rf_range` as typed text, or an
+    already-parsed `region` dict) switch the sample members to the same ROI window as the curve.
+    A `curve` carrying `region` is inherited; a conflicting flag/mode is refused; `--sample-band`
+    conflicts with the three interval flags.
+    """
     accept_extrapolation = bool(accept_extrapolation)
     if sample_fit not in FITS:
         raise RuntimeError("quantify：--sample-fit 只能是 linear、power 或 log-log（收到 %r）"
@@ -593,6 +714,36 @@ def quantify(dens, curve, samples, *, sample_fit="linear", drop_sample=(), sampl
         if not _finite_number(load_cv) or float(load_cv) < 0.0:
             raise RuntimeError("quantify：--load-cv 必须是非负数字（收到 %r）" % (load_cv,))
         load_cv = float(load_cv)
+    region_dict = region
+    if region_dict is not None and not isinstance(region_dict, dict):
+        region_dict = parse_roi_flag(mw_range=region_dict)
+    flag_region = parse_roi_flag(mw_range=mw_range, y_range=y_range, rf_range=rf_range)
+    if flag_region is not None and region_dict is not None:
+        raise RuntimeError("区间旗标互斥：--mw-range / --y-range / --rf-range 只能给一条")
+    effective_region = flag_region if flag_region is not None else region_dict
+    if sample_band is not None and effective_region is not None:
+        raise RuntimeError("quantify：--sample-band 与 --mw-range / --y-range / --rf-range 互斥"
+                           "（--sample-band 是按 kDa 窗口选带，不是积分区间）")
+    active_region, eff_mode, region_notes = _resolve_quant_region(
+        dens, curve, mode, effective_region)
+    region_mode = eff_mode in ("roi", "peaks")
+    gel_window = None
+    region_out = None
+    if region_mode:
+        # The gel-level window from dens (§2.3), then every member integrates/sums inside it.
+        source = dens.get("source") if isinstance(dens.get("source"), dict) else {}
+        y_arr = None
+        for lane0 in dens.get("lanes") or []:
+            if isinstance(lane0, dict) and isinstance(lane0.get("profile"), dict):
+                y_arr = lane0["profile"].get("y_cm")
+                break
+        try:
+            gel_window = resolve_region_window(active_region, calibration=source.get("calibration"),
+                                               window=source.get("window"), y=y_arr)
+        except RuntimeError as exc:
+            raise RuntimeError("quantify：%s" % exc)
+        region_out = region_for_output(active_region, calibration=source.get("calibration"),
+                                       window=source.get("window"), y=y_arr, mode=eff_mode)
 
     baseline = curve.get("baseline")
     if baseline not in BASELINES:
@@ -618,13 +769,17 @@ def quantify(dens, curve, samples, *, sample_fit="linear", drop_sample=(), sampl
             if no in std_lanes:
                 raise RuntimeError("quantify：泳道 %d 是标曲泳道，不能作为样品（样品 %s）"
                                    % (no, series["name"]))
+            if member.get("band") in ("roi", "peaks") and not region_mode:
+                raise RuntimeError("quantify：--sample %s 的泳道 %d 用了 :%s，需要区间（--mw-range / "
+                                   "--y-range / --rf-range，或 curve 由区间生成）"
+                                   % (series["name"], no, member["band"]))
             declared_lanes.add(no)
     unknown_drops = sorted(drop_set - declared_lanes)
     if unknown_drops:
         raise RuntimeError("quantify：--drop-sample 指定的泳道不在任何 --sample 中：%s"
                            % _runs(unknown_drops))
 
-    notes = []
+    notes = list(region_notes)
     skipped_nos = sorted(no for no in by_lane if no in std_lanes)
     if skipped_nos:
         notes.append(SKIP_NOTE % (len(skipped_nos), _runs(skipped_nos)))
@@ -633,6 +788,7 @@ def quantify(dens, curve, samples, *, sample_fit="linear", drop_sample=(), sampl
 
     out_samples = []
     any_withheld = False
+    diag_notes = []
 
     for series in samples:
         sname = series["name"]
@@ -642,16 +798,64 @@ def quantify(dens, curve, samples, *, sample_fit="linear", drop_sample=(), sampl
             no = spec["lane"]
             ratio = float(spec["ratio"])
             lane = by_lane[no]
-            bands = _select_band(lane, spec["band"], sample_band, baseline)
-            index = _member_band_key(spec["band"], bands)
-            # A multi-band member measures the SUM of its bands' flank areas (one peak's worth of
-            # signal split across them); the curve is then evaluated on that sum exactly as on a
-            # single band.  y_cm / mw_kda belong to one peak only, so a sum leaves them empty.
-            y_cm = bands[0].get("y_cm") if len(bands) == 1 else None
-            mw_kda = bands[0].get("mw_kda") if len(bands) == 1 else None
-            area = 0.0
-            for band in bands:
-                area += _area_of(band, no, "第 %s 个带" % band.get("index"), baseline)
+            band_spec = spec["band"]
+            diagnostic = None
+            roi_result = None
+            if region_mode and band_spec in ("roi", "peaks"):
+                roi_result = _roi_result_for_lane(dens, lane, no, gel_window[0], gel_window[1])
+                diagnostic = diagnostic_subset(no, roi_result, window_cm=gel_window, with_lane=False)
+                if band_spec == "roi":
+                    index = "roi"
+                    y_cm = None
+                    mw_kda = None
+                    area = roi_result["area_flank"]
+                    bands = []
+                else:
+                    hits = _peaks_bands(lane, gel_window[0], gel_window[1], no)
+                    index = _peaks_member_key(hits, no)
+                    y_cm = None
+                    mw_kda = None
+                    area = 0.0
+                    for band in hits:
+                        area += _area_of(band, no, "第 %s 个带" % band.get("index"), baseline)
+                    bands = hits
+            elif region_mode and band_spec is None:
+                roi_result = _roi_result_for_lane(dens, lane, no, gel_window[0], gel_window[1])
+                diagnostic = diagnostic_subset(no, roi_result, window_cm=gel_window, with_lane=False)
+                if eff_mode == "roi":
+                    index = "roi"
+                    y_cm = None
+                    mw_kda = None
+                    area = roi_result["area_flank"]
+                    bands = []
+                else:  # peaks: auto-merge the bands inside the window
+                    hits = _peaks_bands(lane, gel_window[0], gel_window[1], no)
+                    index = _peaks_member_key(hits, no)
+                    y_cm = None
+                    mw_kda = None
+                    area = 0.0
+                    for band in hits:
+                        area += _area_of(band, no, "第 %s 个带" % band.get("index"), baseline)
+                    bands = hits
+            else:
+                bands = _select_band(lane, band_spec, sample_band, baseline)
+                index = _member_band_key(band_spec, bands)
+                # A multi-band member measures the SUM of its bands' flank areas (one peak's worth
+                # of signal split across them); the curve is then evaluated on that sum exactly as
+                # on a single band.  y_cm / mw_kda belong to one peak only, so a sum leaves them
+                # empty.
+                y_cm = bands[0].get("y_cm") if len(bands) == 1 else None
+                mw_kda = bands[0].get("mw_kda") if len(bands) == 1 else None
+                area = 0.0
+                for band in bands:
+                    area += _area_of(band, no, "第 %s 个带" % band.get("index"), baseline)
+                if region_mode:
+                    # explicit :BAND in a region mode keeps the classic band area, but the
+                    # diagnostic still reports the window's ROI vs peaks numbers
+                    roi_result = _roi_result_for_lane(dens, lane, no, gel_window[0], gel_window[1])
+                    diagnostic = diagnostic_subset(no, roi_result, window_cm=gel_window,
+                                                   with_lane=False)
+
             below = area < vmin - FUZZ
             above = area > vmax + FUZZ
             oor = bool(below or above)
@@ -672,7 +876,7 @@ def quantify(dens, curve, samples, *, sample_fit="linear", drop_sample=(), sampl
                     conc = equiv / ratio
                     conc_sd = None if equiv_sd is None else (equiv_sd / ratio)
 
-            members_out.append({
+            member = {
                 "lane": no,
                 "band": index,
                 "y_cm": None if y_cm is None else _num(y_cm, 4),
@@ -685,7 +889,17 @@ def quantify(dens, curve, samples, *, sample_fit="linear", drop_sample=(), sampl
                 "conc_sd": None if conc_sd is None else _num(conc_sd, 3),
                 "out_of_range": oor,
                 "used": used,
-            })
+            }
+            if diagnostic is not None:
+                member["diagnostic"] = diagnostic
+                diag = diagnostic
+                if diag["diff_pct"] is not None and abs(diag["diff_pct"]) >= ROI_DIFF_WARN_PCT \
+                        and roi_result["area_flank"] > 0.0:
+                    diag_notes.append(region_diagnostic_note(no, roi_result["area_flank"],
+                                                             roi_result["peaks_area"],
+                                                             roi_result["diff_area"],
+                                                             diag["diff_pct"]))
+            members_out.append(member)
             internal.append({
                 "lane": no,
                 "band": index,
@@ -813,8 +1027,10 @@ def quantify(dens, curve, samples, *, sample_fit="linear", drop_sample=(), sampl
 
     if stats is None and any_withheld:
         notes.append(NO_SCATTER_NOTE)
+    if diag_notes:
+        notes.extend(diag_notes)
 
-    return {
+    out = {
         "kind": QUANT_KIND,
         "version": VERSION,
         "baseline": baseline,
@@ -835,6 +1051,9 @@ def quantify(dens, curve, samples, *, sample_fit="linear", drop_sample=(), sampl
         "uncertainty": {"basis": "ols_prediction_and_series", "k": 1, "unit": unit},
         "notes": notes,
     }
+    if region_out is not None:
+        out["region"] = region_out
+    return out
 
 
 # ------------------------------------------------------------------ formatters
@@ -883,6 +1102,9 @@ def format_quant(quant, curve=None):
         head += "；跳过 %d 条标准道" % skipped
 
     lines = [head]
+    region = quant.get("region")
+    if isinstance(region, dict):
+        lines.append(_quant_region_line(region))
     accept_extrap = bool(quant.get("accept_extrapolation"))
     for s in quant.get("samples") or []:
         est = s.get("est") or {}
@@ -935,10 +1157,81 @@ def format_quant(quant, curve=None):
             lines.append("  泳道 %d.%s（%s，ratio=%s，面积 %.1f）：%s%s"
                          % (m["lane"], m.get("band") or "?", mw_txt, _fmt_trim(m["ratio"], 3),
                             m["area"], val_txt, tag))
+            diag = m.get("diagnostic")
+            if isinstance(diag, dict):
+                lines.append("    " + _quant_diag_text(diag, "ROI 24.1 vs 峰和 18.2 [2带], Δ +5.9/+24.5%"))
 
     for note in quant.get("notes") or []:
         lines.append("[i] %s" % note)
     return "\n".join(lines)
+
+
+def _has_member_diag(quant):
+    for s in quant.get("samples") or []:
+        for m in s.get("members") or []:
+            if isinstance(m.get("diagnostic"), dict):
+                return True
+    return False
+
+
+def _quant_region_md(region):
+    """One-line Markdown description of the active region for the report section 5."""
+    label = str(region.get("label") or "")
+    mode = region.get("mode")
+    mode_txt = "ROI 连续积分" if mode == "roi" else ("窗内检出峰自动合并" if mode == "peaks" else "")
+    win = region.get("window_cm")
+    text = "- **区间**：`%s`" % label
+    if mode_txt:
+        text += "（%s）" % mode_txt
+    if isinstance(win, (list, tuple)) and len(win) == 2:
+        text += "，窗 `%s–%s cm`" % (_fmt_trim(win[0], 4), _fmt_trim(win[1], 4))
+    return text
+
+
+def _diag_md_row(lane, who, diag):
+    """One Markdown table row of the section 5 diagnostic table (§4.3)."""
+    bands = diag.get("bands_in_roi") or []
+    pct = diag.get("diff_pct")
+    pct_txt = "—" if pct is None else "%s%%" % _fmt_signed(pct, 1)
+    diff_txt = "—" if diag.get("diff_area") is None else _fmt_signed(diag.get("diff_area"), 1)
+    if pct is None:
+        status = "—"
+    elif abs(float(pct)) >= ROI_DIFF_WARN_PCT:
+        status = "峰和偏低（漏峰/拖尾）" if float(pct) > 0 else "峰和偏高（核对边界）"
+    else:
+        status = "OK"
+    return ("| %s | %s | %s | %s | %d | %s | %s | %s |"
+            % ("—" if lane is None else lane, who, _fmt_trim(diag.get("roi_area"), 1),
+               _fmt_trim(diag.get("peaks_area"), 1), len(bands), diff_txt, pct_txt, status))
+
+
+def _quant_region_line(region):
+    label = str(region.get("label") or "")
+    mode = region.get("mode")
+    mode_txt = "ROI 连续积分" if mode == "roi" else ("窗内检出峰自动合并" if mode == "peaks" else "")
+    win = region.get("window_cm")
+    text = "区间：%s" % label
+    if mode_txt:
+        text += "（%s）" % mode_txt
+    if isinstance(win, (list, tuple)) and len(win) == 2:
+        text += " · 窗 %s–%s cm" % (_fmt_trim(win[0], 4), _fmt_trim(win[1], 4))
+    return text
+
+
+def _quant_diag_text(diag, _template=None):
+    """`ROI 24.1 vs 峰和 18.2 [2带], Δ +5.9/+24.5%` + 15 % flags (§4.3 format_quant)."""
+    bands = diag.get("bands_in_roi") or []
+    text = ("ROI %s vs 峰和 %s [%d带]" % (_fmt_trim(diag.get("roi_area"), 1),
+                                         _fmt_trim(diag.get("peaks_area"), 1), len(bands)))
+    pct = diag.get("diff_pct")
+    if pct is None:
+        text += ", Δ %s/—" % _fmt_signed(diag.get("diff_area"), 1)
+    else:
+        text += ", Δ %s/%s%%" % (_fmt_signed(diag.get("diff_area"), 1), _fmt_signed(pct, 1))
+        tol = float(pct)
+        if abs(tol) >= ROI_DIFF_WARN_PCT:
+            text += " [!] 可能漏峰/拖尾" if tol > 0 else " [!] 核对边界/基线"
+    return text
 
 
 def _curve_equation_md(curve):
@@ -1062,9 +1355,36 @@ def format_quant_report(quant, curve=None):
         "- **共同模误差（common_pct）**：来自标曲回归线本身的共享不确定度与 `--load-cv` 加样误差的方和根，**不随样本重复次数 `n` 缩小**。",
     ])
 
+    has_diag = isinstance(quant.get("region"), dict) or _has_member_diag(quant) \
+        or (isinstance(curve, dict) and bool(curve.get("diagnostics")))
+    if has_diag:
+        region = quant.get("region") if isinstance(quant.get("region"), dict) else None
+        if region is None and isinstance(curve, dict) and isinstance(curve.get("region"), dict):
+            region = curve["region"]
+        md.extend(["", "## 5. 区间连续积分 vs 检出峰之和诊断", ""])
+        if region is not None:
+            md.append(_quant_region_md(region))
+            md.append("")
+        md.extend([
+            "| 泳道 | 质量或样品 | ROI 面积 | 峰和 | 带数 | Δ 面积 | Δ% | 状态 |",
+            "| --- | --- | --- | --- | --- | --- | --- | --- |",
+        ])
+        curve_diags = curve.get("diagnostics") if isinstance(curve, dict) else None
+        if isinstance(curve_diags, list):
+            for d in curve_diags:
+                if isinstance(d, dict):
+                    md.append(_diag_md_row(d.get("lane"), _fmt_trim(d.get("mass"), 3), d))
+        for s in quant.get("samples") or []:
+            for m in s.get("members") or []:
+                d = m.get("diagnostic")
+                if isinstance(d, dict):
+                    md.append(_diag_md_row(m.get("lane"), s.get("name") or "—", d))
+        md.append("")
+
     notes = quant.get("notes") or []
     if notes:
-        md.extend(["", "## 5. 备注", ""])
+        section = "## 6. 备注" if has_diag else "## 5. 备注"
+        md.extend(["", section, ""])
         for note in notes:
             md.append("- %s" % note)
     md.append("")

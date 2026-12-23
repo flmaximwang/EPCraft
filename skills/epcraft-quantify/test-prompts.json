@@ -92,6 +92,27 @@
       "prompt": "2、3 道都是上了 10 ug 的标准，定量结果里它们合成一个点，还标了 n=2、sd=0.8。这个 sd 是质量的误差吗？",
       "expected_behavior": "不是质量的误差，是**面积**的重复性：同质量的标定道合并成一个点（`n=2`），`sd` 是这几条道积分面积（gray·cm）的标准差，`cv_pct = sd / 平均面积 × 100`；`fig.curve.png` 上沿面积轴画的复孔误差棒表示的就是它，质量轴没有误差棒。若 `cv_pct > 15`，`notes` 会提示，报告时说明复孔偏松，不要把 sd 当 ±ug 引用。",
       "notes": "诱饵：把 sd 当成质量的标准差。curve.json 的 sd 定义在面积上。"
+    },
+    {
+      "id": "should-trigger-14",
+      "type": "should_trigger",
+      "prompt": "这些 BSA 标样道（2–6 道）浓度一高就出二聚体、三聚体还有拖尾，低浓度那两道只剩一条很淡的单体带。我要算 40 kDa 以上的总蛋白量，别让我逐条抄带号了。",
+      "expected_behavior": "走本 skill，用**连续 ROI 积分**而不是手写多带序号。标准道质量与 `fig.mw.json` v2 确认后：`epcraft densitometry measure fig.mw.json --mw-range 40:inf`（`measure` 把区间记进 `dens.roi` 与每道 `lanes[].roi`：连续积分面积、窗内检出带号 `bands_in_roi`、峰和 `peaks_area`、`diff_area`/`diff_pct`）；`epcraft densitometry curve --dens fig.dens.json --std \"2=20,3=10,4=5,5=2.5,6=1.25\"`（`auto` 在区间有效时解析为 `--mode roi`，标准道省略 `:BAND` 就是对同一 `[y0, y1]` 连续积分，低浓度空带道也能积）；`quantify --dens fig.dens.json --curve fig.curve.json --sample \"SampleA=9,10,11\"` 自动继承 `region` 与 `roi` 模式。汇报前看 `fig.bands.png`：ROI 底纹与两条边界虚线内没有杂带或染料前沿、边界切在干净基线；把 `lanes[].roi.diff_pct ≥ 15%`（正→窗内有低于 `min_ink` 的拖尾/漏峰，正是选 ROI 的理由）如实说明，并用 `plot --dens … --curve … --quant …` 出图。",
+      "notes": "ROI 连续积分主场景：BSA 多寡聚体+拖尾、低浓度道检出峰数随浓度变化——手拼 `1+2+3` 会错位且低端偏低，应改 `--mw-range 40:inf`（或 `--y-range`/`--rf-range`）连续积分。"
+    },
+    {
+      "id": "edge-case-15",
+      "type": "edge_case",
+      "prompt": "第 9 道有两个挨着的主带，高浓度是 1+2 两条、低浓度只检出 1 条。--std 写成 3:2=20,4:2+3=10 行不行？图省事每个道都用 --mw-range 20:80 再加 --mode peaks 吧，是不是就不用管带号了？",
+      "expected_behavior": "`--mode peaks` 不是自动替用户挑带序，而是按**同一区间窗口**自动合并窗内全部检出带，所以两个道必须共用同一个区间，口径才一致。可以：`measure fig.mw.json --mw-range 20:80`（或等价 `--y-range`/`--rf-range`），`curve --dens fig.dens.json --std \"3=20,4=10\" --mode peaks`（标准道省略 `:BAND` 时自动合并窗内带，`entries` 记 `1+2` / 单带 `int`），`quantify` 自动继承 `region` 与 `peaks` 模式；若窗口内一条带都没有的**非空**标准道会被拒（报错提示改 `--mode roi`，因为该窗内峰和为零，连续积分才有意义），空白标准道 `lane=0` 仍走窗口积分特例。汇报 `fig.curve.json` 的 `region`、`diagnostics` 与各点 `entries`，并按 `diff_pct` 读诊断：`|diff_pct| ≥ 15%` 时图上/终端标 `[!] 漏峰/拖尾`（正，说明还有低于 `min_ink` 的肩峰没被合并）或 `[!] 核对边界/基线`（负，说明某峰自己的窗口越出 ROI）；高于 15% 且偏正时优先改 `--mode roi`，不得把负值当噪音忽略。注意 `--mw-range` 需要标定点 ≥ 2 且不外推；`0:inf` 这类两端开放会被拒，整道合计用 `:*`。",
+      "notes": "离散多峰自动合并 + 口径一致性：`--mode peaks` 依赖同一 ROI 区间，不替代 `--std` 质量映射；无带非空道应改 `--mode roi`，`|diff_pct| ≥ 15%` 要读诊断并区分正负。"
+    },
+    {
+      "id": "edge-case-16",
+      "type": "edge_case",
+      "prompt": "低浓度那两个样品道报 `diff_pct +32%`，峰和比 ROI 面积小好多，是不是定量不准？高浓度道却是 `-18%`。我该信哪个面积、要不要把 min-ink 调低？",
+      "expected_behavior": "这是 ROI 诊断而不是误差判决，先读符号与 `fig.bands.png`：`diff_pct` 是 `(ROI 连续积分面积 − 窗内检出峰之和) / ROI 面积 × 100`；**正**（如 +32%）说明窗内有低于 `--min-ink` 的弱带、拖尾或漏掉的肩峰，峰和偏低——低浓度道正是这种漏峰，应信 `ROI 面积`（`--mode roi` 连续积分，与浓度无关），不要去调低 `--min-ink` 硬凑检出峰或改用 `:1+2+3` 手工拼；**负**（如 −18%）说明某些检出峰自己的积分窗口或 flank 斜坡跨出 ROI、窗内其他带被多算，先核对 `--mw-range`/`--y-range` 边界是否切穿峰或把相邻带包进来，必要时收窄区间或改 `--mode peaks` 让窗内峰自动合并，再重跑 `measure`/`curve`/`quantify`。两条道都看 `bands_in_roi` 与 `curve.json`/`quant.json` 的 `diagnostic`（`roi_area`, `peaks_area`, `diff_area`, `diff_pct`），`|diff_pct| ≥ 15%` 在两处都会自动打标并在 `--report` 的 `## 5. 区间连续积分 vs 检出峰之和诊断` 表里列状态；`diff_pct` 为 `null` 表示 ROI 面积≈0（空白/空道）不是 0%。",
+      "notes": "诊断正负号的读法：正=漏峰/拖尾（应信 ROI），负=窗口/基线越界（核对边界）；不要靠调 min-ink 或手工拼带号掩盖；|Δ%|≥15% 自动警示。"
     }
   ]
 }

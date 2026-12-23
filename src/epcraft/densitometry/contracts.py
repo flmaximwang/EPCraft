@@ -49,3 +49,10 @@ NO_SCATTER_NOTE = ("标曲没有可用的残差散布（fit_params 缺 residual_
 
 REPORT_KIND = "ep-craft-densitometry-report"
 
+# ROI continuous interval integration (ep-3jv, docs/specs/roi-quantification.md §2-§3): the three
+# mutually exclusive position flags, their kinds, the `--mode` vocabulary and the 15 % diagnostic
+# threshold (ROI continuous area vs the sum of the detected bands inside the window).
+ROI_DIFF_WARN_PCT = 15.0
+ROI_KINDS = ("mw", "y", "rf")
+REGION_MODES = ("auto", "roi", "peaks", "band")
+

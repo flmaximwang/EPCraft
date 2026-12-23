@@ -70,6 +70,26 @@ def _lane_line(lane):
     return "%s：%d 带，面积 %.1f gray·cm" % (head, len(lane["bands"]), lane["area_flank"])
 
 
+def _add_roi_flags(p):
+    """The three mutually exclusive interval flags (§2.1) shared by measure / curve / quantify."""
+    group = p.add_mutually_exclusive_group()
+    group.add_argument("--mw-range", metavar="LO:HI",
+                       help="molecular-weight interval in kDa, e.g. 40:inf (>=40 kDa), 20:80, :40")
+    group.add_argument("--y-range", metavar="Y0:Y1",
+                       help="y interval in cm from the gel-face top, e.g. :3.5, 0.5:inf, 1.2:3.4")
+    group.add_argument("--rf-range", metavar="R0:R1",
+                       help="relative-mobility interval (0 <= R0 < R1 <= 1), e.g. 0.2:0.8")
+    return group
+
+
+def _roi_flag_region(args):
+    """Parse the three interval flags the user typed → region dict or None (`parse_roi_flag`)."""
+    return densitometry.parse_roi_flag(
+        mw_range=getattr(args, "mw_range", None),
+        y_range=getattr(args, "y_range", None),
+        rf_range=getattr(args, "rf_range", None))
+
+
 # ---------------------------------------------------------------- measure
 
 def cmd_measure(args):
@@ -79,19 +99,56 @@ def cmd_measure(args):
     out = _out_path(resolved, args.out)
     _refuse_overwrite(out, (resolved, args.report))
     lanes = densitometry.parse_lanes(args.lanes, len(report["lanes"])) if args.lanes is not None else None
+    _roi_flag_region(args)                                       # validates mutual exclusion early
     dens = densitometry.measure(report, lanes=lanes, flank_cm=args.flank_cm, min_ink=args.min_ink,
                                 include_marker=args.include_marker, include_trimmed=args.include_trimmed,
-                                split=args.split)
+                                split=args.split,
+                                mw_range=getattr(args, "mw_range", None),
+                                y_range=getattr(args, "y_range", None),
+                                rf_range=getattr(args, "rf_range", None))
     densitometry.write_json(dens, out)
     split_note = "" if args.split == "valley" else "，重叠峰分割 %s" % args.split
     print("[i] 报告 %s：量了 %d 条泳道，面积按 flank 基线（gray·cm%s）"
           % (resolved, len(dens["lanes"]), split_note))
+    roi = dens.get("roi")
+    if isinstance(roi, dict):
+        win = roi.get("window_cm")
+        win_txt = ""
+        if isinstance(win, (list, tuple)) and len(win) == 2:
+            win_txt = "（y %s–%s cm）" % (_trim(win[0]), _trim(win[1]))
+        print("[i] ROI: %s%s" % (roi.get("label") or "", win_txt))
     for lane in dens["lanes"]:
         print(_lane_line(lane))
+        if isinstance(lane.get("roi"), dict):
+            print(_roi_lane_line(lane))
     for note in dens["notes"]:
         print("[i] %s" % note)
     print("[i] 写出 %s" % out)
     return 0
+
+
+def _trim(value):
+    """A stored 4-dp number for the terminal: trailing zeros trimmed (0.15, 2.85, 0)."""
+    text = ("%.4f" % float(value)).rstrip("0").rstrip(".")
+    return text if text not in ("", "-0") else "0"
+
+
+def _roi_lane_line(lane):
+    """`泳道 9 S1：ROI 24.1 gray·cm，窗内 2 带（峰和 18.2，Δ +5.9 / +24.5%）` + 15 % flag (§4.1)."""
+    roi = lane["roi"]
+    n_bands = len(roi.get("bands_in_roi") or [])
+    label = lane.get("label")
+    who = "泳道 %d%s" % (lane["lane"], (" " + label) if label else "")
+    head = "%s：ROI %.1f gray·cm，窗内 %d 带（峰和 %.1f" % (who, roi.get("area_flank", 0.0), n_bands,
+                                                     roi.get("peaks_area", 0.0))
+    pct = roi.get("diff_pct")
+    if pct is None:
+        text = head + "，Δ %+.1f / —）" % (roi.get("diff_area", 0.0))
+    else:
+        text = head + "，Δ %+.1f / %+.1f%%）" % (roi.get("diff_area", 0.0), pct)
+        if abs(float(pct)) >= densitometry.ROI_DIFF_WARN_PCT:
+            text += " [!] 峰和偏低，可能漏峰/拖尾" if float(pct) > 0 else " [!] 峰和偏高，核对边界/基线"
+    return text
 
 
 def _add_measure(actions):
@@ -109,6 +166,7 @@ def _add_measure(actions):
     p.add_argument("--lanes", help="lane numbers to measure, e.g. 1,2,8-10 (default: sample lanes)")
     p.add_argument("--include-marker", action="store_true", help="also measure the marker lane")
     p.add_argument("--include-trimmed", action="store_true", help="also measure trimmed lanes")
+    _add_roi_flags(p)
     p.set_defaults(func=cmd_measure)
 
 
@@ -179,9 +237,11 @@ def cmd_curve(args):
     out = _curve_out_path(args.dens, args.out)
     _refuse_overwrite(out, (args.dens,))
     std = densitometry.parse_std(args.std)
+    region = _roi_flag_region(args)
     curve = densitometry.build_curve(dens, std, unit=args.unit, fit=args.fit,
                                      baseline="flank", drop=args.drop or (),
-                                     dens_path=args.dens, std_text=args.std)
+                                     dens_path=args.dens, std_text=args.std,
+                                     mode=args.mode, region=region)
     densitometry.write_json(curve, out)
     print(densitometry.format_curve(curve))
     print("[i] 写出 %s" % out)
@@ -194,23 +254,31 @@ def _add_curve(actions):
     p.add_argument("--dens", required=True, help="dens.json written by `measure`")
     p.add_argument("--std", required=True,
                    help="standard lanes, e.g. 2=20,3:2=10,4:2+3=5 (lane[:band]=mass; default the "
-                        "lane's strongest band, :i+j sums bands, :* the whole-lane total, mass 0 a "
-                        "blank standard lane — linear or power fit)")
+                        "lane's strongest band, :i+j sums bands, :* the whole-lane total, :roi the "
+                        "lane's continuous ROI integral, :peaks the bands inside the ROI window; "
+                        "mass 0 a blank standard lane — linear or power fit)")
     p.add_argument("--out", help="curve.json path (default: fig.dens.json → fig.curve.json)")
     p.add_argument("--fit", choices=list(densitometry.FITS), default="linear",
                    help="fit model (default %(default)s)")
     p.add_argument("--unit", default="ug", help="mass unit recorded in the curve (default %(default)s)")
     p.add_argument("--drop", type=int, action="append", default=[],
                    help="standard lane to keep as `used: false` (repeatable)")
+    p.add_argument("--mode", choices=list(densitometry.REGION_MODES), default="auto",
+                   help="standard lane integration mode: auto (roi when a region is active, else "
+                        "band), roi (continuous ROI integral), peaks (auto-merge the bands inside "
+                        "the window), band (classic single-band selection; default %(default)s)")
+    _add_roi_flags(p)
     p.set_defaults(func=cmd_curve)
 
 
 def _parse_plot_group(text):
     """Parse a named group of lane[:band][@concentration] entries.
 
-    `:band` is one index (`:2`) or a multi-band sum (`:2+3`).  A sum is kept as the canonical
-    `'2+3'` member here — `_expand_plot_members` splits it into one peak per band when the band
-    overlay is drawn, while the combined key stays available to `_selected_bands`.
+    `:band` is one index (`:2`), a multi-band sum (`:2+3`), or a ROI token (`:roi` for the
+    lane's continuous ROI trace / `:peaks` for the bands inside the ROI window, ep-3jv §4.2).
+    A sum is kept as the canonical `'2+3'` member here — `_expand_plot_members` splits it into
+    one peak per band when the band overlay is drawn, while the combined key stays available to
+    `_selected_bands`.
     """
     title, separator, raw_members = text.partition("=")
     title = title.strip()
@@ -219,12 +287,17 @@ def _parse_plot_group(text):
     members = []
     for token in raw_members.split(","):
         peak, at, value = token.strip().partition("@")
-        match = re.fullmatch(r"([1-9][0-9]*)(?::([1-9][0-9]*(?:\+[1-9][0-9]*)*))?", peak.strip())
+        match = re.fullmatch(
+            r"([1-9][0-9]*)(?::(?:([1-9][0-9]*(?:\+[1-9][0-9]*)*)|(roi|peaks)))?",
+            peak.strip(), flags=re.IGNORECASE)
         if not match:
             raise ValueError("--group %r expects lane[:band][@concentration] entries, got %r "
-                             "(a multi-band sum is 2+3)" % (title, token))
-        lane, band = match.groups()
-        if band is None:
+                             "(a multi-band sum is 2+3; ROI tokens are :roi and :peaks)"
+                             % (title, token))
+        lane, band, token_name = match.groups()
+        if token_name is not None:
+            member_band = token_name.lower()
+        elif band is None:
             member_band = None
         else:
             indices = [int(part) for part in band.split("+")]
@@ -266,6 +339,33 @@ def _expand_plot_members(members):
     return out
 
 
+def _roi_collapse_members(members):
+    """ROI view member list → one member per lane, keeping the first band token and concentration.
+
+    In the ROI view a lane has one continuous trace, so two members naming the same lane with
+    different bands (a peaks-mode standard point, or a group listing 1 and 2 of one lane) draw
+    the same trace and must not collide as duplicate members.
+    """
+    out, seen = [], set()
+    for member in members:
+        lane_no = int(member[0])
+        if lane_no in seen:
+            continue
+        seen.add(lane_no)
+        out.append((lane_no, None) + tuple(member[2:]))
+    return out
+
+
+def _plot_bands_roi(args):
+    """`plot-bands`' ROI argument (§5.1) → region dict, False (``--no-roi``) or None (inherit)."""
+    region = _roi_flag_region(args)
+    if region is not None:
+        return region
+    if getattr(args, "no_roi", False):
+        return False
+    return None
+
+
 def cmd_plot_bands(args):
     """dens.json → PNG grid of local peaks by lane or named group."""
     from .. import plotting as dens_plot
@@ -274,6 +374,7 @@ def cmd_plot_bands(args):
     dens = densitometry.load_json(dens_path, densitometry.KIND)
     out = _bands_path(dens_path, args.out)
     _refuse_overwrite(out, (dens_path,))
+    roi = _plot_bands_roi(args)
     lanes = None
     if args.lanes is not None:
         available = [int(ln["lane"]) for ln in dens.get("lanes") or []
@@ -287,7 +388,7 @@ def cmd_plot_bands(args):
     if groups is not None:
         groups = [(title, _expand_plot_members(members)) for title, members in groups]
     w, h = dens_plot.plot_bands(dens, out, baseline="flank", lanes=lanes,
-                                cols=args.cols, width=args.width, groups=groups)
+                                cols=args.cols, width=args.width, groups=groups, roi=roi)
     if groups is not None:
         selection = "%d groups" % len(groups)
     else:
@@ -306,10 +407,15 @@ def _add_plot_bands(actions):
     selection.add_argument("--lanes", help="lane numbers to plot, e.g. 1,2,8-10 (default: all in the dens)")
     selection.add_argument("--group", action="append", metavar="NAME=LANE[:BAND][@CONC],…",
                            help="overlay named peaks (repeatable); omit :band to select by area, "
-                           ":2+3 overlays each summed band; supply @concentration for every peak in "
-                           "a group to color by concentration")
+                           ":2+3 overlays each summed band, :roi / :peaks select the ROI trace "
+                           "(ROI mode); supply @concentration for every peak in a group to color "
+                           "by concentration")
     p.add_argument("--cols", type=int, default=2, help="columns in the grid (default %(default)s)")
     p.add_argument("--width", type=int, default=1120, help="image width in pixels (default %(default)s)")
+    roi_group = _add_roi_flags(p)
+    roi_group.add_argument("--no-roi", action="store_true",
+                           help="force the classic per-band view even when dens.json carries a ROI "
+                                "window (override dens.roi)")
     p.set_defaults(func=cmd_plot_bands)
 
 
@@ -431,6 +537,9 @@ def _standards_members(curve):
     those standards; a dropped point (`used: false`) stays out.  `:*` entries are drawn as the
     lane's strongest band — there is no local peak to overlay otherwise.  A summed entry
     (`[lane, "2+3"]`) expands to one member per band, so both peaks carry the point's mass.
+    ep-3jv: a `[lane, "roi"]` entry (ROI continuous integral, §4.2) is kept as the `"roi"` band
+    token — it has no band index to expand — and a `[lane, "peaks"]` entry is the canonical
+    band list resolved by the curve (`[lane, "1+2+3"]` or an int).
     """
     members, seen = [], set()
     for point in curve.get("points") or []:
@@ -448,7 +557,9 @@ def _standards_members(curve):
             except (TypeError, ValueError):
                 continue
             raw_band = entry[1]
-            if raw_band in (None, "*"):
+            if isinstance(raw_band, str) and raw_band.strip().lower() == "roi":
+                wanted = ["roi"]
+            elif raw_band in (None, "*"):
                 wanted = [None]
             elif isinstance(raw_band, str) and "+" in raw_band:
                 try:
@@ -478,19 +589,36 @@ def _standards_title(curve):
     return "Standards"
 
 
-def _selected_bands(dens, groups):
+def _selected_bands(dens, groups, *, region=None):
     """The (lane, band) pairs the user groups drew, for `plot-curve`'s sample markers.
 
     `band is None` resolves to the same band `plot-bands` picks (largest flank area, ties to the
     lower index) or to `None` for a blank standard lane, which has no band.  A summed member keeps
     its canonical `'2+3'` key, matching `quant.json`'s `members[].band`.
+
+    ep-3jv §5.2: in ROI mode (`region.mode == "roi"`, or a member naming `:roi`) the pair is
+    `(lane, "roi")` — a continuous integral with no single band index; in `peaks` mode a member
+    with no explicit band resolves to the canonical bands inside the ROI window (`"1+2+3"`, or an
+    `int` when exactly one band is inside), matching `quant.json`'s `members[].band`.
     """
     key = "area_flank"
+    roi_mode = isinstance(region, dict) and region.get("mode") == "roi"
+    peaks_mode = isinstance(region, dict) and region.get("mode") == "peaks"
     by_no = {}
     for lane in dens.get("lanes") or []:
         if isinstance(lane, dict) and isinstance(lane.get("lane"), int) \
                 and not isinstance(lane.get("lane"), bool):
             by_no[int(lane["lane"])] = lane
+    roi_win = None
+    if peaks_mode:
+        try:
+            roi_win = densitometry.resolve_region_window(
+                region, calibration=(dens.get("source") or {}).get("calibration"),
+                window=(dens.get("source") or {}).get("window"),
+                y=next((ln.get("profile", {}).get("y_cm") for ln in (dens.get("lanes") or [])
+                        if isinstance(ln, dict)), None))
+        except (RuntimeError, ValueError):
+            roi_win = None
     selected = []
     for _name, members in groups:
         for member in members:
@@ -499,8 +627,23 @@ def _selected_bands(dens, groups):
             if lane is None:
                 continue                       # plot_bands already refused an unknown lane
             bands = [b for b in (lane.get("bands") or []) if isinstance(b, dict)]
-            if band is not None:
+            roi_token = isinstance(band, str) and band.strip().lower() == "roi"
+            if roi_token or (band is None and roi_mode):
+                pair = (lane_no, "roi")
+            elif band is not None:
                 pair = (lane_no, band if isinstance(band, str) else int(band))
+            elif peaks_mode and roi_win is not None:
+                hits = sorted(entry.get("index") for entry in bands
+                              if isinstance(entry.get("index"), int)
+                              and not isinstance(entry.get("index"), bool)
+                              and roi_win[0] - densitometry.FUZZ <= float(entry.get("y_cm", 0.0))
+                              <= roi_win[1] + densitometry.FUZZ)
+                if len(hits) == 1:
+                    pair = (lane_no, hits[0])
+                elif hits:
+                    pair = (lane_no, "+".join(str(i) for i in hits))
+                else:
+                    pair = (lane_no, None)
             elif not bands:
                 pair = (lane_no, None)         # a blank standard lane has no band to mark
             else:
@@ -544,14 +687,26 @@ def cmd_plot(args):
     _refuse_overwrite(curve_out, sources)
     standards = (_standards_title(curve), _standards_members(curve))
     user_groups = [_parse_plot_group(text) for text in args.group] if args.group else []
+    # ep-3jv §5.2: the band overlay follows the curve's actual mode so the two pictures agree —
+    # a ROI/peaks curve draws the ROI view over its region; a classic band curve (or a dens with
+    # no ROI at all) keeps the classic per-band view even when dens.json carries a ROI window.
+    curve_region = curve.get("region") if isinstance(curve.get("region"), dict) else None
+    plot_roi = curve_region if curve_region is not None else (
+        False if isinstance(dens.get("roi"), dict) else None)
     # the overlay needs one trace per band; `_selected_bands` needs the combined (lane, "2+3") key
     bands_groups = [(title, _expand_plot_members(members)) for title, members in user_groups]
+    if plot_roi:
+        # ROI view: one continuous trace per lane, so per-band members (a peaks-mode standard
+        # point, or a group listing several bands of one lane) collapse to one member per lane.
+        standards = (standards[0], _roi_collapse_members(standards[1]))
+        bands_groups = [(title, _roi_collapse_members(members))
+                        for title, members in bands_groups]
     bands_w, bands_h = dens_plot.plot_bands(dens, bands_out, baseline="flank",
                                             cols=args.cols, width=args.width,
-                                            groups=[standards] + bands_groups)
+                                            groups=[standards] + bands_groups, roi=plot_roi)
     selected = None
     if user_groups and quant is not None:
-        selected = _selected_bands(dens, user_groups)
+        selected = _selected_bands(dens, user_groups, region=curve_region)
     curve_w, curve_h = dens_plot.plot_curve(curve, curve_out, quant=quant,
                                             width=args.curve_width, selected_bands=selected)
     print("[i] dens %s：%d 组 → %s（%dx%d 像素，baseline flank）"
@@ -639,6 +794,7 @@ def cmd_quantify(args):
     samples = [densitometry.parse_sample(s) for s in args.sample]
     sample_band = densitometry.parse_sample_band(args.sample_band)
     drop_sample = densitometry.parse_drop_sample(args.drop_sample)
+    region = _roi_flag_region(args)
     quant = densitometry.quantify(
         dens, curve, samples,
         sample_fit=args.sample_fit,
@@ -648,6 +804,8 @@ def cmd_quantify(args):
         accept_extrapolation=args.accept_extrapolation,
         dens_path=args.dens,
         curve_path=args.curve,
+        mode=args.mode,
+        region=region,
     )
     report_out = None
     if args.report is not None:
@@ -689,6 +847,11 @@ def _add_quantify(actions):
                    help="allow extrapolating sample bands outside the standard curve range (default: refuse)")
     p.add_argument("--report", nargs="?", const=True, default=None, metavar="PATH",
                    help="write standalone Markdown report (default: <out stem>.report.md)")
+    p.add_argument("--mode", choices=list(densitometry.REGION_MODES), default="auto",
+                   help="sample integration mode: auto (inherit the curve's region/mode, else band), "
+                        "roi (continuous ROI integral), peaks (auto-merge the bands inside the "
+                        "window), band (classic single-band selection; default %(default)s)")
+    _add_roi_flags(p)
     p.set_defaults(func=cmd_quantify)
 
 

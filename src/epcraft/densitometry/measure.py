@@ -13,6 +13,8 @@ from .values import _dy, _nearest, _num, _rows_in, _runs
 from .bands import (_flank_levels, _peak_in, _ramp_at, _ramp_dict, _valley_index, _walk,
                     _walk_down, _walk_up, area_of, peak_clusters, smooth)
 from .deconv import fit_gaussians
+from .roi import (measure_roi_lane, parse_roi_flag, region_for_output, resolve_region_window,
+                  round_roi_result)
 
 def _select_lanes(lanes_all, by_no, lanes, include_marker, include_trimmed):
     """Lane numbers to measure (ruling R8): --lanes replaces the default, the flags extend it."""
@@ -371,8 +373,12 @@ def _measure_cluster(lane_no, bands, band_ys, members, cluster_id, y, gray, base
     return entries, total
 
 
-def _measure_lane(lane, flank_cm, min_ink, smooth_cm, split, notes):
-    """One report lane → one dens lane; clusters share a baseline, singletons keep the old path."""
+def _measure_lane(lane, flank_cm, min_ink, smooth_cm, split, notes, roi_window=None):
+    """One report lane → one dens lane; clusters share a baseline, singletons keep the old path.
+
+    `roi_window` = the gel-level `[y0, y1]` when a region flag was given: the measured lane also
+    carries its continuous ROI integral under `roi` (§3.1/§3.3, rounded like the stored dict).
+    """
     no = int(lane["lane"])
     prof = lane.get("profile")
     if not isinstance(prof, dict):
@@ -430,23 +436,36 @@ def _measure_lane(lane, flank_cm, min_ink, smooth_cm, split, notes):
     if warped:
         notes.append("泳道 %d 经过 2D 非刚性拉直重采样，峰面积已按逐行 Jacobian 面积因子补偿"
                      % no)
-    return {
+    profile = {"y_cm": list(prof.get("y_cm") or []),
+               "gray": list(prof.get("gray") or []),
+               "baseline_global": list(prof.get("baseline") or [])}
+    # ep-3jv: a warped lane keeps its per-row Jacobian area factor so downstream ROI integrals
+    # stay conservative (w_ink = ink·af); an unwarped profile keeps its exact old keys.
+    if af:
+        profile["area_factor"] = list(prof.get("area_factor") or [])
+    out = {
         "lane": no,
         "label": label,
         "marker": bool(lane.get("marker")),
         "trimmed": bool(lane.get("trimmed")),
         "warped": warped,
         "noise": lane.get("noise"),
-        "profile": {"y_cm": list(prof.get("y_cm") or []),
-                    "gray": list(prof.get("gray") or []),
-                    "baseline_global": list(prof.get("baseline") or [])},
+        "profile": profile,
         "bands": out_bands,
         "area_flank": _num(total_f, 3),
     }
+    if roi_window is not None:
+        y0, y1 = roi_window
+        roi = measure_roi_lane(out, y0, y1, flank_cm, min_ink=min_ink)
+        out["roi"] = round_roi_result(roi)
+        for note in roi["notes"]:
+            notes.append(note)
+    return out
 
 
 def measure(report, lanes=None, flank_cm=FLANK_CM, min_ink=MIN_INK, smooth_cm=SMOOTH_CM,
-            *, include_marker=False, include_trimmed=False, split="valley"):
+            *, include_marker=False, include_trimmed=False, split="valley",
+            mw_range=None, y_range=None, rf_range=None):
     """Report v2 dict → dens.json dict (pure: no I/O; spec §4.4).
 
     `lanes=None` takes the default selection of ruling R8 (sample lanes: marker and trimmed
@@ -459,9 +478,14 @@ def measure(report, lanes=None, flank_cm=FLANK_CM, min_ink=MIN_INK, smooth_cm=SM
     valley minimum — bit-identical to ep-adl.1) or "gaussian" (Levenberg-Marquardt multi-Gaussian
     deconvolution per multi-band cluster, with a safe valley-drop fallback).
 
+  `mw_range` / `y_range` / `rf_range` (ep-3jv, docs/specs/roi-quantification.md §2.1/§4.1) are
+  the three mutually exclusive interval flags as typed text (at most one): when given, `dens`
+  gains a top-level `roi` (§2.5) and every measured lane a `roi` integral (§3.3), plus the
+  flanks/15 % diagnostic notes.  No flag → the stored dict is byte-for-byte the old one.
+
     Bad parameters raise ValueError (flank_cm <= 0, min_ink < 0, smooth_cm <= 0, split other than
-    valley / gaussian).  source.report is the path `load_report` recorded (R6); a report dict built
-    in memory carries "".
+    valley / gaussian).  A bad region flag raises one Chinese RuntimeError.  source.report is the
+    path `load_report` recorded (R6); a report dict built in memory carries "".
     """
     if isinstance(flank_cm, bool) or not math.isfinite(float(flank_cm)) or float(flank_cm) <= 0.0:
         raise ValueError("flank_cm 必须是有限正数（收到 %r）" % (flank_cm,))
@@ -487,11 +511,32 @@ def measure(report, lanes=None, flank_cm=FLANK_CM, min_ink=MIN_INK, smooth_cm=SM
         by_no[no] = ln
 
     selected = _select_lanes(lanes_all, by_no, lanes, include_marker, include_trimmed)
+    region = parse_roi_flag(mw_range=mw_range, y_range=y_range, rf_range=rf_range)
+    calibration = report.get("calibration")
+    cal_points = calibration.get("points") if isinstance(calibration, dict) else None
+    has_cal = isinstance(cal_points, list) and len(cal_points) > 0
+    roi_window = None
+    roi_out = None
+    if region is not None:
+        cal_dict = {"points": cal_points} if has_cal else None
+        win = report.get("window")
+        # One gel-level window for the whole dens (§2.3): all measured lanes share it (the
+        # `y`-range overlap check is a gel-level check on the first measured profile, which
+        # carries the report's uniform y).  A lane whose own profile misses the window then gets
+        # the zero-area result with a note from `measure_roi_lane`, never an error.
+        first = by_no[selected[0]] if selected else None
+        prof0 = (first or {}).get("profile") or {}
+        y0, y1 = resolve_region_window(region, calibration=cal_dict, window=win,
+                                       y=prof0.get("y_cm"))
+        roi_window = (y0, y1)
+        roi_out = region_for_output(region, calibration=cal_dict, window=win,
+                                    y=prof0.get("y_cm"))
+
     notes = []
-    out_lanes = [_measure_lane(by_no[no], flank_cm, min_ink, smooth_cm, split, notes)
+    out_lanes = [_measure_lane(by_no[no], flank_cm, min_ink, smooth_cm, split, notes,
+                               roi_window=roi_window)
                  for no in selected]
 
-    calibration = report.get("calibration")
     source_report = report.get(REPORT_PATH_KEY)
     # back-compat (§4.5): "split" only appears when it is not the historical valley default, so
     # every dens.json written before the option existed (and every default run) is unchanged.
@@ -500,16 +545,34 @@ def measure(report, lanes=None, flank_cm=FLANK_CM, min_ink=MIN_INK, smooth_cm=SM
               "lanes": _lanes_text(selected, lanes_all)}
     if split != "valley":
         params["split"] = split
+    source = {"report": source_report if isinstance(source_report, str) else "",
+              "gel": dict(report.get("gel") or {}),
+              "window": dict(report.get("window") or {}),
+              "marker_lane": calibration.get("marker_lane") if isinstance(calibration, dict) else None}
+    # ep-3jv §4.1: persist the calibration ONLY when the report carries calibration points; a
+    # report without points (points: []) keeps the exact historical source key set.
+    if has_cal:
+        pts_out = []
+        for pair in cal_points:
+            if not isinstance(pair, (list, tuple)) or len(pair) != 2:
+                continue
+            try:
+                pts_out.append([_num(pair[0], 4), _num(pair[1], 4)])
+            except (TypeError, ValueError):
+                continue
+        if pts_out:
+            source["calibration"] = {"method": calibration.get("method"),
+                                     "marker_lane": calibration.get("marker_lane"),
+                                     "points": pts_out}
     dens = {
         "version": VERSION,
         "kind": KIND,
         "units": dict(UNITS),
-        "source": {"report": source_report if isinstance(source_report, str) else "",
-                   "gel": dict(report.get("gel") or {}),
-                   "window": dict(report.get("window") or {}),
-                   "marker_lane": calibration.get("marker_lane") if isinstance(calibration, dict) else None},
+        "source": source,
         "params": params,
         "lanes": out_lanes,
         "notes": notes,
     }
+    if roi_out is not None:
+        dens["roi"] = roi_out
     return dens
